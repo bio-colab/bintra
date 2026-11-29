@@ -676,6 +676,172 @@ class TestOrchestrationCapabilities(unittest.TestCase):
             self.assertTrue(res2["execution_receipt"]["idempotent_replay"])
         self.assertEqual(TargetScope.compute_sha256(snip_exe), pre_sha)
 
+    def test_policy_fingerprint_tracks_capability_and_mcp_policy_mutations(self) -> None:
+        from security.capability_registry import CapabilityRegistry
+        import bintra_mcp.config as mcp_cfg
+
+        with ExecutionGuard.scoped_session(target_binary_path=self.pe_path, workspace_dir=self.ws_dir) as scope:
+            base_fp = compute_policy_fingerprint(scope)
+
+            # Mutating component capabilities must shift policy_fingerprint
+            orig_caps = set(CapabilityRegistry.COMPONENT_CAPABILITIES.get("dummy_component_fp_test", set()))
+            try:
+                CapabilityRegistry.COMPONENT_CAPABILITIES["dummy_component_fp_test"] = {Capability.FILE_READ}
+                cap_mut_fp = compute_policy_fingerprint(scope)
+                self.assertNotEqual(base_fp, cap_mut_fp)
+            finally:
+                if orig_caps:
+                    CapabilityRegistry.COMPONENT_CAPABILITIES["dummy_component_fp_test"] = orig_caps
+                else:
+                    CapabilityRegistry.COMPONENT_CAPABILITIES.pop("dummy_component_fp_test", None)
+            self.assertEqual(compute_policy_fingerprint(scope), base_fp)
+
+            # Mutating MCP tool side-effect/metadata table must also shift policy_fingerprint
+            with mock.patch.object(
+                mcp_cfg,
+                "SIDE_EFFECT_CAPABLE_TOOLS",
+                mcp_cfg.SIDE_EFFECT_CAPABLE_TOOLS | {"bintra_inspect_binary"},
+            ):
+                mcp_mut_fp = compute_policy_fingerprint(scope)
+                self.assertNotEqual(base_fp, mcp_mut_fp)
+
+    def test_dag_strict_deadline_cooperative_cancel_and_orphan_worker_budget(self) -> None:
+        import threading
+        import time
+
+        with ExecutionGuard.scoped_session(target_binary_path=self.pe_path, workspace_dir=self.ws_dir):
+            # 1. Cooperative cancellation wakes worker when timeout_sec expires, and fallback runs
+            cancel_observed = threading.Event()
+
+            def _coop_hang(_step, _deps):
+                ev = TaskOrchestrator.get_current_cancel_event()
+                if ev is not None and ev.wait(timeout=2.0):
+                    cancel_observed.set()
+                return {"unexpected": True}
+
+            def _fb_ok(_step, _deps):
+                return {"recovered": True}
+
+            g_coop = TaskGraph(
+                goal="Cooperative cancel and fallback test",
+                steps=(
+                    TaskStep(
+                        step_id="slow",
+                        operation="slow_op",
+                        handler_key="slow",
+                        timeout_sec=0.05,
+                        fallback_step_id="fb",
+                        metadata={"target": self.pe_path},
+                    ),
+                    TaskStep(
+                        step_id="fb",
+                        operation="fb_op",
+                        handler_key="fb",
+                        fallback_only=True,
+                        metadata={"target": self.pe_path},
+                    ),
+                ),
+            )
+            res = TaskOrchestrator.execute_graph(
+                operation="coop_cancel_test",
+                graph=g_coop,
+                handlers={"slow": _coop_hang, "fb": _fb_ok},
+                max_workers=1,
+            )
+            self.assertTrue(cancel_observed.wait(timeout=1.0))
+            self.assertEqual(res["stage_statuses"]["slow"], "failed")
+            self.assertEqual(res["stage_statuses"]["fb"], "ok")
+            self.assertEqual(res["step_checkpoints"]["slow"]["error_code"], "STEP_TIMEOUT")
+
+            # 2. Unbounded orphan rotation fails closed when active wedged threads exceed cap
+            release_wedged = threading.Event()
+            try:
+                def _wedged(_step, _deps):
+                    release_wedged.wait(timeout=5.0)
+                    return {"done": True}
+
+                g_wedge = TaskGraph(
+                    goal="Orphan worker cap enforcement",
+                    steps=(
+                        TaskStep(
+                            step_id="w1",
+                            operation="w1",
+                            handler_key="w",
+                            timeout_sec=0.03,
+                            metadata={"target": self.pe_path},
+                        ),
+                        TaskStep(
+                            step_id="w2",
+                            operation="w2",
+                            handler_key="w",
+                            depends_on=("w1",),
+                            timeout_sec=0.03,
+                            metadata={"target": self.pe_path},
+                        ),
+                        TaskStep(
+                            step_id="w3",
+                            operation="w3",
+                            handler_key="w",
+                            depends_on=("w2",),
+                            timeout_sec=0.03,
+                            metadata={"target": self.pe_path},
+                        ),
+                    ),
+                )
+                with self.assertRaises(TimeoutError) as ctx:
+                    TaskOrchestrator.execute_graph(
+                        operation="orphan_cap_test",
+                        graph=g_wedge,
+                        handlers={"w": _wedged},
+                        max_workers=1,
+                    )
+                self.assertIn("ORPHAN_WORKER_BUDGET_EXCEEDED", str(ctx.exception))
+            finally:
+                release_wedged.set()
+
+            # 3. Future returning in `done` AFTER deadline MUST be rejected as STEP_TIMEOUT
+            import orchestration.task_runner as tr_mod
+            real_wait = tr_mod.wait
+
+            def _wait_after_overshoot(fs, timeout=None, return_when=None):
+                real_wait(fs, timeout=0.2, return_when=return_when)
+                return real_wait(fs, timeout=0.05, return_when=return_when)
+
+            def _late_finish(_step, _deps):
+                time.sleep(0.06)
+                return {"too_late": True}
+
+            g_late = TaskGraph(
+                goal="Reject done future that finished past deadline",
+                steps=(
+                    TaskStep(
+                        step_id="late",
+                        operation="late_op",
+                        handler_key="late",
+                        timeout_sec=0.02,
+                        fallback_step_id="fb2",
+                        metadata={"target": self.pe_path},
+                    ),
+                    TaskStep(
+                        step_id="fb2",
+                        operation="fb2_op",
+                        handler_key="fb2",
+                        fallback_only=True,
+                        metadata={"target": self.pe_path},
+                    ),
+                ),
+            )
+            with mock.patch("orchestration.task_runner.wait", side_effect=_wait_after_overshoot):
+                res_late = TaskOrchestrator.execute_graph(
+                    operation="done_overshoot_test",
+                    graph=g_late,
+                    handlers={"late": _late_finish, "fb2": _fb_ok},
+                    max_workers=1,
+                )
+            self.assertEqual(res_late["stage_statuses"]["late"], "failed")
+            self.assertEqual(res_late["step_checkpoints"]["late"]["error_code"], "STEP_TIMEOUT")
+            self.assertEqual(res_late["stage_statuses"]["fb2"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()

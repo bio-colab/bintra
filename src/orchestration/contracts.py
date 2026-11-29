@@ -40,7 +40,12 @@ def resolve_capability(cap: Union[Capability, str]) -> Capability:
 
 @dataclass(frozen=True)
 class TaskStep:
-    """Single bounded node inside a Bintra execution DAG."""
+    """Single bounded node inside a Bintra execution DAG.
+
+    Note: ``timeout_sec`` is enforced cooperatively for Python handlers via
+    ``TaskOrchestrator.get_current_cancel_event()`` and bounded pool rotation;
+    non-cooperative OS/C blocking calls cannot be forcibly preempted in-thread.
+    """
 
     step_id: str
     operation: str

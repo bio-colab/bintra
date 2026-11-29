@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from security import AuditLogger, ExecutionGuard, SecurityViolationError, TargetScope
 
@@ -39,6 +39,7 @@ from .resilience import CircuitBreaker, FailureCategory, FailureClassifier
 from .runtime_probe import ResourceAdmissionGate
 
 StepHandler = Callable[[TaskStep, Dict[str, Any]], Any]
+_step_local = threading.local()
 
 
 class ExecutionConfirmationRequiredError(RuntimeError):
@@ -62,7 +63,25 @@ def _run_in_scope(scope: TargetScope, fn: Callable[..., Any], *args: Any, **kwar
 
 
 class TaskOrchestrator:
-    """Bounded, policy-governed DAG task orchestrator for Bintra."""
+    """Bounded, policy-governed DAG task orchestrator for Bintra.
+
+    Step timeouts are enforced cooperatively via :meth:`get_current_cancel_event` /
+    :meth:`is_current_step_cancelled` plus bounded worker-pool rotation capped by
+    ``DEFAULT_MAX_ORPHAN_MULTIPLIER * pool_workers``.
+    """
+
+    DEFAULT_MAX_ORPHAN_MULTIPLIER: int = 2
+
+    @staticmethod
+    def get_current_cancel_event() -> Optional[threading.Event]:
+        """Returns the cooperative cancellation Event for the currently executing DAG step, if any."""
+        return getattr(_step_local, "cancel_event", None)
+
+    @classmethod
+    def is_current_step_cancelled(cls) -> bool:
+        """True when the currently executing DAG step has exceeded its deadline and was cancelled."""
+        ev = cls.get_current_cancel_event()
+        return bool(ev is not None and ev.is_set())
 
     @classmethod
     def validate_plan(
@@ -388,25 +407,29 @@ class TaskOrchestrator:
                 return ""
             return "|".join(f"{d}:{checkpoints[d].step_hash}" for d in sorted(st.depends_on) if d in checkpoints)
 
-        def _run_single_attempt(st: TaskStep) -> Any:
-            if enforce_step_guard:
-                step_target = target_map.get(st.step_id) or str(st.metadata.get("target") or "")
-                ExecutionGuard.request_access(
-                    component=str(st.metadata.get("component") or "task_orchestrator"),
-                    operation=st.operation,
-                    target=step_target,
-                    capability=resolve_capability(st.required_capability),
-                    access_mode=st.access_mode,
-                    metadata=dict(st.metadata),
-                )
-            handler = handlers.get(st.handler_key)
-            if handler is None:
-                raise KeyError(f"Missing handler for step '{st.step_id}' (handler_key='{st.handler_key}')")
-            breaker = breakers.get(st.handler_key)
-            dep_outputs = {d: step_results.get(d) for d in st.depends_on}
-            if breaker is not None:
-                return breaker.call(handler, st, dep_outputs)
-            return handler(st, dep_outputs)
+        def _run_single_attempt(st: TaskStep, cancel_event: threading.Event) -> Tuple[Any, float]:
+            prev_cancel = getattr(_step_local, "cancel_event", None)
+            _step_local.cancel_event = cancel_event
+            try:
+                if enforce_step_guard:
+                    step_target = target_map.get(st.step_id) or str(st.metadata.get("target") or "")
+                    ExecutionGuard.request_access(
+                        component=str(st.metadata.get("component") or "task_orchestrator"),
+                        operation=st.operation,
+                        target=step_target,
+                        capability=resolve_capability(st.required_capability),
+                        access_mode=st.access_mode,
+                        metadata=dict(st.metadata),
+                    )
+                handler = handlers.get(st.handler_key)
+                if handler is None:
+                    raise KeyError(f"Missing handler for step '{st.step_id}' (handler_key='{st.handler_key}')")
+                breaker = breakers.get(st.handler_key)
+                dep_outputs = {d: step_results.get(d) for d in st.depends_on}
+                out = breaker.call(handler, st, dep_outputs) if breaker is not None else handler(st, dep_outputs)
+                return out, time.monotonic()
+            finally:
+                _step_local.cancel_event = prev_cancel
 
         def _record_step_done(st: TaskStep, cp: StepCheckpoint, out: Any) -> None:
             with state_lock:
@@ -443,7 +466,7 @@ class TaskOrchestrator:
             exc: BaseException,
             attempt_num: int,
             step_start: float,
-            in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float]],
+            in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float, threading.Event]],
             executor: ThreadPoolExecutor,
         ) -> Optional[str]:
             cls_info = FailureClassifier.classify(exc)
@@ -453,8 +476,9 @@ class TaskOrchestrator:
                 if cls_info.retry_delay_sec > 0:
                     time.sleep(min(cls_info.retry_delay_sec, 1.0))
                 now = time.monotonic()
-                fut_retry = executor.submit(_run_in_scope, scope, _run_single_attempt, st)
-                in_flight[fut_retry] = (st, st_hash, attempt_num + 1, step_start, now + st.timeout_sec)
+                retry_cancel = threading.Event()
+                fut_retry = executor.submit(_run_in_scope, scope, _run_single_attempt, st, retry_cancel)
+                in_flight[fut_retry] = (st, st_hash, attempt_num + 1, step_start, now + st.timeout_sec, retry_cancel)
                 return None
             if fail_fast:
                 raise exc
@@ -477,8 +501,9 @@ class TaskOrchestrator:
             return st.fallback_step_id
 
         executor = ThreadPoolExecutor(max_workers=max(1, pool_workers))
-        retired_executors = []
-        in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float]] = {}
+        retired_executors: List[Tuple[ThreadPoolExecutor, List[Future[Any]]]] = []
+        max_orphans = max(2, max(1, pool_workers) * cls.DEFAULT_MAX_ORPHAN_MULTIPLIER)
+        in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float, threading.Event]] = {}
         try:
             while pending or in_flight:
                 ready_now = [
@@ -523,18 +548,26 @@ class TaskOrchestrator:
                         break
                     pending.remove(st.step_id)
                     now = time.monotonic()
-                    fut = executor.submit(_run_in_scope, scope, _run_single_attempt, st)
-                    in_flight[fut] = (st, st_hash, 1, now, now + st.timeout_sec)
+                    step_cancel = threading.Event()
+                    fut = executor.submit(_run_in_scope, scope, _run_single_attempt, st, step_cancel)
+                    in_flight[fut] = (st, st_hash, 1, now, now + st.timeout_sec, step_cancel)
 
                 if in_flight:
                     now = time.monotonic()
                     min_rem = min(max(0.005, meta[4] - now) for meta in in_flight.values())
                     done, _ = wait(list(in_flight.keys()), timeout=min_rem, return_when=FIRST_COMPLETED)
                     for fut in done:
-                        st, st_hash, attempt_num, step_start, _deadline = in_flight.pop(fut)
+                        st, st_hash, attempt_num, step_start, deadline, cancel_ev = in_flight.pop(fut)
                         try:
-                            out = fut.result()
-                            dur = (time.monotonic() - step_start) * 1000.0
+                            out, finished_at = fut.result()
+                            if finished_at > deadline:
+                                had_timeout = True
+                                cancel_ev.set()
+                                raise TimeoutError(
+                                    f"Step '{st.step_id}' completed at +{(finished_at - deadline):.4f}s "
+                                    f"after deadline (timeout_sec={st.timeout_sec})"
+                                )
+                            dur = (finished_at - step_start) * 1000.0
                             cp = StepCheckpoint(
                                 step_id=st.step_id,
                                 status="ok",
@@ -554,19 +587,50 @@ class TaskOrchestrator:
                     now_after = time.monotonic()
                     expired = [f for f, meta in list(in_flight.items()) if now_after >= meta[4]]
                     if expired:
-                        # Isolate wedged worker threads from downstream retries/fallbacks by rotating pool.
+                        # Isolate wedged worker threads from downstream retries/fallbacks by rotating pool,
+                        # after signalling cooperative cancellation and enforcing a strict orphan thread cap.
                         had_timeout = True
-                        retired_executors.append(executor)
+                        for fut in expired:
+                            in_flight[fut][5].set()
+                        still_retired: List[Tuple[ThreadPoolExecutor, List[Future[Any]]]] = []
+                        for ret_ex, ret_futs in retired_executors:
+                            if all(rf.done() for rf in ret_futs):
+                                ret_ex.shutdown(wait=False, cancel_futures=True)
+                            else:
+                                still_retired.append((ret_ex, ret_futs))
+                        retired_executors = still_retired
+                        active_orphans = sum(
+                            sum(1 for rf in ret_futs if not rf.done())
+                            for _, ret_futs in retired_executors
+                        )
+                        if active_orphans + len(expired) > max_orphans:
+                            for fut in expired:
+                                in_flight.pop(fut, None)
+                                fut.cancel()
+                            stream.emit(
+                                "orphan_worker_budget_exceeded",
+                                execution_id=execution_id,
+                                attempt_id=attempt_id,
+                                active_orphans=active_orphans,
+                                new_expired=len(expired),
+                                max_orphans=max_orphans,
+                            )
+                            raise TimeoutError(
+                                f"ORPHAN_WORKER_BUDGET_EXCEEDED: {active_orphans + len(expired)} hung step threads "
+                                f"exceeded max_orphans={max_orphans}; failing closed."
+                            )
+
+                        retired_executors.append((executor, list(expired)))
                         executor = ThreadPoolExecutor(max_workers=max(1, pool_workers))
                         for fut in expired:
-                            st, st_hash, attempt_num, step_start, _deadline = in_flight.pop(fut)
+                            st, st_hash, attempt_num, step_start, _deadline, _ev = in_flight.pop(fut)
                             fut.cancel()
                             t_exc = TimeoutError(f"Step '{st.step_id}' exceeded timeout_sec={st.timeout_sec}")
                             fb = _handle_step_failure(st, st_hash, t_exc, attempt_num, step_start, in_flight, executor)
                             if fb:
                                 fallback_used = fb
         finally:
-            for ret_ex in retired_executors:
+            for ret_ex, _ in retired_executors:
                 ret_ex.shutdown(wait=False, cancel_futures=True)
             executor.shutdown(wait=not had_timeout, cancel_futures=True)
 

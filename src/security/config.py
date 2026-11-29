@@ -163,8 +163,9 @@ DEFAULT_COMPONENT_CAPABILITY_NAMES: Dict[str, Tuple[str, ...]] = {
     # Mutation / Surgery Engines (Confined to Authorized Workspace Only)
     "binary_patcher": ("WORKSPACE_WRITE",),
     "weight_patcher": ("WORKSPACE_WRITE",),
-    # Intelligence Engines
+    # Intelligence & Orchestration Engines
     "analysis_orchestrator": ("FILE_READ", "FILE_HASH", "MINIDUMP_READ"),
+    "task_orchestrator": ("FILE_READ", "FILE_HASH", "MINIDUMP_READ", "WORKSPACE_WRITE", "WORKSPACE_TEMP_CLEAN"),
     "evidence_engine": ("FILE_READ", "WORKSPACE_WRITE"),
     "causality_synthesizer": ("FILE_READ", "WORKSPACE_WRITE"),
     "device_intelligence": ("DEVICE_QUERY", "DRIVER_QUERY"),

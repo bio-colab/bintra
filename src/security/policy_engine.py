@@ -6,11 +6,18 @@ CapabilityRegistry grants, and Default Deny matrix.
 Enforces read target scope boundaries and workspace write confinement.
 """
 
+import hashlib
+import json
+import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional
 
 from .capability_registry import PROHIBITED_HAZARDS, Capability, CapabilityRegistry
-from .config import FORBIDDEN_CREDENTIAL_MARKERS, default_ghidra_bridge_marker_path
+from .config import (
+    FORBIDDEN_CREDENTIAL_MARKERS,
+    default_ghidra_bridge_marker_path,
+    resolve_audit_segment_max_bytes,
+)
 from .path_identity import PathIdentity
 from .target_scope import TargetScope
 
@@ -327,3 +334,76 @@ class PolicyEngine:
             f"DEFAULT_DENY: Operation '{request.operation}' with capability '{cap}' and mode '{mode}' is not permitted.",
             cap,
         )
+
+    @classmethod
+    def policy_fingerprint(cls, scope: Optional[TargetScope] = None) -> str:
+        """
+        Returns a deterministic 16-hex identifier binding the active target scope,
+        workspace boundary, audit hardening knobs, and immutable hazard policy.
+        Any change in security posture changes this fingerprint.
+        """
+        ws_dir = None
+        strict_read = False
+        target_hashes: List[List[str]] = []
+        target_paths: List[str] = []
+        if scope is not None:
+            strict_read = bool(getattr(scope, "strict_read_scope", False))
+            try:
+                ws_dir = PathIdentity.canonicalize(scope.workspace_dir)
+            except Exception:
+                ws_dir = str(getattr(scope, "workspace_dir", ""))
+            hashes_map = getattr(scope, "_target_hashes", None) or {}
+            paths_set = getattr(scope, "_target_paths", None) or set()
+            target_hashes = sorted([str(k), str(v).lower()] for k, v in hashes_map.items())
+            target_paths = sorted(str(p) for p in paths_set)
+
+        payload = {
+            "strict_read_scope": strict_read,
+            "workspace_dir": ws_dir,
+            "target_hashes": target_hashes,
+            "target_paths": target_paths,
+            "provenance_hmac": bool(os.environ.get("BINTRA_PROVENANCE_HMAC_KEY", "").strip()),
+            "audit_hmac": bool(os.environ.get("BINTRA_AUDIT_HMAC_KEY", "").strip()),
+            "audit_segment_max_bytes": resolve_audit_segment_max_bytes(),
+            "prohibited_hazards": sorted(c.value for c in PROHIBITED_HAZARDS),
+        }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+    @classmethod
+    def preview_requests(
+        cls,
+        requests: List[AccessRequest],
+        scope: Optional[TargetScope] = None,
+    ) -> Dict[str, Any]:
+        """
+        Evaluates a batch of candidate AccessRequests strictly read-only without
+        mutating state, surfacing denials and aggregate predicted side effects.
+        """
+        decisions: List[Dict[str, Any]] = []
+        denials: List[str] = []
+        side_effects: List[str] = []
+        for req in requests:
+            dec = cls.evaluate(req, scope)
+            decisions.append({
+                "component": req.component,
+                "operation": req.operation,
+                "capability": _cap_label(req.requested_capability),
+                "access_mode": req.access_mode.upper(),
+                "verdict": dec.verdict,
+                "allowed": dec.is_allowed,
+                "reason": dec.reason,
+                "side_effects": list(dec.side_effects),
+            })
+            if not dec.is_allowed:
+                denials.append(dec.reason)
+            for eff in dec.side_effects:
+                if eff not in side_effects:
+                    side_effects.append(eff)
+        return {
+            "allowed": not denials,
+            "policy_fingerprint": cls.policy_fingerprint(scope),
+            "denials": denials,
+            "side_effects": side_effects,
+            "decisions": decisions,
+        }

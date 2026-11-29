@@ -26,6 +26,11 @@ from typing import Dict, Any, Optional
 from security.execution_guard import ExecutionGuard
 from security.capability_registry import Capability
 from ghidra_pcode_vectorizer import PcodeDeobfuscator, PcodeVectorizer, PcodeFunctionMatcher
+from orchestration.resilience import CircuitBreaker, CircuitBreakerConfig
+
+
+class _GhidraBridgeRpcError(RuntimeError):
+    """Application-level JSON-RPC error returned by a healthy bridge endpoint."""
 
 
 DEFAULT_BRIDGE_PORT = 41718
@@ -192,6 +197,7 @@ class GhidraLiveBridgeServer:
         self.port = self.httpd.server_port  # Resolve actual port if 0 passed
 
         self.is_running = True
+        GhidraLiveBridgeClient.reset_breaker(f"http://{self.host}:{self.port}")
         self.server_thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.server_thread.start()
 
@@ -614,33 +620,75 @@ class GhidraLiveBridgeServer:
 class GhidraLiveBridgeClient:
     """Python client for interacting with a running GhidraLiveBridgeServer."""
 
+    _BREAKERS_LOCK = threading.RLock()
+    _BREAKERS_BY_URL: Dict[str, CircuitBreaker] = {}
+
+    @classmethod
+    def get_breaker_for_url(cls, bridge_url: str) -> CircuitBreaker:
+        key = str(bridge_url).rstrip("/")
+        with cls._BREAKERS_LOCK:
+            breaker = cls._BREAKERS_BY_URL.get(key)
+            if breaker is None:
+                breaker = CircuitBreaker(
+                    name=f"ghidra_bridge:{key}",
+                    config=CircuitBreakerConfig(
+                        failure_threshold=3,
+                        success_threshold=1,
+                        recovery_timeout_sec=15.0,
+                        excluded_exceptions=(_GhidraBridgeRpcError, ValueError, KeyError),
+                    ),
+                )
+                cls._BREAKERS_BY_URL[key] = breaker
+            return breaker
+
+    @classmethod
+    def reset_breaker(cls, bridge_url: Optional[str] = None) -> None:
+        with cls._BREAKERS_LOCK:
+            if bridge_url is None:
+                for b in cls._BREAKERS_BY_URL.values():
+                    b.reset()
+            else:
+                b = cls._BREAKERS_BY_URL.get(str(bridge_url).rstrip("/"))
+                if b is not None:
+                    b.reset()
+
     def __init__(self, bridge_url: str = f"http://127.0.0.1:{DEFAULT_BRIDGE_PORT}", auth_token: Optional[str] = None):
         self.bridge_url = bridge_url
         self.auth_token = auth_token
+        self._circuit_breaker = self.get_breaker_for_url(bridge_url)
+
+    def get_circuit_breaker_status(self) -> Dict[str, Any]:
+        return self._circuit_breaker.snapshot()
 
     def call_rpc(self, method: str, params: Optional[Dict[str, Any]] = None) -> Any:
         import urllib.request
-        payload = {
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params or {},
-            "id": int(time.time() * 1000)
-        }
-        if self.auth_token and "auth_token" not in payload["params"]:
-            payload["params"]["auth_token"] = self.auth_token
 
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self.bridge_url,
-            data=data,
-            headers={"Content-Type": "application/json", "X-Bintra-Auth-Token": self.auth_token or ""}
-        )
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            raw = resp.read()
-            res_obj = json.loads(raw.decode("utf-8"))
-            if "error" in res_obj:
-                raise RuntimeError(f"Ghidra Bridge Error [{res_obj['error'].get('code')}]: {res_obj['error'].get('message')}")
-            return res_obj.get("result")
+        def _invoke() -> Any:
+            payload = {
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": dict(params or {}),
+                "id": int(time.time() * 1000)
+            }
+            if self.auth_token and "auth_token" not in payload["params"]:
+                payload["params"]["auth_token"] = self.auth_token
+
+            data = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                self.bridge_url,
+                data=data,
+                headers={"Content-Type": "application/json", "X-Bintra-Auth-Token": self.auth_token or ""}
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                raw = resp.read()
+                res_obj = json.loads(raw.decode("utf-8"))
+                if "error" in res_obj:
+                    raise _GhidraBridgeRpcError(
+                        f"Ghidra Bridge Error [{res_obj['error'].get('code')}]: {res_obj['error'].get('message')}"
+                    )
+                return res_obj.get("result")
+
+        return self._circuit_breaker.call(_invoke)
 
     def ping(self) -> Dict[str, Any]:
         return self.call_rpc("ping")

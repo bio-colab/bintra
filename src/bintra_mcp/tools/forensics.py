@@ -171,6 +171,9 @@ class ForensicsToolsMixin:
             include_hybrid_scan=bool(args.get("include_hybrid_scan", True)),
             max_exports=int(args.get("max_exports", 32)),
             forensics_limit=int(args.get("forensics_limit", 200)),
+            idempotency_key=args.get("idempotency_key"),
+            dry_run=bool(args.get("dry_run", False)),
+            max_workers=int(args["max_workers"]) if args.get("max_workers") is not None else None,
         )
 
     def _tool_inspect_slack_space(self, name: str, args: Dict[str, Any]) -> Any:
@@ -203,7 +206,7 @@ class ForensicsToolsMixin:
             if not compact_caps:
                 entry["description"] = t.get("description", "")
             entries.append(entry)
-        return {
+        res: Dict[str, Any] = {
             "status": "ok",
             "host_os": _plat.system(),
             "total_tools": len(entries),
@@ -215,3 +218,9 @@ class ForensicsToolsMixin:
                 "version_diff": ["bintra_binary_diff"]
             }
         }
+        if bool(args.get("include_runtime_probe", False)):
+            from orchestration import RuntimeCapabilityProbe, compute_policy_fingerprint
+            from security import ExecutionGuard
+            res["runtime_probe"] = RuntimeCapabilityProbe.probe_all()
+            res["policy_fingerprint"] = compute_policy_fingerprint(ExecutionGuard.get_current_scope())
+        return res

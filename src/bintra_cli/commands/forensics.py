@@ -251,6 +251,9 @@ def cmd_triage(cmd: str) -> None:
     ap.add_argument("--skip-deobf", action="store_true", help="Skip entry-point obfuscation analysis")
     ap.add_argument("--skip-sensory", action="store_true", help="Skip 10-sense Sensory Cortex perception stage")
     ap.add_argument("--skip-hybrid-scan", action="store_true", help="Skip embedded neural inference asset scan")
+    ap.add_argument("--idempotency-key", default=None, help="Optional idempotency key for replay-safe execution and step checkpoints")
+    ap.add_argument("--dry-run", action="store_true", help="Validate planned DAG steps and policy fingerprint without running engines")
+    ap.add_argument("--workers", type=int, default=None, help="Optional bounded parallel worker count (1-4)")
     ap.add_argument("--format", choices=["json", "md"], default="json", help="Output format (json or deterministic md report)")
     ap.add_argument("--output", "-o", default=None, help="Optional destination path to write output report")
     ns = ap.parse_args(sys.argv[2:])
@@ -258,7 +261,7 @@ def cmd_triage(cmd: str) -> None:
     if not target_file:
         ap.error("Target binary file is required (positional or via -f / --file)")
 
-    if ns.output:
+    if ns.output and not ns.dry_run:
         from bintra_cli.commands._common import guard_output_path
 
         guard_output_path(
@@ -280,13 +283,16 @@ def cmd_triage(cmd: str) -> None:
         include_deobfuscation=not ns.skip_deobf,
         include_sensory=not ns.skip_sensory,
         include_hybrid_scan=not ns.skip_hybrid_scan,
+        idempotency_key=ns.idempotency_key,
+        dry_run=ns.dry_run,
+        max_workers=ns.workers,
     )
-    if ns.format == "md":
+    if ns.format == "md" and not res.get("dry_run"):
         out_content = BinaryTriageOrchestrator.generate_markdown_report(res)
     else:
         out_content = json.dumps(res, indent=2, ensure_ascii=False)
 
-    if ns.output:
+    if ns.output and not ns.dry_run:
         from security import SafeFileAccess
 
         written_path = SafeFileAccess.write_workspace_file(ns.output, out_content)

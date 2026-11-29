@@ -153,8 +153,8 @@ def main():
     cmd_lower = sys.argv[1].lower()
     mutation_cmds = {"patch", "patch-binary", "patch-weights", "ghidra-headless", "etw-capture", "synthesize-weights"}
     has_write_flag = any(
-        f in sys.argv for f in ("--output", "-o", "--to-sqlite")
-    ) or any(a.startswith(("--output=", "-o=", "--to-sqlite=")) for a in sys.argv)
+        f in sys.argv for f in ("--output", "-o", "--to-sqlite", "--idempotency-key")
+    ) or any(a.startswith(("--output=", "-o=", "--to-sqlite=", "--idempotency-key=")) for a in sys.argv)
     is_bridge_control = cmd_lower == "ghidra-bridge" and any(
         f in sys.argv
         for f in ("--start", "--stop", "--daemon", "--annotate-crash", "--annotate-vad", "--annotate-struct", "--annotate-pointers")

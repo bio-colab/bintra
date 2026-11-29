@@ -1175,6 +1175,18 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                 "forensics_limit": {
                     "type": "integer",
                     "description": "Maximum .pdata/RTTI entries to extract (default 200)"
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Optional replay/checkpoint key scoped to target SHA-256 and active security policy"
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Validate planned DAG steps and policy fingerprint without running analysis engines"
+                },
+                "max_workers": {
+                    "type": "integer",
+                    "description": "Optional bounded worker count (1-4) for parallel read-only triage stages"
                 }
             },
             "required": ["file_path"]
@@ -1186,7 +1198,8 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "platform_filter": {"type": "string", "enum": ["all", "cross_platform", "windows_native", "ghidra_required"], "description": "Filter tools by execution environment"}
+                "platform_filter": {"type": "string", "enum": ["all", "cross_platform", "windows_native", "ghidra_required"], "description": "Filter tools by execution environment"},
+                "include_runtime_probe": {"type": "boolean", "description": "Attach live host memory, worker budget, and domain readiness checks (default false)"}
             }
         },
         "outputSchema": {

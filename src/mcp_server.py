@@ -452,6 +452,7 @@ class BintraMcpServer(
         if uri == "bintra://capabilities":
             payload = self.dispatch_tool("bintra_list_capabilities", {"platform_filter": "all"})
         elif uri == "bintra://security/policy":
+            from security import ExecutionGuard, PolicyEngine
             from security.capability_registry import PROHIBITED_HAZARDS, CapabilityRegistry
             payload = {
                 "host_workspace": self._host_workspace,
@@ -459,11 +460,46 @@ class BintraMcpServer(
                 "prohibited_hazards": sorted(h.value for h in PROHIBITED_HAZARDS),
                 "registered_components_count": len(CapabilityRegistry.COMPONENT_CAPABILITIES),
                 "target_immutability": True,
+                "policy_fingerprint": PolicyEngine.policy_fingerprint(ExecutionGuard.get_current_scope()),
             }
         elif uri == "bintra://telemetry/session":
-            payload = self.token_tracker.summary()
+            from orchestration import GLOBAL_EXECUTION_EVENT_STREAM
+            latest_seq = GLOBAL_EXECUTION_EVENT_STREAM.latest_sequence()
+            payload = dict(self.token_tracker.summary())
+            payload["orchestration_event_cursor"] = latest_seq
+            payload["orchestration_recent_events"] = GLOBAL_EXECUTION_EVENT_STREAM.get_events_since(
+                max(0, latest_seq - 20)
+            )
         elif uri == "bintra://workflows/playbooks":
-            payload = {"playbooks": WORKFLOW_PLAYBOOKS}
+            from orchestration import TaskGraph, TaskOrchestrator, TaskStep
+            playbook_plans = {}
+            for pb_name, pb_tools in WORKFLOW_PLAYBOOKS.items():
+                pb_steps = []
+                for idx, tool_id in enumerate(pb_tools):
+                    t_cap, t_mode, _ = self.TOOL_SECURITY_METADATA.get(tool_id, ("cap.file.read", "READ", None))
+                    pb_steps.append(
+                        TaskStep(
+                            step_id=f"{pb_name}_{idx + 1}_{tool_id}",
+                            operation=tool_id,
+                            handler_key=tool_id,
+                            depends_on=(pb_steps[-1].step_id,) if idx > 0 and tool_id in ("bintra_fuse_evidence", "bintra_ghidra_call_graph", "bintra_ghidra_data_flow") else (),
+                            required_capability=t_cap,
+                            access_mode=t_mode,
+                            metadata={"component": "mcp_server"},
+                        )
+                    )
+                if pb_steps:
+                    plan = TaskOrchestrator.validate_plan(
+                        operation=pb_name,
+                        graph=TaskGraph(goal=f"Playbook {pb_name}", steps=tuple(pb_steps)),
+                    )
+                    playbook_plans[pb_name] = {
+                        "plan_id": plan.plan_id,
+                        "plan_hash": plan.plan_hash,
+                        "requires_confirmation": plan.requires_confirmation,
+                        "predicted_capabilities": list(plan.predicted_capabilities),
+                    }
+            payload = {"playbooks": WORKFLOW_PLAYBOOKS, "playbook_plans": playbook_plans}
         else:
             raise ValueError(f"Unknown Bintra MCP resource URI: '{uri}'.")
 
@@ -634,10 +670,12 @@ class BintraMcpServer(
             dynamic_action = str(args.get("action", "")).strip().lower() if isinstance(args, dict) else ""
             is_reg_export = tool_name == "bintra_registry_audit" and dynamic_action == "export_reg"
             is_bridge_control = tool_name == "bintra_ghidra_live_bridge" and (dynamic_action or "status") != "status"
+            is_triage_idempotent_write = tool_name == "bintra_triage_binary" and isinstance(args, dict) and bool(str(args.get("idempotency_key") or "").strip())
             is_mutating_or_exec = (
                 mode not in ("READ", "QUERY")
                 or is_reg_export
                 or is_bridge_control
+                or is_triage_idempotent_write
                 or cap_val in (
                     "cap.workspace.write",
                     "cap.binary.patch",

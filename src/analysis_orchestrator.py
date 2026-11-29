@@ -23,6 +23,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from security import Capability, ExecutionGuard, PathIdentity, SecurityViolationError
+from orchestration import (
+    TaskGraph,
+    TaskOrchestrator,
+    TaskStep,
+    compute_policy_fingerprint,
+)
 
 
 class BinaryTriageOrchestrator:
@@ -32,6 +38,141 @@ class BinaryTriageOrchestrator:
     optional MiniDump crash RCA, optional Ghidra call-graph/data-flow,
     and unified EvidenceGraph fusion.
     """
+
+    @classmethod
+    def _build_triage_graph(
+        cls,
+        *,
+        can_path: str,
+        dmp_path: Optional[str],
+        ghidra_export_path: Optional[str],
+        include_deobfuscation: bool,
+        include_sensory: bool,
+        include_hybrid_scan: bool,
+    ) -> TaskGraph:
+        steps: List[TaskStep] = [
+            TaskStep(
+                step_id="binary_inspection",
+                operation="triage_binary_inspection",
+                handler_key="binary_inspection",
+                required_capability=Capability.FILE_READ.value,
+                access_mode="READ",
+                metadata={"component": "analysis_orchestrator", "target": can_path},
+            ),
+            TaskStep(
+                step_id="pe_deep_forensics",
+                operation="triage_pe_deep_forensics",
+                handler_key="pe_deep_forensics",
+                required_capability=Capability.FILE_READ.value,
+                access_mode="READ",
+                metadata={"component": "analysis_orchestrator", "target": can_path},
+            ),
+            TaskStep(
+                step_id="signature_intelligence",
+                operation="triage_signature_intelligence",
+                handler_key="signature_intelligence",
+                required_capability=Capability.FILE_READ.value,
+                access_mode="READ",
+                metadata={"component": "analysis_orchestrator", "target": can_path},
+            ),
+            TaskStep(
+                step_id="slack_and_overlay",
+                operation="triage_slack_and_overlay",
+                handler_key="slack_and_overlay",
+                required_capability=Capability.FILE_READ.value,
+                access_mode="READ",
+                metadata={"component": "analysis_orchestrator", "target": can_path},
+            ),
+        ]
+        if include_deobfuscation:
+            steps.append(
+                TaskStep(
+                    step_id="deobfuscation",
+                    operation="triage_deobfuscation",
+                    handler_key="deobfuscation",
+                    required_capability=Capability.FILE_READ.value,
+                    access_mode="READ",
+                    metadata={"component": "analysis_orchestrator", "target": can_path},
+                )
+            )
+        if include_sensory:
+            steps.append(
+                TaskStep(
+                    step_id="sensory_perception",
+                    operation="triage_sensory_perception",
+                    handler_key="sensory_perception",
+                    required_capability=Capability.FILE_READ.value,
+                    access_mode="READ",
+                    metadata={"component": "analysis_orchestrator", "target": can_path},
+                )
+            )
+        if include_hybrid_scan:
+            steps.append(
+                TaskStep(
+                    step_id="embedded_ai_scan",
+                    operation="triage_embedded_ai_scan",
+                    handler_key="embedded_ai_scan",
+                    required_capability=Capability.FILE_READ.value,
+                    access_mode="READ",
+                    metadata={"component": "analysis_orchestrator", "target": can_path},
+                )
+            )
+        if dmp_path:
+            steps.append(
+                TaskStep(
+                    step_id="crash_rca",
+                    operation="triage_crash_rca",
+                    handler_key="crash_rca",
+                    required_capability=Capability.MINIDUMP_READ.value,
+                    access_mode="READ",
+                    metadata={"component": "analysis_orchestrator", "target": dmp_path},
+                )
+            )
+        if ghidra_export_path:
+            steps.append(
+                TaskStep(
+                    step_id="ghidra_analysis",
+                    operation="triage_ghidra_analysis",
+                    handler_key="ghidra_analysis",
+                    depends_on=("crash_rca",) if dmp_path else (),
+                    required_capability=Capability.FILE_READ.value,
+                    access_mode="READ",
+                    metadata={"component": "analysis_orchestrator", "target": ghidra_export_path},
+                )
+            )
+
+        fusion_deps = tuple(s.step_id for s in steps)
+        steps.append(
+            TaskStep(
+                step_id="evidence_fusion",
+                operation="triage_evidence_fusion",
+                handler_key="evidence_fusion",
+                depends_on=fusion_deps,
+                required_capability=Capability.FILE_READ.value,
+                access_mode="READ",
+                metadata={"component": "analysis_orchestrator", "target": can_path},
+            )
+        )
+        return TaskGraph(
+            goal=f"Unified read-only binary triage for {os.path.basename(can_path)}",
+            steps=tuple(steps),
+        )
+
+    @staticmethod
+    def _hash_optional_companion(path: Optional[str]) -> Optional[str]:
+        if not path:
+            return None
+        try:
+            can = PathIdentity.canonicalize(path)
+            if not os.path.isfile(can):
+                return None
+            h = hashlib.sha256()
+            with open(can, "rb") as fh:
+                while chunk := fh.read(65536):
+                    h.update(chunk)
+            return h.hexdigest().lower()
+        except Exception:
+            return None
 
     @classmethod
     def triage_binary(
@@ -45,10 +186,15 @@ class BinaryTriageOrchestrator:
         include_hybrid_scan: bool = True,
         max_exports: int = 32,
         forensics_limit: int = 200,
+        idempotency_key: Optional[str] = None,
+        dry_run: bool = False,
+        max_workers: Optional[int] = None,
+        execution_store: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Executes an end-to-end, read-only multi-engine triage of a binary file
-        and synthesizes a unified cross-domain evidence graph and risk assessment.
+        using a policy-governed DAG orchestrator with parallel read-only stages,
+        optional idempotent replay/checkpointing, and unified EvidenceGraph fusion.
         """
         ExecutionGuard.request_access(
             component="analysis_orchestrator",
@@ -69,161 +215,166 @@ class BinaryTriageOrchestrator:
         target_sha256 = sha256_hasher.hexdigest().lower()
         target_filename = os.path.basename(can_path)
 
-        stages: Dict[str, Dict[str, Any]] = {}
-        pe_inspect_res: Optional[Dict[str, Any]] = None
-        pe_forensics_res: Optional[Dict[str, Any]] = None
-        sig_res: Optional[Dict[str, Any]] = None
-        deobf_res: Optional[Dict[str, Any]] = None
-        sensory_res: Optional[Dict[str, Any]] = None
-        hybrid_res: Optional[Dict[str, Any]] = None
-        crash_rca_res: Optional[Dict[str, Any]] = None
-        ghidra_cg_res: Optional[Dict[str, Any]] = None
-        ghidra_df_res: Optional[Dict[str, Any]] = None
-        ghidra_provenance: Dict[str, Any] = {"status": "NOT_PROVIDED", "verified": False}
+        graph = cls._build_triage_graph(
+            can_path=can_path,
+            dmp_path=dmp_path,
+            ghidra_export_path=ghidra_export_path,
+            include_deobfuscation=include_deobfuscation,
+            include_sensory=include_sensory,
+            include_hybrid_scan=include_hybrid_scan,
+        )
+        target_resolver: Dict[str, str] = {st.step_id: str(st.metadata.get("target") or can_path) for st in graph.steps}
 
-        # Stage 1: PE Structure, Mitigations (ASLR/DEP/CFG), Imports/Exports, Entropy
-        try:
-            from binary_neural_engine import BinaryFormatInspector
-            pe_inspect_res = BinaryFormatInspector.inspect(can_path)
-            if isinstance(pe_inspect_res, dict) and max_exports > 0:
-                exports = pe_inspect_res.get("exports")
-                if isinstance(exports, dict):
-                    funcs = exports.get("functions")
-                    if isinstance(funcs, list) and len(funcs) > max_exports:
-                        exports_copy = dict(exports)
-                        exports_copy["functions"] = funcs[:max_exports]
-                        exports_copy["functions_truncated"] = True
-                        exports_copy["truncated_from"] = len(funcs)
+        def _stage_binary_inspection(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
+            try:
+                from binary_neural_engine import BinaryFormatInspector
+                pe_inspect_res = BinaryFormatInspector.inspect(can_path)
+                if isinstance(pe_inspect_res, dict) and max_exports > 0:
+                    exports = pe_inspect_res.get("exports")
+                    if isinstance(exports, dict):
+                        funcs = exports.get("functions")
+                        if isinstance(funcs, list) and len(funcs) > max_exports:
+                            exports_copy = dict(exports)
+                            exports_copy["functions"] = funcs[:max_exports]
+                            exports_copy["functions_truncated"] = True
+                            exports_copy["truncated_from"] = len(funcs)
+                            pe_inspect_res = dict(pe_inspect_res)
+                            pe_inspect_res["exports"] = exports_copy
+                            pe_inspect_res["exports_truncated"] = True
+                    elif isinstance(exports, list) and len(exports) > max_exports:
                         pe_inspect_res = dict(pe_inspect_res)
-                        pe_inspect_res["exports"] = exports_copy
+                        pe_inspect_res["exports"] = exports[:max_exports]
                         pe_inspect_res["exports_truncated"] = True
-                elif isinstance(exports, list) and len(exports) > max_exports:
-                    pe_inspect_res = dict(pe_inspect_res)
-                    pe_inspect_res["exports"] = exports[:max_exports]
-                    pe_inspect_res["exports_truncated"] = True
-            st_inspect = pe_inspect_res.get("status", "ok") if isinstance(pe_inspect_res, dict) else "ok"
-            stages["binary_inspection"] = {"status": st_inspect}
-        except SecurityViolationError:
-            raise
-        except Exception as exc:
-            stages["binary_inspection"] = {"status": "error", "error": str(exc)}
+                st_inspect = pe_inspect_res.get("status", "ok") if isinstance(pe_inspect_res, dict) else "ok"
+                return {"stage": {"status": st_inspect}, "artifact": pe_inspect_res}
+            except SecurityViolationError:
+                raise
+            except Exception as exc:
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 2: PE Deep Forensics (.pdata unwind functions, MSVC RTTI, offline PDB/RSDS)
-        try:
-            from pe_deep_forensics import PeDeepForensicsInspector
-            pe_forensics_res = PeDeepForensicsInspector().inspect(can_path, limit=forensics_limit)
-            st_forensics = pe_forensics_res.get("status", "ok") if isinstance(pe_forensics_res, dict) else "ok"
-            stages["pe_deep_forensics"] = {"status": st_forensics}
-        except SecurityViolationError:
-            raise
-        except Exception as exc:
-            stages["pe_deep_forensics"] = {"status": "error", "error": str(exc)}
+        def _stage_pe_deep_forensics(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
+            try:
+                from pe_deep_forensics import PeDeepForensicsInspector
+                pe_forensics_res = PeDeepForensicsInspector().inspect(can_path, limit=forensics_limit)
+                st_forensics = pe_forensics_res.get("status", "ok") if isinstance(pe_forensics_res, dict) else "ok"
+                return {"stage": {"status": st_forensics}, "artifact": pe_forensics_res}
+            except SecurityViolationError:
+                raise
+            except Exception as exc:
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 3: Digital Trust & Authenticode / Security Catalog Intelligence
-        try:
-            from windows_intelligence.signature_intelligence import WindowsSignatureIntelligence
-            sig_res = WindowsSignatureIntelligence.verify_file(can_path, check_catalog=True)
-            trust_stat = sig_res.get("trust_status", "UNKNOWN")
-            st_sig = "ok"
-            if trust_stat == "VERIFICATION_ERROR":
-                st_sig = "verification_error"
-            elif trust_stat == "REVOKED":
-                st_sig = "untrusted_revoked"
-            elif trust_stat in ("EXPIRED", "UNTRUSTED_ROOT"):
-                st_sig = "untrusted"
-            stages["signature_intelligence"] = {
-                "status": st_sig,
-                "trust_status": trust_stat,
-                "is_verified": bool(sig_res.get("is_verified", False)),
-            }
-        except SecurityViolationError:
-            raise
-        except Exception as exc:
-            stages["signature_intelligence"] = {"status": "error", "error": str(exc)}
+        def _stage_signature_intelligence(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
+            try:
+                from windows_intelligence.signature_intelligence import WindowsSignatureIntelligence
+                sig_res = WindowsSignatureIntelligence.verify_file(can_path, check_catalog=True)
+                trust_stat = sig_res.get("trust_status", "UNKNOWN")
+                st_sig = "ok"
+                if trust_stat == "VERIFICATION_ERROR":
+                    st_sig = "verification_error"
+                elif trust_stat == "REVOKED":
+                    st_sig = "untrusted_revoked"
+                elif trust_stat in ("EXPIRED", "UNTRUSTED_ROOT"):
+                    st_sig = "untrusted"
+                return {
+                    "stage": {
+                        "status": st_sig,
+                        "trust_status": trust_stat,
+                        "is_verified": bool(sig_res.get("is_verified", False)),
+                    },
+                    "artifact": sig_res,
+                }
+            except SecurityViolationError:
+                raise
+            except Exception as exc:
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 4: Obfuscation / CFF / Opaque Predicate Triage (optional, read-only sample)
-        if include_deobfuscation:
+        def _stage_deobfuscation(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import ContinuousDeobfuscator
                 deobf_res = ContinuousDeobfuscator.analyze_file(can_path, length=4096)
                 st_deobf = deobf_res.get("status", "ok") if isinstance(deobf_res, dict) else "ok"
-                stages["deobfuscation"] = {"status": st_deobf}
+                return {"stage": {"status": st_deobf}, "artifact": deobf_res}
             except SecurityViolationError:
                 raise
             except Exception as exc:
-                stages["deobfuscation"] = {"status": "error", "error": str(exc)}
-        else:
-            stages["deobfuscation"] = {"status": "skipped", "reason": "disabled_by_caller"}
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 4.5: Holistic 10-Sense Sensory Cortex Perception
-        if include_sensory:
+        def _stage_sensory_perception(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import SensoryCortex
                 sensory_res = SensoryCortex().evaluate_all_senses(file_path=can_path)
-                stages["sensory_perception"] = {
-                    "status": "ok" if isinstance(sensory_res, dict) and sensory_res.get("senses") else "partial",
-                    "active_senses_count": sensory_res.get("active_senses_count", 0) if isinstance(sensory_res, dict) else 0,
-                    "overall_sensory_efficiency": sensory_res.get("overall_sensory_efficiency") if isinstance(sensory_res, dict) else None,
+                return {
+                    "stage": {
+                        "status": "ok" if isinstance(sensory_res, dict) and sensory_res.get("senses") else "partial",
+                        "active_senses_count": sensory_res.get("active_senses_count", 0) if isinstance(sensory_res, dict) else 0,
+                        "overall_sensory_efficiency": sensory_res.get("overall_sensory_efficiency") if isinstance(sensory_res, dict) else None,
+                    },
+                    "artifact": sensory_res,
                 }
             except SecurityViolationError:
                 raise
             except Exception as exc:
-                stages["sensory_perception"] = {"status": "error", "error": str(exc)}
-        else:
-            stages["sensory_perception"] = {"status": "skipped", "reason": "disabled_by_caller"}
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 4.7: Embedded Neural Inference Asset Scan (hybrid native-neural binaries)
-        if include_hybrid_scan:
+        def _stage_embedded_ai_scan(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import HybridBinaryDissector
                 hybrid_res = HybridBinaryDissector.scan_for_embedded_logic(can_path)
                 st_hybrid = "ok" if isinstance(hybrid_res, dict) else "error"
-                stages["embedded_ai_scan"] = {
-                    "status": st_hybrid,
-                    "is_hybrid_binary": bool(hybrid_res.get("is_hybrid_binary", False)) if isinstance(hybrid_res, dict) else False,
-                    "embedded_logic_assets_count": hybrid_res.get("embedded_logic_assets_count", 0) if isinstance(hybrid_res, dict) else 0,
+                return {
+                    "stage": {
+                        "status": st_hybrid,
+                        "is_hybrid_binary": bool(hybrid_res.get("is_hybrid_binary", False)) if isinstance(hybrid_res, dict) else False,
+                        "embedded_logic_assets_count": hybrid_res.get("embedded_logic_assets_count", 0) if isinstance(hybrid_res, dict) else 0,
+                    },
+                    "artifact": hybrid_res,
                 }
             except SecurityViolationError:
                 raise
             except Exception as exc:
-                stages["embedded_ai_scan"] = {"status": "error", "error": str(exc)}
-        else:
-            stages["embedded_ai_scan"] = {"status": "skipped", "reason": "disabled_by_caller"}
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 5: Binary Slack Space & Overlay Forensics
-        slack_res: Optional[Dict[str, Any]] = None
-        try:
-            from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
-            slack_res = BinarySlackInspector.inspect_file(can_path)
-            st_slack = slack_res.get("status", "ok") if isinstance(slack_res, dict) else "ok"
-            stages["slack_and_overlay"] = {
-                "status": st_slack,
-                "has_trailing_slack": slack_res.get("has_trailing_slack", False),
-                "slack_bytes_count": slack_res.get("slack_bytes_count", 0),
-                "slack_type": slack_res.get("slack_type", "CLEAN_EXACT_EOF"),
-            }
-        except SecurityViolationError:
-            raise
-        except Exception as exc:
-            stages["slack_and_overlay"] = {"status": "error", "error": str(exc)}
-
-        # Stage 5: Optional Crash MiniDump RCA
-        if dmp_path:
+        def _stage_slack_and_overlay(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
-                from windows_intelligence import CrashRootCauseAnalyzer
-                crash_rca_res = CrashRootCauseAnalyzer.analyze_crash(
-                    dump_target=dmp_path, binary_path=can_path
-                )
-                stages["crash_rca"] = {"status": crash_rca_res.get("status", "ok") if isinstance(crash_rca_res, dict) else "ok"}
+                from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
+                slack_res = BinarySlackInspector.inspect_file(can_path)
+                st_slack = slack_res.get("status", "ok") if isinstance(slack_res, dict) else "ok"
+                return {
+                    "stage": {
+                        "status": st_slack,
+                        "has_trailing_slack": slack_res.get("has_trailing_slack", False),
+                        "slack_bytes_count": slack_res.get("slack_bytes_count", 0),
+                        "slack_type": slack_res.get("slack_type", "CLEAN_EXACT_EOF"),
+                    },
+                    "artifact": slack_res,
+                }
             except SecurityViolationError:
                 raise
             except Exception as exc:
-                stages["crash_rca"] = {"status": "error", "error": str(exc)}
-        else:
-            stages["crash_rca"] = {"status": "skipped", "reason": "no_dmp_path_provided"}
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
 
-        # Stage 6: Optional Ghidra Export Call-Graph & Data-Flow Slicing with Provenance Check
-        if ghidra_export_path:
+        def _stage_crash_rca(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
+            try:
+                from windows_intelligence import CrashRootCauseAnalyzer
+                crash_rca_res = CrashRootCauseAnalyzer.analyze_crash(
+                    dump_target=dmp_path,
+                    binary_path=can_path,
+                )
+                return {
+                    "stage": {"status": crash_rca_res.get("status", "ok") if isinstance(crash_rca_res, dict) else "ok"},
+                    "artifact": crash_rca_res,
+                }
+            except SecurityViolationError:
+                raise
+            except Exception as exc:
+                return {"stage": {"status": "error", "error": str(exc)}, "artifact": None}
+
+        def _stage_ghidra_analysis(_step: TaskStep, deps: Dict[str, Any]) -> Dict[str, Any]:
+            crash_entry = deps.get("crash_rca") or {}
+            crash_rca_res = crash_entry.get("artifact")
+            ghidra_cg_res: Optional[Dict[str, Any]] = None
+            ghidra_df_res: Optional[Dict[str, Any]] = None
+            ghidra_provenance: Dict[str, Any] = {"status": "NOT_PROVIDED", "verified": False}
             try:
                 from ghidra_export_store import GhidraExportStore
                 from ghidra_pcode_vectorizer import GhidraDeepAnalyzer
@@ -274,7 +425,6 @@ class BinaryTriageOrchestrator:
                                 image_base=store.get("image_base"),
                             )
                     else:
-                        # STRICT ENFORCEMENT: Mismatched or alien export is quarantined from evidence fusion
                         ghidra_cg_res = None
                         ghidra_df_res = None
 
@@ -284,97 +434,223 @@ class BinaryTriageOrchestrator:
                         if ghidra_provenance.get("status") == "PROVENANCE_CONTENT_TAMPERED"
                         else "provenance_mismatch"
                     )
-                    stages["ghidra_analysis"] = {
+                    stage_info = {
                         "status": status_code,
                         "provenance": ghidra_provenance,
-                        "error": ghidra_provenance.get("warning", "Ghidra export provenance verification failed.")
+                        "error": ghidra_provenance.get("warning", "Ghidra export provenance verification failed."),
                     }
                 elif is_heuristic_match:
-                    cg_stat = ghidra_cg_res.get("status", "ok") if isinstance(ghidra_cg_res, dict) else "ok"
-                    stages["ghidra_analysis"] = {
+                    stage_info = {
                         "status": "heuristic_unverified",
                         "provenance": ghidra_provenance,
-                        "warning": ghidra_provenance.get("warning")
+                        "warning": ghidra_provenance.get("warning"),
                     }
                 else:
                     cg_stat = ghidra_cg_res.get("status", "ok") if isinstance(ghidra_cg_res, dict) else "ok"
-                    stages["ghidra_analysis"] = {
+                    stage_info = {
                         "status": cg_stat,
                         "provenance": ghidra_provenance,
                     }
+                return {
+                    "stage": stage_info,
+                    "call_graph": ghidra_cg_res,
+                    "data_flow": ghidra_df_res,
+                    "provenance": ghidra_provenance,
+                }
             except SecurityViolationError:
                 raise
             except Exception as exc:
-                stages["ghidra_analysis"] = {"status": "error", "error": str(exc)}
-        else:
-            stages["ghidra_analysis"] = {"status": "skipped", "reason": "no_ghidra_export_provided"}
+                return {
+                    "stage": {"status": "error", "error": str(exc)},
+                    "call_graph": None,
+                    "data_flow": None,
+                    "provenance": ghidra_provenance,
+                }
 
-        # Stage 7: Unified Cross-Domain Evidence Graph Fusion
-        from windows_intelligence.evidence_engine.graph_model import fuse_static_dynamic_ghidra
-        fused = fuse_static_dynamic_ghidra(
-            pe_forensics=pe_forensics_res,
-            crash_rca=crash_rca_res,
-            ghidra_call_graph=ghidra_cg_res,
-            ghidra_data_flow=ghidra_df_res,
-            binary_inspection=pe_inspect_res,
-            signature_intel=sig_res,
-            deobfuscation=deobf_res,
-            ghidra_provenance=ghidra_provenance,
-            sensory_audit=sensory_res,
-            embedded_ai_scan=hybrid_res,
-            slack_forensics=slack_res,
-        )
+        def _stage_evidence_fusion(_step: TaskStep, deps: Dict[str, Any]) -> Dict[str, Any]:
+            stages: Dict[str, Dict[str, Any]] = {}
+            for sid in ("binary_inspection", "pe_deep_forensics", "signature_intelligence"):
+                stages[sid] = (deps.get(sid) or {}).get("stage", {"status": "error"})
 
-        # Stage 8: Epistemic Summary (Observed Facts vs Heuristic Indicators vs Recommendations)
-        synthesis = cls._synthesize_triage_summary(
-            can_path=can_path,
-            pe_inspect=pe_inspect_res,
-            pe_forensics=pe_forensics_res,
-            sig_intel=sig_res,
-            deobf=deobf_res,
-            crash_rca=crash_rca_res,
-            ghidra_cg=ghidra_cg_res,
-            ghidra_prov=ghidra_provenance,
-            slack_res=slack_res,
-            sensory_res=sensory_res,
-            hybrid_res=hybrid_res,
-        )
+            if include_deobfuscation:
+                stages["deobfuscation"] = (deps.get("deobfuscation") or {}).get("stage", {"status": "error"})
+            else:
+                stages["deobfuscation"] = {"status": "skipped", "reason": "disabled_by_caller"}
 
-        failed_stages = [name for name, st in stages.items() if st.get("status") in ("error", "failed", "provenance_mismatch", "provenance_tampered")]
-        partial_stages = [name for name, st in stages.items() if st.get("status") in ("partial", "partial_success", "verification_error", "untrusted", "untrusted_revoked", "heuristic_unverified")]
-        active_stages = [name for name, st in stages.items() if st.get("status") != "skipped"]
+            if include_sensory:
+                stages["sensory_perception"] = (deps.get("sensory_perception") or {}).get("stage", {"status": "error"})
+            else:
+                stages["sensory_perception"] = {"status": "skipped", "reason": "disabled_by_caller"}
 
-        if failed_stages and len(failed_stages) == len(active_stages):
-            overall_status = "error"
-        elif failed_stages or partial_stages:
-            overall_status = "partial_success"
-        else:
-            overall_status = "ok"
+            if include_hybrid_scan:
+                stages["embedded_ai_scan"] = (deps.get("embedded_ai_scan") or {}).get("stage", {"status": "error"})
+            else:
+                stages["embedded_ai_scan"] = {"status": "skipped", "reason": "disabled_by_caller"}
 
-        return {
-            "status": overall_status,
-            "epistemic_classification": "UNIFIED_BINARY_TRIAGE",
-            "target_file": can_path,
-            "file_name": os.path.basename(can_path),
-            "target_sha256": target_sha256,
-            "stage_statuses": stages,
-            "failed_stages": failed_stages,
-            "partial_stages": partial_stages,
-            "summary": synthesis,
-            "evidence_graph": fused.get("fused_graph", {}),
-            "artifacts": {
-                "binary_inspection": pe_inspect_res,
-                "pe_deep_forensics": pe_forensics_res,
-                "signature_intelligence": sig_res,
-                "deobfuscation": deobf_res,
-                "sensory_perception": sensory_res,
-                "embedded_ai_scan": hybrid_res,
-                "slack_and_overlay": slack_res,
-                "crash_rca": crash_rca_res,
-                "ghidra_call_graph": ghidra_cg_res,
-                "ghidra_data_flow": ghidra_df_res,
-            },
+            stages["slack_and_overlay"] = (deps.get("slack_and_overlay") or {}).get("stage", {"status": "error"})
+
+            if dmp_path:
+                stages["crash_rca"] = (deps.get("crash_rca") or {}).get("stage", {"status": "error"})
+            else:
+                stages["crash_rca"] = {"status": "skipped", "reason": "no_dmp_path_provided"}
+
+            if ghidra_export_path:
+                gh_out = deps.get("ghidra_analysis") or {}
+                stages["ghidra_analysis"] = gh_out.get("stage", {"status": "error"})
+                ghidra_cg_res = gh_out.get("call_graph")
+                ghidra_df_res = gh_out.get("data_flow")
+                ghidra_provenance = gh_out.get("provenance") or {"status": "NOT_PROVIDED", "verified": False}
+            else:
+                stages["ghidra_analysis"] = {"status": "skipped", "reason": "no_ghidra_export_provided"}
+                ghidra_cg_res = None
+                ghidra_df_res = None
+                ghidra_provenance = {"status": "NOT_PROVIDED", "verified": False}
+
+            pe_inspect_res = (deps.get("binary_inspection") or {}).get("artifact")
+            pe_forensics_res = (deps.get("pe_deep_forensics") or {}).get("artifact")
+            sig_res = (deps.get("signature_intelligence") or {}).get("artifact")
+            deobf_res = (deps.get("deobfuscation") or {}).get("artifact")
+            sensory_res = (deps.get("sensory_perception") or {}).get("artifact")
+            hybrid_res = (deps.get("embedded_ai_scan") or {}).get("artifact")
+            slack_res = (deps.get("slack_and_overlay") or {}).get("artifact")
+            crash_rca_res = (deps.get("crash_rca") or {}).get("artifact")
+
+            from windows_intelligence.evidence_engine.graph_model import fuse_static_dynamic_ghidra
+            fused = fuse_static_dynamic_ghidra(
+                pe_forensics=pe_forensics_res,
+                crash_rca=crash_rca_res,
+                ghidra_call_graph=ghidra_cg_res,
+                ghidra_data_flow=ghidra_df_res,
+                binary_inspection=pe_inspect_res,
+                signature_intel=sig_res,
+                deobfuscation=deobf_res,
+                ghidra_provenance=ghidra_provenance,
+                sensory_audit=sensory_res,
+                embedded_ai_scan=hybrid_res,
+                slack_forensics=slack_res,
+            )
+
+            synthesis = cls._synthesize_triage_summary(
+                can_path=can_path,
+                pe_inspect=pe_inspect_res,
+                pe_forensics=pe_forensics_res,
+                sig_intel=sig_res,
+                deobf=deobf_res,
+                crash_rca=crash_rca_res,
+                ghidra_cg=ghidra_cg_res,
+                ghidra_prov=ghidra_provenance,
+                slack_res=slack_res,
+                sensory_res=sensory_res,
+                hybrid_res=hybrid_res,
+            )
+
+            failed_stages = [
+                name for name, st in stages.items()
+                if st.get("status") in ("error", "failed", "provenance_mismatch", "provenance_tampered")
+            ]
+            partial_stages = [
+                name for name, st in stages.items()
+                if st.get("status") in ("partial", "partial_success", "verification_error", "untrusted", "untrusted_revoked", "heuristic_unverified")
+            ]
+            active_stages = [name for name, st in stages.items() if st.get("status") != "skipped"]
+
+            if failed_stages and len(failed_stages) == len(active_stages):
+                overall_status = "error"
+            elif failed_stages or partial_stages:
+                overall_status = "partial_success"
+            else:
+                overall_status = "ok"
+
+            return {
+                "status": overall_status,
+                "epistemic_classification": "UNIFIED_BINARY_TRIAGE",
+                "target_file": can_path,
+                "file_name": os.path.basename(can_path),
+                "target_sha256": target_sha256,
+                "stage_statuses": stages,
+                "failed_stages": failed_stages,
+                "partial_stages": partial_stages,
+                "summary": synthesis,
+                "evidence_graph": fused.get("fused_graph", {}),
+                "artifacts": {
+                    "binary_inspection": pe_inspect_res,
+                    "pe_deep_forensics": pe_forensics_res,
+                    "signature_intelligence": sig_res,
+                    "deobfuscation": deobf_res,
+                    "sensory_perception": sensory_res,
+                    "embedded_ai_scan": hybrid_res,
+                    "slack_and_overlay": slack_res,
+                    "crash_rca": crash_rca_res,
+                    "ghidra_call_graph": ghidra_cg_res,
+                    "ghidra_data_flow": ghidra_df_res,
+                },
+            }
+
+        handlers = {
+            "binary_inspection": _stage_binary_inspection,
+            "pe_deep_forensics": _stage_pe_deep_forensics,
+            "signature_intelligence": _stage_signature_intelligence,
+            "deobfuscation": _stage_deobfuscation,
+            "sensory_perception": _stage_sensory_perception,
+            "embedded_ai_scan": _stage_embedded_ai_scan,
+            "slack_and_overlay": _stage_slack_and_overlay,
+            "crash_rca": _stage_crash_rca,
+            "ghidra_analysis": _stage_ghidra_analysis,
+            "evidence_fusion": _stage_evidence_fusion,
         }
+        req_params = {
+            "file_path": can_path,
+            "dmp_path": dmp_path,
+            "dmp_sha256": cls._hash_optional_companion(dmp_path),
+            "ghidra_export_path": ghidra_export_path,
+            "ghidra_sha256": cls._hash_optional_companion(ghidra_export_path),
+            "function_name": function_name,
+            "include_deobfuscation": bool(include_deobfuscation),
+            "include_sensory": bool(include_sensory),
+            "include_hybrid_scan": bool(include_hybrid_scan),
+            "max_exports": int(max_exports),
+            "forensics_limit": int(forensics_limit),
+        }
+
+        orch_res = TaskOrchestrator.execute_graph(
+            operation="triage_binary",
+            graph=graph,
+            handlers=handlers,
+            request_params=req_params,
+            target_sha256=target_sha256,
+            target_resolver=target_resolver,
+            store=execution_store,
+            idempotency_key=idempotency_key,
+            dry_run=dry_run,
+            confirmation_granted=True,
+            max_workers=max_workers,
+            fail_fast=False,
+        )
+
+        if orch_res.get("dry_run"):
+            return {
+                "status": "validated",
+                "dry_run": True,
+                "epistemic_classification": "UNIFIED_BINARY_TRIAGE",
+                "target_file": can_path,
+                "file_name": os.path.basename(can_path),
+                "target_sha256": target_sha256,
+                "execution_plan": orch_res["execution_plan"],
+            }
+
+        triage_payload = dict(orch_res["step_results"]["evidence_fusion"])
+        receipt = orch_res.get("receipt") or {}
+        triage_payload["execution_receipt"] = receipt
+        triage_payload["orchestration"] = {
+            "execution_id": orch_res.get("execution_id"),
+            "attempt_id": orch_res.get("attempt_id"),
+            "fencing_token": orch_res.get("fencing_token"),
+            "idempotent_replay": bool(orch_res.get("idempotent_replay", False)),
+            "plan_hash": (orch_res.get("execution_plan") or {}).get("plan_hash"),
+            "policy_fingerprint": compute_policy_fingerprint(ExecutionGuard.get_current_scope()),
+            "worker_budget": orch_res.get("worker_budget"),
+        }
+        return triage_payload
 
     @staticmethod
     def compute_ghidra_export_content_sha256(store_or_payload: Any) -> str:

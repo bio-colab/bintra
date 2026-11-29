@@ -5,15 +5,22 @@
 //@toolbar 
 
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.FileReader;
-import java.io.FileWriter;
 import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
 import java.io.BufferedReader;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 import ghidra.app.script.GhidraScript;
 import ghidra.app.decompiler.DecompInterface;
@@ -167,7 +174,7 @@ public class BintraGhidraBridge extends GhidraScript {
 
         println("[Bintra] Extracted High P-Code & Full CFG for " + decompiledCount + " / " + totalFuncs + " functions.");
 
-        // 3. Serialize to JSON
+        // 3. Serialize to JSON + canonical provenance manifest
         Map<String, Object> payload = new HashMap<>();
         String targetSha256 = null;
         try {
@@ -177,15 +184,48 @@ public class BintraGhidraBridge extends GhidraScript {
                 targetSha256 = shaObj.toString().toLowerCase();
             }
         } catch (Exception ignored) {}
-        payload.put("program_name", currentProgram.getName());
-        payload.put("image_base", "0x" + currentProgram.getImageBase().toString());
+        if (targetSha256 == null || targetSha256.isEmpty()) {
+            try {
+                String exePath = currentProgram.getExecutablePath();
+                if (exePath != null && !exePath.isEmpty()) {
+                    File exeFile = new File(exePath);
+                    if (exeFile.isFile()) {
+                        targetSha256 = computeFileSha256(exeFile);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        String programName = currentProgram.getName();
+        String imageBaseHex = "0x" + currentProgram.getImageBase().toString();
+        payload.put("program_name", programName);
+        payload.put("image_base", imageBaseHex);
         if (targetSha256 != null) {
             payload.put("sha256", targetSha256);
         }
         payload.put("functions_count", functionsList.size());
         payload.put("functions", functionsList);
 
-        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        Map<String, Object> canonTarget = new TreeMap<>();
+        canonTarget.put("functions", toCanonicalObject(functionsList));
+        canonTarget.put("image_base", imageBaseHex != null ? imageBaseHex : "");
+        canonTarget.put("program_name", programName != null ? programName : "");
+        canonTarget.put("sha256", targetSha256 != null ? targetSha256 : "");
+        Gson compactCanonGson = new GsonBuilder().serializeNulls().disableHtmlEscaping().create();
+        String exportContentSha256 = sha256Hex(compactCanonGson.toJson(canonTarget).getBytes(StandardCharsets.UTF_8));
+        payload.put("export_content_sha256", exportContentSha256);
+
+        Map<String, Object> provenanceManifest = new TreeMap<>();
+        provenanceManifest.put("program_name", programName != null ? programName : "");
+        provenanceManifest.put("target_sha256", targetSha256 != null ? targetSha256 : "");
+        provenanceManifest.put("export_content_sha256", exportContentSha256);
+        String provHmacKey = System.getenv("BINTRA_PROVENANCE_HMAC_KEY");
+        if (provHmacKey != null && !provHmacKey.trim().isEmpty()) {
+            String anchorSha = targetSha256 != null ? targetSha256 : "";
+            provenanceManifest.put("hmac_sha256", hmacSha256Hex(provHmacKey, anchorSha + ":" + exportContentSha256));
+        }
+        payload.put("provenance_manifest", provenanceManifest);
+
+        Gson gson = new GsonBuilder().setPrettyPrinting().serializeNulls().disableHtmlEscaping().create();
         File wsDir = new File(System.getProperty("user.home"), ".bintra" + File.separator + "workspace");
         File exportsDir = new File(wsDir, "exports");
         File plansDir = new File(wsDir, "plans");
@@ -196,12 +236,17 @@ public class BintraGhidraBridge extends GhidraScript {
             plansDir.mkdirs();
         }
         File tempExport = File.createTempFile("bintra_ghidra_export_", ".json", exportsDir);
+        File tempExportProv = new File(tempExport.getAbsolutePath() + ".provenance.json");
         File tempPlan = File.createTempFile("bintra_ghidra_plan_", ".json", plansDir);
         tempExport.deleteOnExit();
+        tempExportProv.deleteOnExit();
         tempPlan.deleteOnExit();
 
-        try (FileWriter writer = new FileWriter(tempExport)) {
+        try (OutputStreamWriter writer = new OutputStreamWriter(new FileOutputStream(tempExport), StandardCharsets.UTF_8)) {
             gson.toJson(payload, writer);
+        }
+        try (OutputStreamWriter provWriter = new OutputStreamWriter(new FileOutputStream(tempExportProv), StandardCharsets.UTF_8)) {
+            gson.toJson(provenanceManifest, provWriter);
         }
         println("[Bintra] Exported P-Code & CFG JSON to: " + tempExport.getAbsolutePath());
 
@@ -439,5 +484,60 @@ public class BintraGhidraBridge extends GhidraScript {
             return envPy;
         }
         return "python";
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object toCanonicalObject(Object value) {
+        if (value == null) {
+            return null;
+        }
+        if (value instanceof Map<?, ?>) {
+            Map<String, Object> sorted = new TreeMap<>();
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                sorted.put(String.valueOf(entry.getKey()), toCanonicalObject(entry.getValue()));
+            }
+            return sorted;
+        }
+        if (value instanceof List<?>) {
+            List<Object> items = new ArrayList<>();
+            for (Object item : (List<?>) value) {
+                items.add(toCanonicalObject(item));
+            }
+            return items;
+        }
+        return value;
+    }
+
+    private String bytesToHexLower(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    private String sha256Hex(byte[] data) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        return bytesToHexLower(md.digest(data));
+    }
+
+    private String hmacSha256Hex(String key, String message) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        SecretKeySpec keySpec = new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+        mac.init(keySpec);
+        return bytesToHexLower(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    private String computeFileSha256(File file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[65536];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+        }
+        return bytesToHexLower(md.digest());
     }
 }

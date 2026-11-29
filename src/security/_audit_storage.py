@@ -20,7 +20,8 @@ NON_PAYLOAD_FIELDS = frozenset({"prev_hash", "record_hash", "record_hmac"})
 
 def get_audit_hmac_key() -> Optional[str]:
     """Returns optional external HMAC trust key configured via BINTRA_AUDIT_HMAC_KEY."""
-    return os.environ.get("BINTRA_AUDIT_HMAC_KEY") or None
+    raw = os.environ.get("BINTRA_AUDIT_HMAC_KEY") or ""
+    return raw if raw.strip() else None
 
 
 def compute_record_hmac(record_hash: str, hmac_key: str) -> str:
@@ -34,11 +35,16 @@ def verify_record_hmac_if_configured(
     seq: Any,
     hmac_key: Optional[str] = None,
 ) -> None:
-    """Verifies record external HMAC signature when BINTRA_AUDIT_HMAC_KEY is active."""
+    """Verifies record external HMAC signature, refusing downgrade on signed records when key is unset."""
     key = hmac_key if hmac_key is not None else get_audit_hmac_key()
+    rec_hmac = str(rec.get("record_hmac") or "").strip().lower()
     if not key:
+        if rec_hmac:
+            raise AuditIntegrityError(
+                f"Audit log tamper detected in '{file_path}' at sequence {seq}: "
+                "downgrade refused because record carries 'record_hmac' but BINTRA_AUDIT_HMAC_KEY is unset"
+            )
         return
-    rec_hmac = str(rec.get("record_hmac") or "").lower()
     expected = compute_record_hmac(str(rec.get("record_hash") or ""), key).lower()
     if not rec_hmac or not hmac.compare_digest(rec_hmac, expected):
         raise AuditIntegrityError(

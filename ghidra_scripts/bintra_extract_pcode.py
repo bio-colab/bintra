@@ -3,11 +3,57 @@
 # @menupath Tools.Bintra.Run Python Semantic Deobfuscation Bridge
 
 import hashlib
+import hmac
 import os
 import sys
 import json
 import subprocess
 import tempfile
+
+
+def compute_export_content_sha256(payload):
+    """Computes canonical SHA-256 digest over exported Ghidra program metadata and functions."""
+    content_canon = json.dumps(
+        {
+            "program_name": str(payload.get("program_name") or ""),
+            "image_base": str(payload.get("image_base") or ""),
+            "sha256": str(payload.get("sha256") or "").lower(),
+            "functions": payload.get("functions") or [],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(content_canon.encode("utf-8")).hexdigest()
+
+
+def build_export_provenance_artifacts(payload, target_sha256=None, hmac_key=None):
+    """Populates canonical export_content_sha256 and sidecar provenance manifest (HMAC-signed when configured)."""
+    resolved_sha = str(target_sha256 or payload.get("sha256") or "").lower()
+    if resolved_sha and not payload.get("sha256"):
+        payload["sha256"] = resolved_sha
+
+    export_content_sha256 = compute_export_content_sha256(payload)
+    payload["export_content_sha256"] = export_content_sha256
+
+    provenance_manifest = {
+        "program_name": str(payload.get("program_name") or ""),
+        "target_sha256": resolved_sha,
+        "export_content_sha256": export_content_sha256,
+    }
+    raw_key = os.environ.get("BINTRA_PROVENANCE_HMAC_KEY") if hmac_key is None else hmac_key
+    raw_key_str = str(raw_key or "")
+    if raw_key_str.strip():
+        anchor_sha = resolved_sha or str(payload.get("sha256") or "").lower()
+        sig_msg = ("%s:%s" % (anchor_sha, export_content_sha256)).encode("utf-8")
+        provenance_manifest["hmac_sha256"] = hmac.new(
+            raw_key_str.encode("utf-8"),
+            sig_msg,
+            hashlib.sha256,
+        ).hexdigest().lower()
+
+    payload["provenance_manifest"] = provenance_manifest
+    return provenance_manifest
 
 def serialize_varnode(vn, current_prog):
     if vn is None:
@@ -192,19 +238,7 @@ def run():
         "functions_count": len(funcs_data),
         "functions": funcs_data
     }
-    content_canon = json.dumps(
-        {
-            "program_name": payload["program_name"],
-            "image_base": payload["image_base"],
-            "sha256": payload["sha256"] or "",
-            "functions": payload["functions"],
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    export_content_sha256 = hashlib.sha256(content_canon.encode("utf-8")).hexdigest()
-    payload["export_content_sha256"] = export_content_sha256
+    provenance_manifest = build_export_provenance_artifacts(payload, target_sha256=target_sha256)
 
     # Write export JSON inside authorized Bintra workspace
     ws_dir = os.path.join(os.path.expanduser("~"), ".bintra", "workspace")
@@ -222,15 +256,7 @@ def run():
     with open(export_path, "w") as f:
         json.dump(payload, f, indent=2)
     with open(export_path + ".provenance.json", "w") as pf:
-        json.dump(
-            {
-                "program_name": payload["program_name"],
-                "target_sha256": target_sha256,
-                "export_content_sha256": export_content_sha256,
-            },
-            pf,
-            indent=2,
-        )
+        json.dump(provenance_manifest, pf, indent=2)
 
     # Invoke Bintra
     python_exe = os.environ.get("PYTHON_EXE", "python")

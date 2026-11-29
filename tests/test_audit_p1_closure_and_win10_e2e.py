@@ -310,22 +310,123 @@ class TestP1SecurityClosureAndTamperGates(unittest.TestCase):
                 self.assertTrue(prov_signed["hmac_verified"])
                 self.assertEqual(prov_signed["hmac_status"], "VERIFIED")
 
+    def test_audit_hmac_downgrade_refusal_and_ghidra_exporter_parity(self) -> None:
+        import importlib.util
+        from analysis_orchestrator import BinaryTriageOrchestrator
+        from ghidra_export_store import GhidraExportStore
+
+        # 1. Audit log signed with BINTRA_AUDIT_HMAC_KEY MUST fail closed if key is stripped/unset
+        signed_log = os.path.join(self.log_dir, "audit_downgrade.jsonl")
+        orig_seg_max = AuditLogger._segment_max_bytes
+        try:
+            AuditLogger._segment_max_bytes = 1
+            with mock.patch.dict(os.environ, {"BINTRA_AUDIT_HMAC_KEY": "downgrade-test-key"}):
+                AuditLogger.clear()
+                AuditLogger.set_log_file(signed_log)
+                AuditLogger.log_decision("smoke_test", "op_signed_1", self.ws_dir, "ALLOW_SCOPED", "ok")
+                # Also verify in-memory check refuses missing key while record_hmac is present
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("BINTRA_AUDIT_HMAC_KEY", None)
+                    mem_downgrade = AuditLogger._verify_memory_journal()
+                    self.assertFalse(mem_downgrade["is_valid"])
+                    self.assertIn("downgrade refused", mem_downgrade["error"])
+                AuditLogger.log_decision("smoke_test", "op_signed_2", self.ws_dir, "ALLOW_SCOPED", "ok")
+                # Populate sealed cache under valid key
+                sealed_res = AuditLogger.verify_audit_chain(signed_log, full_verify=False)
+                self.assertTrue(sealed_res["is_valid"])
+                AuditLogger.clear()
+                rec_ok = AuditLogger.recover_chain_from_disk(signed_log)
+                self.assertTrue(rec_ok["recovered"] or "sealed_anchor_sequence" in rec_ok)
+                # Populate .sealedcache.json via ensure_chain_continuity while keyed
+                AuditLogger.ensure_chain_continuity(signed_log)
+        finally:
+            AuditLogger._segment_max_bytes = orig_seg_max
+
+        # Unset key -> disk, cached sealed anchor, and recovery MUST fail closed
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BINTRA_AUDIT_HMAC_KEY", None)
+            AuditLogger.clear()
+            cached_downgrade = AuditLogger.verify_audit_chain(signed_log, full_verify=False)
+            self.assertFalse(cached_downgrade["is_valid"])
+            self.assertIn("downgrade refused", cached_downgrade["error"])
+            disk_downgrade = AuditLogger.verify_audit_chain(signed_log, full_verify=True)
+            self.assertFalse(disk_downgrade["is_valid"])
+            self.assertIn("downgrade refused", disk_downgrade["error"])
+            with self.assertRaises(AuditIntegrityError):
+                AuditLogger.recover_chain_from_disk(signed_log)
+            with self.assertRaises(AuditIntegrityError):
+                AuditLogger.ensure_chain_continuity(signed_log, rotate_on_corrupt=True)
+
+        # Reset tamper state so subsequent tests start cleanly
+        AuditLogger.clear()
+        AuditLogger.set_log_file(self.log_file)
+
+        # 2. Ghidra exporter script bintra_extract_pcode produces manifests accepted by verifier
+        script_path = os.path.join(os.path.dirname(SRC_DIR), "ghidra_scripts", "bintra_extract_pcode.py")
+        spec = importlib.util.spec_from_file_location("bintra_extract_pcode", script_path)
+        assert spec and spec.loader
+        extractor_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(extractor_mod)
+
+        target_sha = _sha256_file(self.target_pe)
+        exported_payload = {
+            "program_name": "victim.exe",
+            "image_base": "0x400000",
+            "sha256": target_sha,
+            "functions": [{"name": "entry", "entry_rva": "0x1000", "pcode_ops": []}],
+        }
+        with mock.patch.dict(os.environ, {"BINTRA_PROVENANCE_HMAC_KEY": "exporter-parity-key"}):
+            manifest = extractor_mod.build_export_provenance_artifacts(exported_payload, target_sha256=target_sha)
+            self.assertIn("hmac_sha256", manifest)
+            parity_export = os.path.join(self.ws_dir, "exporter_parity.json")
+            with open(parity_export, "w", encoding="utf-8") as fh:
+                json.dump(exported_payload, fh)
+            with open(parity_export + ".provenance.json", "w", encoding="utf-8") as pfh:
+                json.dump(manifest, pfh)
+
+            with GhidraExportStore.from_path(parity_export) as store:
+                prov_res, is_crypto, _ = BinaryTriageOrchestrator.verify_ghidra_export_provenance(
+                    store, target_sha256=target_sha, target_filename="victim.exe"
+                )
+                self.assertTrue(is_crypto)
+                self.assertTrue(prov_res["hmac_verified"])
+                self.assertEqual(prov_res["hmac_status"], "VERIFIED")
+                self.assertEqual(prov_res["status"], "VERIFIED_CRYPTOGRAPHIC_HASH")
+
+            # Remove sidecar to verify embedded provenance_manifest fallback also verifies HMAC
+            os.remove(parity_export + ".provenance.json")
+            with GhidraExportStore.from_path(parity_export) as store_emb:
+                prov_emb, is_crypto_emb, _ = BinaryTriageOrchestrator.verify_ghidra_export_provenance(
+                    store_emb, target_sha256=target_sha, target_filename="victim.exe"
+                )
+                self.assertTrue(is_crypto_emb)
+                self.assertTrue(prov_emb["hmac_verified"])
+                self.assertEqual(prov_emb["hmac_status"], "VERIFIED")
+
     @unittest.skipUnless(sys.platform == "win32", "Requires live Windows host binaries")
     def test_live_windows_system_binary_integration_and_zero_mutation(self) -> None:
         """
-        Real integration test against native Windows system binaries (notepad.exe / kernel32.dll)
+        Real integration test against native Windows system binaries (SnippingTool.exe / notepad.exe / kernel32.dll)
         proving full read-only triage/dependency/catalog analysis with unchanged target SHA-256.
         """
+        import platform
+
         sys32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
         notepad = os.path.join(sys32, "notepad.exe")
         kernel32 = os.path.join(sys32, "kernel32.dll")
+        snipping = os.path.join(sys32, "SnippingTool.exe")
         sample = notepad if os.path.isfile(notepad) else sys.executable
         sample_copy = os.path.join(self.target_dir, os.path.basename(sample))
         shutil.copy2(sample, sample_copy)
 
+        win_ver = sys.getwindowsversion()
+        self.assertGreaterEqual(win_ver.major, 10)
+        self.assertTrue(platform.platform())
+
         sys_before = _sha256_file(sample)
         copy_before = _sha256_file(sample_copy)
         k32_before = _sha256_file(kernel32) if os.path.isfile(kernel32) else None
+        snip_before = _sha256_file(snipping) if os.path.isfile(snipping) else None
 
         cli_py = os.path.join(SRC_DIR, "cli.py")
         out_md = os.path.join(self.ws_dir, "win10_live_triage.md")
@@ -351,7 +452,7 @@ class TestP1SecurityClosureAndTamperGates(unittest.TestCase):
         self.assertEqual(cat_res["status"], "success")
         self.assertIn("Windows", cat_res["stdout"])
 
-        # Inspect real System32 kernel32.dll read-only via MCP
+        # Inspect real System32 DLL/EXE binaries read-only via MCP
         srv = BintraMcpServer(workspace_root=self.ws_dir)
         if os.path.isfile(kernel32):
             k32_resp = srv.handle_tools_call({
@@ -360,6 +461,13 @@ class TestP1SecurityClosureAndTamperGates(unittest.TestCase):
             })
             self.assertFalse(k32_resp["isError"])
             self.assertEqual(_sha256_file(kernel32), k32_before)
+        if os.path.isfile(snipping):
+            snip_resp = srv.handle_tools_call({
+                "name": "bintra_pe_deep_forensics",
+                "arguments": {"file_path": snipping},
+            })
+            self.assertFalse(snip_resp["isError"])
+            self.assertEqual(_sha256_file(snipping), snip_before)
 
         # Cryptographic proof of zero byte mutation on target binaries
         self.assertEqual(_sha256_file(sample), sys_before)

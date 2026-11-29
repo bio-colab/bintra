@@ -771,7 +771,8 @@ class BinaryTriageOrchestrator:
                     False,
                 )
             hmac_sig = str((manifest or {}).get("hmac_sha256") or "").lower()
-            hmac_key = os.environ.get("BINTRA_PROVENANCE_HMAC_KEY")
+            raw_hmac_key = os.environ.get("BINTRA_PROVENANCE_HMAC_KEY") or ""
+            hmac_key = raw_hmac_key if raw_hmac_key.strip() else ""
             if hmac_key:
                 if not hmac_sig:
                     return (

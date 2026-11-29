@@ -52,6 +52,8 @@ _TAMPER_MARKERS = (
     "corrupt json",
     "invalid json",
     "malformed sealed",
+    "hmac",
+    "downgrade",
 )
 
 
@@ -265,11 +267,10 @@ class AuditLogger:
                 bounds_ok = bounds is None or bounds == (prev_seq, entry["next_seq"] - 1)
                 hmac_key = get_audit_hmac_key()
                 hmac_ok = True
-                if hmac_key:
-                    try:
-                        verify_record_hmac_if_configured(tail, seg_path, tail.get("sequence"), hmac_key=hmac_key)
-                    except AuditIntegrityError:
-                        hmac_ok = False
+                try:
+                    verify_record_hmac_if_configured(tail, seg_path, tail.get("sequence"), hmac_key=hmac_key)
+                except AuditIntegrityError:
+                    hmac_ok = False
                 if (
                     bounds_ok
                     and hmac_ok
@@ -789,15 +790,14 @@ class AuditLogger:
                     "error": f"Tamper detected at sequence {idx}: payload hash mismatch",
                     "failed_sequence": idx,
                 }
-            if hmac_key:
-                try:
-                    verify_record_hmac_if_configured(rec, "<in-memory>", idx, hmac_key=hmac_key)
-                except AuditIntegrityError as exc:
-                    return {
-                        "is_valid": False,
-                        "error": str(exc),
-                        "failed_sequence": idx,
-                    }
+            try:
+                verify_record_hmac_if_configured(rec, "<in-memory>", idx, hmac_key=hmac_key)
+            except AuditIntegrityError as exc:
+                return {
+                    "is_valid": False,
+                    "error": str(exc),
+                    "failed_sequence": idx,
+                }
             expected_prev = rec.get("record_hash")
 
         return {

@@ -102,6 +102,38 @@ def _deny(reason: str, cap: Optional[Capability]) -> AccessDecision:
     return AccessDecision(verdict="DENY", reason=reason, capability=cap)
 
 
+def _mcp_tool_policy_snapshot() -> Dict[str, Any]:
+    """Returns canonical MCP tool classification snapshot when the MCP package is importable."""
+    mod = None
+    for mod_name in ("bintra_mcp.config", "src.bintra_mcp.config"):
+        try:
+            mod = __import__(mod_name, fromlist=["SIDE_EFFECT_CAPABLE_TOOLS", "TOOL_SECURITY_METADATA"])
+            break
+        except ImportError:
+            continue
+    if mod is None:
+        return {"available": False, "side_effect_tools": [], "tools": {}}
+    side_effects = sorted(str(name) for name in getattr(mod, "SIDE_EFFECT_CAPABLE_TOOLS", ()))
+    meta = getattr(mod, "TOOL_SECURITY_METADATA", {}) or {}
+    tools_canon = {
+        str(name): [str(spec[0]), str(spec[1]), spec[2] if len(spec) > 2 else None]
+        for name, spec in sorted(meta.items(), key=lambda kv: str(kv[0]))
+    }
+    return {
+        "available": True,
+        "side_effect_tools": side_effects,
+        "tools": tools_canon,
+    }
+
+
+def _capability_matrix_snapshot() -> Dict[str, List[str]]:
+    """Returns deterministic snapshot of component capability grants."""
+    return {
+        str(comp): sorted(_cap_label(cap) for cap in caps)
+        for comp, caps in sorted(CapabilityRegistry.COMPONENT_CAPABILITIES.items(), key=lambda kv: str(kv[0]))
+    }
+
+
 class PolicyEngine:
     """
     Evaluates every AccessRequest against formal non-destructive security rules.
@@ -366,6 +398,8 @@ class PolicyEngine:
             "audit_hmac": bool(os.environ.get("BINTRA_AUDIT_HMAC_KEY", "").strip()),
             "audit_segment_max_bytes": resolve_audit_segment_max_bytes(),
             "prohibited_hazards": sorted(c.value for c in PROHIBITED_HAZARDS),
+            "capability_matrix": _capability_matrix_snapshot(),
+            "mcp_tool_policy": _mcp_tool_policy_snapshot(),
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]

@@ -5,7 +5,7 @@
 
 ## 1. الهوية الهندسية ونظرة عامة (Executive Overview)
 
-يقدم هذا التوثيق البنية المعمارية الشاملة لمنظومة **القياس الحي عن بُعد (Runtime Telemetry)** والتحليل الجنائي للانهيارات البرمجية والتنميط الطولي للموارد والربط التفاعلي المباشر مع بيئات فك التجميع الساكنة (Ghidra Decompiler) في مشروع `Bintra` (الإصدار `v1.1.0`).
+يقدم هذا التوثيق البنية المعمارية الشاملة لمنظومة **القياس الحي عن بُعد (Runtime Telemetry)** والتحليل الجنائي للانهيارات البرمجية والتنميط الطولي للموارد والربط التفاعلي المباشر مع بيئات فك التجميع الساكنة (Ghidra Decompiler) في مشروع `Bintra` (الإصدار `v1.2.0`).
 
 تتكامل المنظومة عبر 4 مراحل هندسية متعاقبة ومترابطة رياضياً وتطبيقياً:
 1. **المرحلة الأولى (Phase 1):** فحص وتصنيف بنية الذاكرة الافتراضية للعمليات الحية، وقراءة القيم سلبياً (`PROCESS_VM_READ`)، والبحث الأولي/اللاحق، ومسح سلاسل المؤشرات، واستنتاج بنى البيانات (`VirtualMemoryInspector`, `ProcessMemoryScanner`).
@@ -134,13 +134,16 @@ flowchart TD
 
 ## 4. نتائج التدقيق والاختبارات الشاملة (Verification Matrix)
 
-تم التحقق من كافة المكونات عبر حزمة الاختبارات المؤتمتة الكاملة (36 ملف اختبار، إجمالي `466` اختباراً تغطي `440+` مسار تحقق على ويندوز ولينكس):
+تم التحقق من كافة المكونات عبر حزمة الاختبارات المؤتمتة الكاملة (43 ملف اختبار، إجمالي `528` اختباراً تغطي `440+` مسار تحقق على ويندوز ولينكس):
 
 ```text
 ======================================================================
-Bintra Test Suites Verification Summary (36 Files / 466 Tests):
+Bintra Test Suites Verification Summary (43 Files / 528 Tests):
 - test_suite.py (Core Binary & Neural Engines):              123 Tests  [PASS]
-- test_neon_sota_evolution_v2.py (v2 Triage/Sim/MCP):         41 Tests  [PASS]
+- test_neon_sota_evolution_v2.py (Triage/Sim/MCP):            41 Tests  [PASS]
+- test_orchestration_capabilities.py (DAG/WAL/Fencing):       12 Tests  [PASS]
+- test_audit_p1_closure_and_win10_e2e.py (P1/HMAC/Win10):      6 Tests  [PASS]
+- test_security_kernel_smoke.py (Security Kernel Smoke):      18 Tests  [PASS]
 - test_security_remediation.py (MCP Guard & Schema):          16 Tests  [PASS]
 - test_real_world_campaign_regressions.py (WSP/Audit/RCA):    15 Tests  [PASS]
 - test_virtual_memory_inspector.py (Phase 1 VAD & Scan):      14 Tests  [PASS]
@@ -149,9 +152,9 @@ Bintra Test Suites Verification Summary (36 Files / 466 Tests):
 - test_audit_remediations.py (Audit, CLI, Bridge & Docs):     10 Tests  [PASS]
 - test_crash_rca_engine.py (Phase 2 Crash RCA):                4 Tests  [PASS]
 - test_runtime_telemetry_pipeline.py (Phase 5 E2E):            1 Test   [PASS]
-- (plus 26 additional unit, hardware, registry & forensics suites: 215 Tests)
+- (plus 30 additional unit, hardware, registry & forensics suites: 245 Tests)
 ----------------------------------------------------------------------
-TOTAL VERIFIED TESTS:                   466 Tests (440+ suite)  [PASS]
+TOTAL VERIFIED TESTS:                   528 Tests (440+ suite)  [PASS]
 ======================================================================
 ```
 

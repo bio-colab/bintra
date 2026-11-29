@@ -288,7 +288,7 @@ class TestSotaAuditEnhancements(unittest.TestCase):
         resp_latest = server.handle_initialize(init_req_latest)
         self.assertEqual(resp_latest["protocolVersion"], "2026-07-28")
         self.assertIn("2026-07-28", resp_latest["supportedProtocolVersions"])
-        self.assertEqual(resp_latest["serverInfo"]["version"], "1.1.0")
+        self.assertEqual(resp_latest["serverInfo"]["version"], "1.2.0")
 
         # 2. Request legacy version 2024-11-05
         init_req_legacy = {"protocolVersion": "2024-11-05", "capabilities": {}}

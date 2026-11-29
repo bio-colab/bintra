@@ -3,7 +3,7 @@ name: bintra-etw-telemetry
 description: Inspect Event Tracing for Windows (ETW) sessions/providers and capture process-scoped temporal causality timelines using Bintra native Advapi32 OpenTraceW/ProcessTrace consumer, Event Log polling, and Toolhelp32 module-delta tracking.
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: runtime-telemetry
 ---
 

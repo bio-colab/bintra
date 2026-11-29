@@ -3,7 +3,7 @@ name: bintra-binary-dissection
 description: Inspect, deobfuscate, disassemble, semantically match, and perceptually audit Windows PE32/PE32+ executables (.exe, .dll) or raw machine code hex streams using Bintra. Use when analyzing binary anatomy, ASLR/DEP/CFG mitigations, section entropy, eliminating algebraic opaque predicates and CFF dispatcher loops, matching assembly routines across x86-64 and ARM64, or evaluating the 10 Metaphorical Senses.
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: binary-analysis
 ---
 

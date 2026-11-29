@@ -58,7 +58,11 @@ from windows_intelligence.runtime_telemetry import (
     CrashRootCauseAnalyzer, EtwLiveCaptureSession, EtwTimelineCorrelator
 )
 from ghidra_live_bridge import GhidraLiveBridgeServer, GhidraLiveBridgeClient
-from security import ExecutionGuard, Capability
+from orchestration import (
+    TaskOrchestrator, ExecutionStateStore, TaskGraph, TaskStep,
+    CircuitBreaker, RuntimeCapabilityProbe, ResourceAdmissionGate, compute_policy_fingerprint
+)
+from security import ExecutionGuard, PolicyEngine, Capability, AuditLogger
 ```
 
 ---
@@ -181,7 +185,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 
 *(Archived experimental lineage outside core v1.1 scope per `SCOPE.md`: `bintra synthesize-weights --archived-lineage ...`.)*
 
-> **Audit Integrity & Failure Disclosures:** Mutation commands (`patch`, `patch-binary`, `patch-weights`, confirmed `update --yes`) fail closed (`AUDIT_INIT_FAILED`) if the hash-chained audit log cannot be recovered or written. Read-only commands surface persistent log degradation via `"audit_degraded": true` and `audit_degraded_reason`.
+> **Audit Integrity, HMAC Trust Anchors & Failure Disclosures:** Mutation commands (`patch`, `patch-binary`, `patch-weights`, confirmed `update --yes`) fail closed (`AUDIT_INIT_FAILED`) if the hash-chained audit log cannot be recovered or written. Read-only commands surface persistent log degradation via `"audit_degraded": true` and `audit_degraded_reason`. Optional `BINTRA_AUDIT_HMAC_KEY` enforces HMAC-SHA256 record authentication with strict fail-closed downgrade refusal if signed records appear without the key; `BINTRA_PROVENANCE_HMAC_KEY` enforces HMAC-SHA256 verification on Ghidra `.provenance.json` manifests (active across `bintra_extract_pcode.py`, `BintraGhidraBridge.java`, and `verify_ghidra_export_provenance`).
 
 ---
 
@@ -222,9 +226,9 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 
 ---
 
-## 6. Deep Reverse Engineering & AI Discoverability Additions (v1.1 Upgrade)
+## 6. Deep Reverse Engineering, Orchestration & AI Discoverability Additions (v1.1 - v1.2)
 
-All 8 read-only Deep Reverse Engineering & Discoverability tools below (`cap.file.read`) operate **cross-platform** on static PE binaries and Ghidra exports (alongside `bintra_python_bytecode` and `bintra_cpython_memory_forensics` in Tier 4):
+All 8 read-only Deep Reverse Engineering & Discoverability tools below (`cap.file.read`) operate **cross-platform** on static PE binaries and Ghidra exports (alongside `bintra_python_bytecode` and `bintra_cpython_memory_forensics` in Tier 4). `bintra_triage_binary` and `bintra triage` execute through `TaskOrchestrator` with SQLite WAL attempt fencing, bounded worker budgets, cooperative cancellation, circuit breakers, `policy_fingerprint`, and `--summary-only` / `summary_only` payload compaction:
 
 | MCP Tool | CLI Command | Purpose |
 |:---|:---|:---|

@@ -1,9 +1,9 @@
 ---
 name: bintra
-description: Master agent skill for Bintra v1.1.0. Autonomous, continuous semantic reverse engineering, deobfuscation, cross-architecture matching (x86-64 vs ARM64), safe surgical binary patching, Windows system forensics (crashes, file locks, driver conflicts), and weight-space neural program analysis for compiled Windows software (.exe, .dll, PE32/PE32+) and embedded AI models (Safetensors, ONNX, DirectML).
+description: Master agent skill for Bintra v1.2.0. Autonomous, continuous semantic reverse engineering, deobfuscation, cross-architecture matching (x86-64 vs ARM64), safe surgical binary patching, Windows system forensics (crashes, file locks, driver conflicts), and weight-space neural program analysis for compiled Windows software (.exe, .dll, PE32/PE32+) and embedded AI models (Safetensors, ONNX, DirectML).
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tool_count: 51
   subskills:
     - bintra-binary-dissection
@@ -208,7 +208,7 @@ bintra decompile --model <in> --tensor <name> [--layer 0] [--head 0] [--num-head
 bintra diff-weights --baseline <orig> --patched <new> --tensor <name>
 bintra probe-trace --model <in> --prompt "<text>" [--max-tokens 32]
 bintra verify-behavior --baseline <orig> --patched <new> [--tolerance 0.005]
-# (Archived experimental command out of core v1.1 scope per SCOPE.md: bintra synthesize-weights --archived-lineage ...)
+# (Archived experimental command out of core scope per SCOPE.md: bintra synthesize-weights --archived-lineage ...)
 bintra update [--check | --yes] [--branch main] [--ref <tag_or_sha>]   # alias: self-update
 ```
 
@@ -220,7 +220,7 @@ bintra update [--check | --yes] [--branch main] [--ref <tag_or_sha>]   # alias: 
 ## 5. Deep Forensics, Triage, Profiling & Capability Discovery (51 MCP Tools)
 
 - **Self-Discovery:** Start with `bintra_list_capabilities` (`bintra capabilities`) to map all 51 tools by host compatibility (`cross_platform`, `windows_native`, `ghidra_required`); `bintra_list_capabilities` publishes a structured MCP `outputSchema`.
-- **Unified Triage (`bintra_triage_binary` / `bintra triage`):** Orchestrates PE inspection, deep `.pdata`/RTTI/PDB forensics, Authenticode verification, obfuscation detection, 10-Sense perception, embedded-AI scan, and trailing slack/overlay forensics, with optional Crash RCA and Ghidra fusion plus `--format md` deterministic reporting.
+- **Unified Triage (`bintra_triage_binary` / `bintra triage`):** Orchestrates PE inspection, deep `.pdata`/RTTI/PDB forensics, Authenticode verification, obfuscation detection, 10-Sense perception, embedded-AI scan, and trailing slack/overlay forensics via `TaskOrchestrator` (`policy_fingerprint`, bounded retries/timeouts, WAL idempotency), with optional Crash RCA, Ghidra provenance-checked fusion (`BINTRA_PROVENANCE_HMAC_KEY`), `--summary-only` / `summary_only`, and `--format md` deterministic reporting.
 - **Longitudinal Leak Profiling & Slack Auditing:** `bintra_profile_process` (`proc-profile`, bounded `samples_count` `[2, 120]` default `10` and `interval_seconds` `[0.01, 10.0]` default `0.2`) samples Private Bytes, Win32 handles, GDI/USER object counts, threads, and working set to classify sustained vs plateau growth; `bintra_inspect_slack_space` (`slack-audit`) inspects PE overlays and RTF/XML/JSON trailing EOF padding.
 - **PE Deep Forensics (`bintra_pe_deep_forensics`):** Recovers x64 `.pdata` `RUNTIME_FUNCTION` boundaries, MSVC RTTI classes/`vftables`, and offline local PDB/RSDS matches.
 - **Semantic Binary Diffing (`bintra_binary_diff`):** Compares PE binaries or Ghidra exports using WL-CFG subtree hashing + 64-D P-Code cosine + API/String anchor Jaccard.

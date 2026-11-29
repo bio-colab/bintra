@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/bio-colab/bintra/actions/workflows/windows-ci.yml"><img src="https://github.com/bio-colab/bintra/actions/workflows/windows-ci.yml/badge.svg" alt="Bintra Cross-Platform CI"></a>
-  <a href="https://github.com/bio-colab/bintra/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/Release-v1.1.0-purple.svg" alt="Latest Release"></a>
+  <a href="https://github.com/bio-colab/bintra/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/Release-v1.2.0-purple.svg" alt="Latest Release"></a>
   <a href="https://www.microsoft.com/windows"><img src="https://img.shields.io/badge/Platform-Windows_10_%2F_11_%2F_Server-blue.svg?logo=windows" alt="Platform"></a>
   <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-blue.svg?logo=python" alt="Python"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License"></a>
@@ -142,6 +142,7 @@ bintra/
 │   └── PULL_REQUEST_TEMPLATE.md   # Pull request checklist
 ├── AGENTS.md                      # AI coding agent operating guide & MCP/CLI matrix
 ├── CODE_OF_CONDUCT.md             # Contributor covenant & standards
+├── CHANGELOG.md                   # Cumulative release history from v1.0.0 to v1.2.0
 ├── CONTRIBUTING.md                # Development and contribution guide
 ├── install.bat                    # 1-Click Windows batch installer (Double-clickable)
 ├── install.ps1                    # Automated PowerShell installer & PATH configurator
@@ -151,7 +152,7 @@ bintra/
 ├── requirements.txt               # Lightweight runtime dependencies (numpy, capstone)
 ├── SAFETY_POLICY.md               # Non-destructive execution & Safety Kernel policy
 ├── SCOPE.md                       # Active RE scope & archived lineage policy
-├── SECURITY.md                    # Vulnerability reporting & audit chain contract
+├── SECURITY.md                    # Vulnerability reporting, audit chain & HMAC trust anchors
 ├── assets/                        # Official brand marks, banners, icons & visual identity
 ├── benchmarks/
 │   └── real_world_windows/        # Host-driven 8-level Windows benchmark campaign & RESULTS.md
@@ -163,6 +164,7 @@ bintra/
 │   ├── bintra_cli/                # Lazy command registry + per-domain CLI handlers (commands/*.py)
 │   ├── bintra_mcp/                # MCP tool schemas (tool_schemas.py) + per-domain tool handler mixins (tools/*.py)
 │   ├── analysis_orchestrator.py   # Unified read-only binary triage & cross-domain evidence orchestrator
+│   ├── orchestration/             # Policy-governed DAG runner, WAL idempotency/fencing store, circuit breakers & probes
 │   ├── mcp_server.py              # JSON-RPC 2.0 stdio MCP transport (`bintra-mcp`, 51 tools, resources, prompts)
 │   ├── binary_neural_engine.py    # PE binary analysis, deobfuscator & patcher
 │   ├── bintra_engine.py           # Weight-space SVD & circuit decompiler
@@ -175,15 +177,16 @@ bintra/
 │   ├── python_intelligence.py     # Python bytecode & frozen binary forensics
 │   ├── python_package_intelligence.py # CPython runtime & package intelligence
 │   ├── token_telemetry.py         # Session telemetry tracker
-│   ├── security/                  # ExecutionGuard, AuditLogger & Reference Monitor
+│   ├── security/                  # Modular ExecutionGuard, PolicyEngine, CapabilityRegistry, PathIdentity, AuditLogger (HMAC-capable)
 │   └── windows_intelligence/      # Process, Device, Registry, Network, Slack & Crash Diagnostics
-├── tests/                         # 482 automated unit, sensory, runtime telemetry & security tests
+├── tests/                         # 528 automated tests across 43 suites (440+ unit, sensory, orchestration, runtime & security checks)
 └── docs/                          # Architecture, Roadmap, runtime telemetry & historical evaluations (docs/history)
     ├── architecture.md            # Master architecture & formal model
     ├── ROADMAP.md                 # Strategic direction, tech evaluation & roadmap
     ├── RUNTIME_TELEMETRY_AND_CRASH_ANALYSIS.md  # Live memory/ETW/crash pipeline reference
     └── releases/
-        └── v1.0.0.md              # Frozen v1.0.0 release notes archive
+        ├── v1.0.0.md              # Frozen v1.0.0 release notes archive
+        └── v1.2.0.md              # v1.2.0 orchestration, security kernel & HMAC hardening release notes
 ```
 
 ---
@@ -292,7 +295,7 @@ echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | bintra-mcp
 ```
 Output:
 ```json
-{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "supportedProtocolVersions": ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"], "serverInfo": {"name": "bintra", "version": "1.1.0"}}}
+{"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2024-11-05", "supportedProtocolVersions": ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"], "serverInfo": {"name": "bintra", "version": "1.2.0"}}}
 ```
 
 ---
@@ -326,8 +329,8 @@ bintra scan-hybrid --file application.exe
 # Holistic multi-modal binary inspection & 10 Metaphorical Senses evaluation
 bintra sense --file application.exe --hex "55 48 89 e5 5d c3"
 
-# End-to-end unified triage, deep .pdata/RTTI/PDB forensics, semantic binary diff, slack/overlay & Python bytecode
-bintra triage --file "C:\Windows\System32\notepad.exe" --format md --output .\workspace\triage.md
+# End-to-end unified triage (--summary-only omits heavy graphs), deep .pdata/RTTI/PDB forensics, semantic binary diff, slack/overlay & Python bytecode
+bintra triage --file "C:\Windows\System32\notepad.exe" --format md --output .\workspace\triage.md --summary-only
 bintra pe-forensics --file application.exe
 bintra diff-binaries --baseline v1.exe --target v2.exe --mode pe
 bintra slack-audit --file installer.exe
@@ -449,7 +452,7 @@ bintra update --yes
 
 ### Running the Test Suite
 ```powershell
-# Run the complete test suite (477 tests across 37 suites, sustaining 440+ unit, sensory, runtime telemetry & security tests)
+# Run the complete test suite (528 tests across 43 suites, sustaining 440+ unit, sensory, orchestration, runtime & security checks)
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
@@ -527,7 +530,8 @@ See [`TEST_PLAN.md`](benchmarks/real_world_windows/TEST_PLAN.md) for pass criter
 5. **Runtime Telemetry, Memory Integrity & Audit Persistence Contracts:**
    - **Strict Read-Only Process Introspection:** Live memory scanning (`bintra_memory_scan`, `bintra_pointer_scan`, `bintra_struct_dissect`) uses `PROCESS_VM_READ | PROCESS_QUERY_INFORMATION` only and requires an explicit workspace-scoped `--session-file` / `session_id` without altering target process memory.
    - **Hybrid Native ETW + Non-Elevated Fallbacks:** `EtwCaptureEngine` attempts real-time native `OpenTraceW` / `ProcessTrace` trace consumption (requiring Administrator or Performance Log Users privileges) and falls back cleanly on standard non-elevated Windows sessions to Toolhelp32 module snapshots (`CreateToolhelp32Snapshot`) and `WEVTAPI` Windows Event Log channels, explicitly reporting `event_sources` and `has_native_etw_events`.
-   - **Audit Persistence & Fail-Closed CLI:** Mutating CLI actions (`patch`, `patch-binary`, `patch-weights`, and `update --yes`/`--confirm`) require strict fail-closed `AuditLogger` initialization (`AUDIT_INIT_FAILED`), while read-only CLI inspections signal degraded logging transparently via `"audit_degraded": true` and `"audit_degraded_reason"`.
+   - **Audit Persistence, HMAC Trust Anchors & Fail-Closed CLI:** Mutating CLI actions (`patch`, `patch-binary`, `patch-weights`, and `update --yes`/`--confirm`) require strict fail-closed `AuditLogger` initialization (`AUDIT_INIT_FAILED`), while read-only CLI inspections signal degraded logging transparently via `"audit_degraded": true` and `"audit_degraded_reason"`. Optional `BINTRA_AUDIT_HMAC_KEY` signs audit chain records and refuses verification downgrades if signed `record_hmac` logs are inspected without the key; `BINTRA_PROVENANCE_HMAC_KEY` signs and verifies Ghidra `.provenance.json` manifests end-to-end. Active journals rotate into immutable sealed segments once `BINTRA_AUDIT_SEGMENT_MB` (default `2` MiB; `0` disables) is exceeded.
+   - **Policy-Governed DAG Orchestration (`src/orchestration/`):** `TaskOrchestrator` executes bounded, idempotent DAG workflows backed by SQLite WAL attempt fencing (`ExecutionStateStore`), cooperative cancellation events, bounded orphan worker ceilings, circuit breakers, and comprehensive `PolicyEngine.policy_fingerprint()` binding scope, capabilities, MCP tool metadata, and HMAC flags.
 
 ### Read-Only Reverse Engineering & Hardware Intelligence Capabilities
 - **Extended PE/COFF Inspection (`inspect` / `bintra_inspect_binary`):** Pure-Python parsing of **Rich Header** build entries, **TLS Callbacks**, **Load Config** (GuardCF, SafeSEH, Security Cookie), **Authenticode (`WIN_CERTIFICATE`)**, **CLR/.NET** headers, and vectorized PE checksums.

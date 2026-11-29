@@ -3,7 +3,7 @@ name: bintra-live-runtime-analysis
 description: Perform strictly read-only runtime memory inspection (VAD layout, PROCESS_VM_READ value scanning, multi-level pointer path discovery, 4-byte-granularity structure dissection, and MiniDump+VAD crash root-cause analysis) using Bintra Tier-3 tools.
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: runtime-telemetry
 ---
 

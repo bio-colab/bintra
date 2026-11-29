@@ -6,6 +6,7 @@ We actively provide security patches and bug remediation for the following versi
 
 | Version | Supported          |
 | ------- | ------------------ |
+| 1.2.x   | :white_check_mark: |
 | 1.1.x   | :white_check_mark: |
 | 1.0.x   | :white_check_mark: |
 | < 1.0   | :x:                |
@@ -27,7 +28,8 @@ Bintra is engineered with a fail-closed **Reference Monitor (`ExecutionGuard`)**
    - `ghidra-bridge --daemon` spawns a detached background instance of `cli.py ghidra-bridge --start` using `sys.executable`; its optional system temp discovery marker (`.bintra_bridge.json`) is mediated under `Capability.TEMPDIR_MARKER_WRITE` and can be suppressed with `--no-temp-marker` / `publish_temp_marker: false`.
    - `ghidra-headless` launches the user's local Ghidra `analyzeHeadless` batch runner on explicit CLI/MCP invocation.
    - `AuditLogger` stores tamper-evident JSONL journals in `~/.bintra/logs/audit.jsonl` outside individual workspaces by design.
-   - Once the active journal exceeds `BINTRA_AUDIT_SEGMENT_MB` (default 8 MB; `0` disables) after a full successful verification, it is sealed to `audit.jsonl.sealed.<first>-<last>.jsonl` and the next segment continues the same chain (its first `prev_hash` is the sealed tail's `record_hash`). Both `AuditLogger.recover_chain_from_disk` (on startup) and `AuditLogger.verify_audit_chain` cryptographically verify every sealed archive segment sequentially from genesis (`seq 0`, `prev_hash '0'*64`) through the active journal on disk.
+   - Once the active journal exceeds `BINTRA_AUDIT_SEGMENT_MB` (default `2` MiB, matching `DEFAULT_AUDIT_SEGMENT_MAX_BYTES = 2 * 1024 * 1024`; `0` disables) after a full successful verification, it is sealed to `audit.jsonl.sealed.<first>-<last>.jsonl` and the next segment continues the same chain (its first `prev_hash` is the sealed tail's `record_hash`). Both `AuditLogger.recover_chain_from_disk` (on startup) and `AuditLogger.verify_audit_chain` cryptographically verify every sealed archive segment sequentially from genesis (`seq 0`, `prev_hash '0'*64`) through the active journal on disk.
+   - **Optional Cryptographic Trust Anchors (`BINTRA_AUDIT_HMAC_KEY`, `BINTRA_PROVENANCE_HMAC_KEY`):** When configured, audit records carry `record_hmac` (HMAC-SHA256) and Ghidra exports sign `<export>.provenance.json` / `provenance_manifest` with `hmac_sha256`. Verification refuses downgrade fail-closed if signed `record_hmac` records (disk, sealed cache, tail, or memory journal) are inspected without `BINTRA_AUDIT_HMAC_KEY`, and `PolicyEngine.policy_fingerprint()` binds active workspace/target scope, capability matrix, MCP tool classification, HMAC flags, segment threshold, and prohibited hazards.
    - `FileUsageInspector` queries Windows Restart Manager (`RstrtMgr.dll`) and may open target paths with non-writing shared probe flags when checking exclusive locks.
 
 ---

@@ -3,7 +3,7 @@ name: bintra-ghidra-integration
 description: Connect Bintra to Ghidra using High P-Code vectorization, headless batch deobfuscation, and the authenticated localhost JSON-RPC 2.0 Live Bridge daemon (with queue+poll transaction lifecycle, RVA/VA awareness, and mediated markers).
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: ghidra-bridge
 ---
 

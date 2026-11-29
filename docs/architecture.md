@@ -155,7 +155,7 @@ graph TD
 
 1. **مواصفة المهارة الرئيسية والمهارات التخصصية:** اعتماد [`SKILL.md`](../skills/bintra/SKILL.md) كموجه موحد يغطي تحليل PE وواجهات ويندوز والقياس الحي.
 2. **محرك البايثون التنفيذي:** تزويد [`binary_neural_engine.py`](../src/binary_neural_engine.py) و[`bintra_engine.py`](../src/bintra_engine.py) بقدرات فحص الملفات التنفيذية، وكشف الشروط الصماء، والترقيع الجراحي، وتحليل الأوزان الهجينة.
-3. **التحقق التلقائي العابر للمنصات:** التحقق من المحركات عبر حزمة اختبارات شاملة (`466` اختباراً ضمن غطاء `440+` اختباراً على ويندوز ولينكس).
+3. **التحقق التلقائي العابر للمنصات:** التحقق من المحركات عبر حزمة اختبارات شاملة (`528` اختباراً عبر `43` ملفاً ضمن غطاء `440+` اختباراً على ويندوز ولينكس).
 
 ---
 
@@ -257,3 +257,13 @@ Handler modules are imported only when one of their commands runs, so start-up c
 - **PE/COFF Directory Coverage (`src/binary_neural_engine.py`):** `BinaryFormatInspector.inspect()` extracts Rich Header, TLS callbacks, Load Config, Authenticode certificates, and CLR/.NET metadata alongside chunked C-string reads and vectorized checksums.
 - **P-Code & Live Bridge (`src/ghidra_pcode_vectorizer.py`, `src/ghidra_live_bridge.py`):** `PcodeVectorizer.vectorize_high_function()` folds `ControlFlowGraphAnalyzer` cyclomatic complexity and back-edge density into 64-D embeddings; `GhidraLiveBridgeServer` exposes `ghidra.query_cached_functions` with lock-protected LRU state and `deque` command buffering.
 - **Hardware & Offline Driver Correlation (`src/windows_intelligence/device_intelligence/`, `system_introspection/device_inspector.py`):** `NativeDeviceInspector` decodes `CM_PROB_*` codes and frees `HDEVINFO` handles via `SetupDiDestroyDeviceInfoList`; `DriverPackageInventory.parse_inf_text()` and `DriverMatcher.match_offline_device_to_infs()` enable cross-platform `.inf` Driver Rank matching.
+
+## 10. Policy-Governed DAG Orchestration & Modular Security Kernel (`v1.2.0`)
+- **Orchestration Engine (`src/orchestration/`):**
+  - `TaskOrchestrator` (`task_runner.py`) coordinates bounded topological DAG execution with `ExecutionGuard` `TargetScope` propagation across worker threads, strict deadline enforcement (including late-completing futures), per-attempt cooperative cancellation (`threading.Event`), bounded retired-executor tracking (`DEFAULT_MAX_ORPHAN_MULTIPLIER`), and fallback activation.
+  - `ExecutionStateStore` (`execution_store.py`) persists execution plans, step checkpoints, idempotency replay keys, and attempt leases/fencing tokens using SQLite WAL (`PRAGMA busy_timeout=5000` prior to `journal_mode=WAL`).
+  - `RuntimeCapabilityProbe`, `ResourceAdmissionGate`, `CircuitBreaker`, `ExecutionEventStream`, and `ExecutionEvidenceReceipt` provide live readiness discovery, bounded concurrency admission, failure isolation, and structured evidence receipts.
+- **Modular Security Kernel & HMAC Anchoring (`src/security/`):**
+  - Split cleanly into dedicated modules: `config.py`, `path_identity.py`, `target_scope.py`, `capability_registry.py`, `policy_engine.py`, `execution_guard.py`, `ghidra_guard.py`, `_audit_lock.py`, `_audit_storage.py`, `audit_logger.py`, `_win32.py`, and `subprocess_broker.py`.
+  - `PolicyEngine.policy_fingerprint()` hashes canonicalized workspace/target scope, capability matrix grants (`CapabilityRegistry.COMPONENT_CAPABILITIES`), MCP tool security classification (`TOOL_SECURITY_METADATA` / `SIDE_EFFECT_CAPABLE_TOOLS`), HMAC flags, segment limit (`2` MiB default), and prohibited hazards.
+  - Optional `BINTRA_AUDIT_HMAC_KEY` signs audit entries (`record_hmac`) and refuses downgrade fail-closed when signed records appear without the key across disk segments, sealed caches, tail sync, and in-memory journals; `BINTRA_PROVENANCE_HMAC_KEY` signs and verifies Ghidra `.provenance.json` manifests symmetrically across Python/Java exporters and `BinaryTriageOrchestrator.verify_ghidra_export_provenance`.

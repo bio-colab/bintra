@@ -3,7 +3,7 @@ name: bintra-windows-troubleshooter
 description: Diagnose and resolve Windows application crashes (0xc0000005 Access Violations), identify file locks via Windows Restart Manager, inspect MiniDump (.dmp) crash dumps, resolve missing DLL dependencies, and troubleshoot PnP device driver conflicts (CM_PROB_*) using Bintra.
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: windows-system-forensics
 ---
 

@@ -791,7 +791,7 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
         server = BintraMcpServer()
         init_res = server.handle_initialize({})
         self.assertEqual(init_res["serverInfo"]["name"], "bintra")
-        self.assertIn(init_res["serverInfo"]["version"], ("1.1.0", "1.0.0"))
+        self.assertEqual(init_res["serverInfo"]["version"], "1.2.0")
 
         tools_res = server.handle_tools_list({})
         self.assertIn("tools", tools_res)
@@ -1049,29 +1049,41 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
             if os.path.exists(tmp):
                 os.remove(tmp)
 
-    def test_unified_version_consistency_v7_4_0(self):
-        """Verifies that all project manifests, CLI, and MCP servers consistently declare v1.0.0."""
+    def test_unified_version_consistency(self):
+        """Verifies that all project manifests, CLI, MCP server, and skills consistently declare v1.2.0."""
+        import glob
         import json
+        import subprocess
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        target_ver = "1.2.0"
         # pyproject.toml
         pyproj = os.path.join(repo_root, "pyproject.toml")
         with open(pyproj, "r", encoding="utf-8") as f:
             pyproj_text = f.read()
-            self.assertIn('version = "1.1.0"', pyproj_text)
+            self.assertIn(f'version = "{target_ver}"', pyproj_text)
         # package.json
         pkg_json = os.path.join(repo_root, "package.json")
         with open(pkg_json, "r", encoding="utf-8") as f:
-            self.assertEqual(json.load(f)["version"], "1.1.0")
-        # mcp_server.py
+            self.assertEqual(json.load(f)["version"], target_ver)
+        # mcp_server.py & bintra_mcp.config
         from mcp_server import SERVER_VERSION
-        self.assertEqual(SERVER_VERSION, "1.1.0")
-        # SKILL.md
-        skill_file = os.path.join(repo_root, "skills", "bintra", "SKILL.md")
-        if os.path.exists(skill_file):
+        from bintra_mcp.config import SERVER_VERSION as CFG_VERSION
+        self.assertEqual(SERVER_VERSION, target_ver)
+        self.assertEqual(CFG_VERSION, target_ver)
+        # CLI --version
+        ver_proc = subprocess.run(
+            [sys.executable, os.path.join(repo_root, "src", "cli.py"), "--version"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        self.assertEqual(ver_proc.returncode, 0)
+        self.assertIn(target_ver, ver_proc.stdout)
+        # All skills/*.md manifests
+        for skill_file in sorted(glob.glob(os.path.join(repo_root, "skills", "*", "SKILL.md"))):
             with open(skill_file, "r", encoding="utf-8") as sf:
                 skill_content = sf.read()
-                self.assertIn('version: "1.1.0"', skill_content)
-                self.assertIn('tool_count: 51', skill_content)
+                self.assertIn(f'version: "{target_ver}"', skill_content, f"Version mismatch in {skill_file}")
+                if os.path.basename(os.path.dirname(skill_file)) == "bintra":
+                    self.assertIn("tool_count: 51", skill_content)
 
 
     def test_ssa_analyzer_negative_same_seq_different_address(self):

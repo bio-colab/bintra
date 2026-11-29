@@ -3,7 +3,7 @@ name: bintra-neural-weight-security
 description: Audit embedded neural models and Safetensors weights without execution, detect dormant trojan/backdoor neurons (>4.5σ), compute spectral effective rank, and surgically cure infinite loop attractors using selective column direction subtraction without retraining.
 metadata:
   framework: bintra
-  version: "1.1.0"
+  version: "1.2.0"
   tier: neural-weight-space
 ---
 

@@ -1,4 +1,4 @@
-# Ghidra Integration Architecture & Operational Guide (v1.1.0)
+# Ghidra Integration Architecture & Operational Guide (v1.2.0)
 
 ## Overview
 Bintra provides three complementary integration surfaces with Ghidra (target 12.1.x / 11.x):

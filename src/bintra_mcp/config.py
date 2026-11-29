@@ -4,7 +4,7 @@
 from typing import Any, Dict, List, Set, Tuple
 
 SERVER_NAME = "bintra"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = [
     "2024-11-05",

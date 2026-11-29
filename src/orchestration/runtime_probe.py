@@ -135,8 +135,13 @@ class ResourceAdmissionGate:
                 mem_cap = min(2, max_cap)
                 reason = "moderate_memory_headroom"
 
-        target = requested_workers if requested_workers is not None else mode_cap
-        workers = max(1, min(int(target), snap.cpu_count, mode_cap, mem_cap, max_cap))
+        if requested_workers is not None:
+            if isinstance(requested_workers, bool) or int(requested_workers) < 1:
+                raise ValueError(f"requested_workers must be a positive integer >= 1, got {requested_workers!r}")
+            target = int(requested_workers)
+        else:
+            target = mode_cap
+        workers = max(1, min(target, snap.cpu_count, mode_cap, mem_cap, max_cap))
         return {
             "max_workers": workers,
             "mode": safe_mode,
@@ -214,6 +219,13 @@ class RuntimeCapabilityProbe:
 
         win_native = sys.platform == "win32"
         tamper_detected = AuditLogger.is_tamper_detected()
+        bridge_active = False
+        try:
+            from ghidra_live_bridge import get_active_bridge
+            srv = get_active_bridge()
+            bridge_active = bool(srv and srv.is_running)
+        except Exception:
+            bridge_active = False
 
         domains = {
             "cross_platform_pe": {
@@ -228,6 +240,10 @@ class RuntimeCapabilityProbe:
             "ghidra_headless": {
                 "ready": bool(ghidra_headless_bin),
                 "ghidra_home_configured": bool(ghidra_home),
+            },
+            "ghidra_live_bridge": {
+                "ready": bridge_active,
+                "in_process_active": bridge_active,
             },
             "audit_kernel": {
                 "ready": not tamper_detected,

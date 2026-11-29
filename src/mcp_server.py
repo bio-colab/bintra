@@ -629,6 +629,29 @@ class BintraMcpServer(
                         condensed[s_name] = s_val
                 data["senses"] = condensed
 
+        elif tool_name == "bintra_triage_binary" and summary_only:
+            artifacts = data.get("artifacts")
+            if isinstance(artifacts, dict):
+                condensed_arts = {}
+                for art_key, art_val in artifacts.items():
+                    if art_val is None:
+                        continue
+                    if isinstance(art_val, dict):
+                        condensed_arts[art_key] = {
+                            k: v for k, v in art_val.items()
+                            if k in ("status", "format", "architecture", "trust_status", "is_verified", "has_trailing_slack", "slack_type", "is_hybrid_binary", "embedded_logic_assets_count")
+                        } or {"present": True}
+                    else:
+                        condensed_arts[art_key] = {"present": True}
+                data["artifacts"] = condensed_arts
+            eg = data.get("evidence_graph")
+            if isinstance(eg, dict) and ("nodes" in eg or "edges" in eg):
+                data["evidence_graph"] = {
+                    "total_nodes": eg.get("total_nodes", len(eg.get("nodes") or [])),
+                    "total_edges": eg.get("total_edges", len(eg.get("edges") or [])),
+                    "summary_omitted": True,
+                }
+
         elif tool_name == "bintra_ghidra_call_graph" and (compact or summary_only):
             if summary_only:
                 data.pop("callees_map", None)
@@ -670,7 +693,12 @@ class BintraMcpServer(
             dynamic_action = str(args.get("action", "")).strip().lower() if isinstance(args, dict) else ""
             is_reg_export = tool_name == "bintra_registry_audit" and dynamic_action == "export_reg"
             is_bridge_control = tool_name == "bintra_ghidra_live_bridge" and (dynamic_action or "status") != "status"
-            is_triage_idempotent_write = tool_name == "bintra_triage_binary" and isinstance(args, dict) and bool(str(args.get("idempotency_key") or "").strip())
+            is_triage_idempotent_write = (
+                tool_name == "bintra_triage_binary"
+                and isinstance(args, dict)
+                and bool(str(args.get("idempotency_key") or "").strip())
+                and not bool(args.get("dry_run", False))
+            )
             is_mutating_or_exec = (
                 mode not in ("READ", "QUERY")
                 or is_reg_export

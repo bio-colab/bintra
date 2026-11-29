@@ -535,6 +535,147 @@ class TestOrchestrationCapabilities(unittest.TestCase):
         self.assertTrue(j2["orchestration"]["idempotent_replay"])
         self.assertTrue(j2["execution_receipt"]["idempotent_replay"])
 
+        bad_w = subprocess.run(
+            [sys.executable, cli_script, "triage", self.pe_path, "--workers", "0", "--workspace", self.ws_dir],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+        )
+        self.assertNotEqual(bad_w.returncode, 0)
+
+    def test_step_timeout_enforcement_and_fallback_step_activation(self) -> None:
+        with ExecutionGuard.scoped_session(target_binary_path=self.pe_path, workspace_dir=self.ws_dir):
+            t0 = time.perf_counter()
+            timeout_graph = TaskGraph(
+                goal="Timeout and fallback activation",
+                steps=(
+                    TaskStep(
+                        step_id="slow_primary",
+                        operation="read_primary",
+                        handler_key="slow",
+                        timeout_sec=0.06,
+                        max_attempts=1,
+                        fallback_step_id="fast_fallback",
+                        metadata={"target": self.pe_path},
+                    ),
+                    TaskStep(
+                        step_id="fast_fallback",
+                        operation="read_fallback",
+                        handler_key="fallback",
+                        fallback_only=True,
+                        metadata={"target": self.pe_path},
+                    ),
+                ),
+            )
+
+            def _slow(_step, _deps):
+                time.sleep(1.2)
+                return {"unexpected": True}
+
+            def _fallback(_step, _deps):
+                return {"recovered_via": "fast_fallback"}
+
+            res = TaskOrchestrator.execute_graph(
+                operation="timeout_fb_test",
+                graph=timeout_graph,
+                handlers={"slow": _slow, "fallback": _fallback},
+                fail_fast=False,
+                max_workers=1,
+            )
+            elapsed = time.perf_counter() - t0
+            self.assertLess(elapsed, 0.9)
+            self.assertEqual(res["stage_statuses"]["slow_primary"], "failed")
+            self.assertEqual(res["step_checkpoints"]["slow_primary"]["error_code"], "STEP_TIMEOUT")
+            self.assertEqual(res["stage_statuses"]["fast_fallback"], "ok")
+            self.assertEqual(res["receipt"]["fallback_reason"], "slow_primary->fast_fallback")
+
+            # When primary succeeds, fallback_only step must remain skipped
+            ok_graph = TaskGraph(
+                goal="Primary passes, fallback skipped",
+                steps=(
+                    TaskStep(
+                        step_id="ok_primary",
+                        operation="read_primary",
+                        handler_key="ok",
+                        fallback_step_id="unused_fallback",
+                        metadata={"target": self.pe_path},
+                    ),
+                    TaskStep(
+                        step_id="unused_fallback",
+                        operation="read_fallback",
+                        handler_key="fallback",
+                        fallback_only=True,
+                        metadata={"target": self.pe_path},
+                    ),
+                ),
+            )
+            res_ok = TaskOrchestrator.execute_graph(
+                operation="skip_fb_test",
+                graph=ok_graph,
+                handlers={"ok": lambda _s, _d: {"done": True}, "fallback": _fallback},
+            )
+            self.assertEqual(res_ok["stage_statuses"]["ok_primary"], "ok")
+            self.assertEqual(res_ok["stage_statuses"]["unused_fallback"], "skipped")
+            self.assertIsNone(res_ok["receipt"]["fallback_reason"])
+
+    def test_worker_budget_validation_and_mcp_summary_only_diet(self) -> None:
+        with self.assertRaises(ValueError):
+            ResourceAdmissionGate.recommend_worker_budget(requested_workers=0)
+        with self.assertRaises(ValueError):
+            ResourceAdmissionGate.recommend_worker_budget(requested_workers=-2)
+
+        probe = RuntimeCapabilityProbe.probe_all()
+        self.assertIn("ghidra_live_bridge", probe["domains"])
+
+        from mcp_server import BintraMcpServer
+
+        srv = BintraMcpServer()
+        resp = srv.handle_tools_call(
+            {
+                "name": "bintra_triage_binary",
+                "arguments": {
+                    "file_path": self.pe_path,
+                    "include_deobfuscation": False,
+                    "include_sensory": False,
+                    "summary_only": True,
+                },
+            }
+        )
+        payload = json.loads(resp["content"][0]["text"])
+        self.assertIn("execution_receipt", payload)
+        self.assertIn("orchestration", payload)
+        self.assertTrue(payload["evidence_graph"].get("summary_omitted"))
+
+    @unittest.skipUnless(
+        sys.platform == "win32" and os.path.isfile(r"C:\Windows\System32\SnippingTool.exe"),
+        "Requires Windows SnippingTool.exe",
+    )
+    def test_live_snipping_tool_binary_orchestration_and_zero_mutation(self) -> None:
+        from analysis_orchestrator import BinaryTriageOrchestrator
+
+        snip_exe = r"C:\Windows\System32\SnippingTool.exe"
+        pre_sha = TargetScope.compute_sha256(snip_exe)
+        with ExecutionGuard.scoped_session(target_binary_path=snip_exe, workspace_dir=self.ws_dir):
+            self.assertEqual(RuntimeCapabilityProbe.verify_tool_artifact(snip_exe, pre_sha), pre_sha)
+            res1 = BinaryTriageOrchestrator.triage_binary(
+                snip_exe,
+                idempotency_key="win-snipping-tool-1",
+                max_workers=4,
+            )
+            self.assertEqual(res1["status"], "ok")
+            self.assertEqual(res1["target_sha256"], pre_sha)
+            self.assertFalse(res1["orchestration"]["idempotent_replay"])
+
+            res2 = BinaryTriageOrchestrator.triage_binary(
+                snip_exe,
+                idempotency_key="win-snipping-tool-1",
+                max_workers=4,
+            )
+            self.assertTrue(res2["orchestration"]["idempotent_replay"])
+            self.assertTrue(res2["execution_receipt"]["idempotent_replay"])
+        self.assertEqual(TargetScope.compute_sha256(snip_exe), pre_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1186,6 +1186,8 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                 },
                 "max_workers": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 16,
                     "description": "Optional bounded worker count (1-4) for parallel read-only triage stages"
                 }
             },

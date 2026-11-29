@@ -257,6 +257,8 @@ def cmd_triage(cmd: str) -> None:
     ap.add_argument("--format", choices=["json", "md"], default="json", help="Output format (json or deterministic md report)")
     ap.add_argument("--output", "-o", default=None, help="Optional destination path to write output report")
     ns = ap.parse_args(sys.argv[2:])
+    if ns.workers is not None and ns.workers < 1:
+        ap.error("--workers must be a positive integer >= 1")
     target_file = ns.flag_file or ns.pos_file
     if not target_file:
         ap.error("Target binary file is required (positional or via -f / --file)")
@@ -287,7 +289,24 @@ def cmd_triage(cmd: str) -> None:
         dry_run=ns.dry_run,
         max_workers=ns.workers,
     )
-    if ns.format == "md" and not res.get("dry_run"):
+    if res.get("dry_run") and ns.output:
+        res = dict(res)
+        res["dry_run_notice"] = "Validation only (--dry-run); --output file was not written."
+    if ns.format == "md" and res.get("dry_run"):
+        plan = res.get("execution_plan") or {}
+        steps = (plan.get("graph") or {}).get("steps") or []
+        md_lines = [
+            f"# Bintra Dry-Run Execution Plan: `{res.get('file_name', target_file)}`",
+            "",
+            f"- **Status:** `{res.get('status')}`",
+            f"- **Plan Hash:** `{plan.get('plan_hash')}`",
+            f"- **Policy Fingerprint:** `{plan.get('policy_fingerprint')}`",
+            f"- **Planned Steps ({len(steps)}):** " + ", ".join(f"`{s.get('step_id')}`" for s in steps),
+        ]
+        if res.get("dry_run_notice"):
+            md_lines.append(f"- **Notice:** {res['dry_run_notice']}")
+        out_content = "\n".join(md_lines)
+    elif ns.format == "md":
         out_content = BinaryTriageOrchestrator.generate_markdown_report(res)
     else:
         out_content = json.dumps(res, indent=2, ensure_ascii=False)

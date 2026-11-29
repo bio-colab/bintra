@@ -52,6 +52,7 @@ class TaskStep:
     max_attempts: int = 1
     requires_confirmation: bool = False
     fallback_step_id: Optional[str] = None
+    fallback_only: bool = False
     idempotent: bool = True
     metadata: Dict[str, Any] = field(default_factory=dict)
 
@@ -97,6 +98,7 @@ class TaskStep:
             "max_attempts": self.max_attempts,
             "requires_confirmation": self.requires_confirmation,
             "fallback_step_id": self.fallback_step_id,
+            "fallback_only": self.fallback_only,
             "idempotent": self.idempotent,
             "metadata": dict(self.metadata),
         }

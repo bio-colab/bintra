@@ -122,11 +122,21 @@ class ExecutionStateStore:
         self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
-            if not self.in_memory:
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-                self._conn.execute("PRAGMA synchronous=NORMAL;")
+            # Configure busy_timeout FIRST so concurrent openers wait cleanly before WAL/schema PRAGMAs.
             self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.executescript(_SCHEMA_SQL)
+            for attempt_idx in range(5):
+                try:
+                    if not self.in_memory:
+                        self._conn.execute("PRAGMA journal_mode=WAL;")
+                        self._conn.execute("PRAGMA synchronous=NORMAL;")
+                    self._conn.executescript(_SCHEMA_SQL)
+                    break
+                except sqlite3.OperationalError as exc:
+                    msg = str(exc).lower()
+                    if attempt_idx < 4 and ("locked" in msg or "busy" in msg):
+                        time.sleep(0.05 * (attempt_idx + 1))
+                        continue
+                    raise
 
     def close(self) -> None:
         with self._lock:

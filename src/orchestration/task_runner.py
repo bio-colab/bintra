@@ -99,6 +99,7 @@ class TaskOrchestrator:
         max_workers: Optional[int] = None,
         worker_mode: str = "balanced",
         fail_fast: bool = False,
+        lease_seconds: float = 300.0,
         breakers: Optional[Dict[str, CircuitBreaker]] = None,
         event_stream: Optional[ExecutionEventStream] = None,
         enforce_step_guard: bool = True,
@@ -188,6 +189,7 @@ class TaskOrchestrator:
                     request_hash=req_hash,
                     policy_fingerprint=plan.policy_fingerprint,
                     plan_id=plan.plan_id,
+                    lease_seconds=lease_seconds,
                 )
                 attempt_id = str(attempt["attempt_id"])
                 fencing_token = int(attempt["fencing_token"])
@@ -248,6 +250,7 @@ class TaskOrchestrator:
                 active_store=active_store if clean_key is not None or store is not None else None,
                 prior_checkpoints=prior_checkpoints,
                 enforce_step_guard=enforce_step_guard,
+                lease_seconds=lease_seconds,
             )
 
             failed_steps = [sid for sid, st in stage_statuses.items() if st == "failed"]
@@ -368,13 +371,16 @@ class TaskOrchestrator:
         active_store: Optional[ExecutionStateStore],
         prior_checkpoints: Dict[str, Dict[str, Any]],
         enforce_step_guard: bool,
+        lease_seconds: float = 300.0,
     ) -> Tuple[Dict[str, StepCheckpoint], Dict[str, Any], Dict[str, str], Optional[str]]:
         steps = graph.step_map()
-        pending: Set[str] = set(steps.keys())
+        deferred_fallbacks: Set[str] = {sid for sid, st in steps.items() if st.fallback_only}
+        pending: Set[str] = set(steps.keys()) - deferred_fallbacks
         checkpoints: Dict[str, StepCheckpoint] = {}
         step_results: Dict[str, Any] = {}
         stage_statuses: Dict[str, str] = {}
         fallback_used: Optional[str] = None
+        had_timeout = False
         state_lock = threading.RLock()
 
         def _dep_context_digest(st: TaskStep) -> str:
@@ -382,8 +388,7 @@ class TaskOrchestrator:
                 return ""
             return "|".join(f"{d}:{checkpoints[d].step_hash}" for d in sorted(st.depends_on) if d in checkpoints)
 
-        def _execute_step_worker(st: TaskStep, st_hash: str) -> Tuple[StepCheckpoint, Any]:
-            t0 = time.perf_counter()
+        def _run_single_attempt(st: TaskStep) -> Any:
             if enforce_step_guard:
                 step_target = target_map.get(st.step_id) or str(st.metadata.get("target") or "")
                 ExecutionGuard.request_access(
@@ -394,57 +399,14 @@ class TaskOrchestrator:
                     access_mode=st.access_mode,
                     metadata=dict(st.metadata),
                 )
-
             handler = handlers.get(st.handler_key)
             if handler is None:
                 raise KeyError(f"Missing handler for step '{st.step_id}' (handler_key='{st.handler_key}')")
-
             breaker = breakers.get(st.handler_key)
             dep_outputs = {d: step_results.get(d) for d in st.depends_on}
-            last_cls = None
-            attempts_used = 0
-            for attempt_num in range(1, st.max_attempts + 1):
-                attempts_used = attempt_num
-                try:
-                    if breaker is not None:
-                        output = breaker.call(handler, st, dep_outputs)
-                    else:
-                        output = handler(st, dep_outputs)
-                    dur = (time.perf_counter() - t0) * 1000.0
-                    cp = StepCheckpoint(
-                        step_id=st.step_id,
-                        status="ok",
-                        step_hash=st_hash,
-                        attempt_count=attempts_used,
-                        duration_ms=dur,
-                        output=output,
-                    )
-                    return cp, output
-                except SecurityViolationError:
-                    raise
-                except Exception as exc:
-                    last_cls = FailureClassifier.classify(exc)
-                    if last_cls.category == FailureCategory.SECURITY:
-                        raise
-                    if last_cls.recoverable and attempt_num < st.max_attempts:
-                        time.sleep(min(last_cls.retry_delay_sec, 1.0))
-                        continue
-                    dur = (time.perf_counter() - t0) * 1000.0
-                    if fail_fast:
-                        raise
-                    cp = StepCheckpoint(
-                        step_id=st.step_id,
-                        status="failed",
-                        step_hash=st_hash,
-                        attempt_count=attempts_used,
-                        duration_ms=dur,
-                        error_code=last_cls.error_code,
-                        error_category=last_cls.category.value,
-                        output={"error": last_cls.message, "error_code": last_cls.error_code},
-                    )
-                    return cp, cp.output
-
-            raise RuntimeError(f"Unreachable retry exit on step '{st.step_id}' ({last_cls})")
+            if breaker is not None:
+                return breaker.call(handler, st, dep_outputs)
+            return handler(st, dep_outputs)
 
         def _record_step_done(st: TaskStep, cp: StepCheckpoint, out: Any) -> None:
             with state_lock:
@@ -473,10 +435,50 @@ class TaskOrchestrator:
                     error_code=cp.error_code,
                     output=out if cp.status == "ok" else None,
                 )
-                active_store.heartbeat_attempt(attempt_id, fencing_token)
+                active_store.heartbeat_attempt(attempt_id, fencing_token, lease_seconds=lease_seconds)
 
-        executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(max_workers=pool_workers) if pool_workers > 1 else None
-        in_flight: Dict[Future[Tuple[StepCheckpoint, Any]], Tuple[TaskStep, str]] = {}
+        def _handle_step_failure(
+            st: TaskStep,
+            st_hash: str,
+            exc: BaseException,
+            attempt_num: int,
+            step_start: float,
+            in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float]],
+            executor: ThreadPoolExecutor,
+        ) -> Optional[str]:
+            cls_info = FailureClassifier.classify(exc)
+            if cls_info.category == FailureCategory.SECURITY:
+                raise exc
+            if cls_info.recoverable and attempt_num < st.max_attempts:
+                if cls_info.retry_delay_sec > 0:
+                    time.sleep(min(cls_info.retry_delay_sec, 1.0))
+                now = time.monotonic()
+                fut_retry = executor.submit(_run_in_scope, scope, _run_single_attempt, st)
+                in_flight[fut_retry] = (st, st_hash, attempt_num + 1, step_start, now + st.timeout_sec)
+                return None
+            if fail_fast:
+                raise exc
+            dur = (time.monotonic() - step_start) * 1000.0
+            cp = StepCheckpoint(
+                step_id=st.step_id,
+                status="failed",
+                step_hash=st_hash,
+                attempt_count=attempt_num,
+                duration_ms=dur,
+                error_code=cls_info.error_code,
+                error_category=cls_info.category.value,
+                output={"error": cls_info.message, "error_code": cls_info.error_code},
+            )
+            _record_step_done(st, cp, cp.output)
+            if st.fallback_step_id and st.fallback_step_id in deferred_fallbacks:
+                deferred_fallbacks.remove(st.fallback_step_id)
+                pending.add(st.fallback_step_id)
+                return f"{st.step_id}->{st.fallback_step_id}"
+            return st.fallback_step_id
+
+        executor = ThreadPoolExecutor(max_workers=max(1, pool_workers))
+        retired_executors = []
+        in_flight: Dict[Future[Any], Tuple[TaskStep, str, int, float, float]] = {}
         try:
             while pending or in_flight:
                 ready_now = [
@@ -484,11 +486,18 @@ class TaskOrchestrator:
                     for sid in sorted(pending)
                     if all(dep in checkpoints for dep in steps[sid].depends_on)
                 ]
+                if not ready_now and not in_flight and pending:
+                    for unreached in sorted(pending):
+                        stage_statuses.setdefault(unreached, "skipped")
+                    pending.clear()
+                    break
+
+                # Submit only up to available active slots so nothing queues behind an orphaned thread.
                 for st in ready_now:
-                    pending.remove(st.step_id)
                     st_hash = compute_step_hash(st, _dep_context_digest(st))
                     prior = prior_checkpoints.get(st.step_id)
                     if prior and prior.get("step_hash") == st_hash and prior.get("status") == "completed":
+                        pending.remove(st.step_id)
                         resumed_out = prior.get("output")
                         cp = StepCheckpoint(
                             step_id=st.step_id,
@@ -510,25 +519,58 @@ class TaskOrchestrator:
                         )
                         continue
 
-                    if executor is not None and (len(ready_now) > 1 or in_flight):
-                        fut = executor.submit(_run_in_scope, scope, _execute_step_worker, st, st_hash)
-                        in_flight[fut] = (st, st_hash)
-                    else:
-                        cp, out = _execute_step_worker(st, st_hash)
-                        _record_step_done(st, cp, out)
-                        if cp.status == "failed" and st.fallback_step_id:
-                            fallback_used = st.fallback_step_id
+                    if len(in_flight) >= max(1, pool_workers):
+                        break
+                    pending.remove(st.step_id)
+                    now = time.monotonic()
+                    fut = executor.submit(_run_in_scope, scope, _run_single_attempt, st)
+                    in_flight[fut] = (st, st_hash, 1, now, now + st.timeout_sec)
 
                 if in_flight:
-                    done, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                    now = time.monotonic()
+                    min_rem = min(max(0.005, meta[4] - now) for meta in in_flight.values())
+                    done, _ = wait(list(in_flight.keys()), timeout=min_rem, return_when=FIRST_COMPLETED)
                     for fut in done:
-                        st, _ = in_flight.pop(fut)
-                        cp, out = fut.result()
-                        _record_step_done(st, cp, out)
-                        if cp.status == "failed" and st.fallback_step_id:
-                            fallback_used = st.fallback_step_id
+                        st, st_hash, attempt_num, step_start, _deadline = in_flight.pop(fut)
+                        try:
+                            out = fut.result()
+                            dur = (time.monotonic() - step_start) * 1000.0
+                            cp = StepCheckpoint(
+                                step_id=st.step_id,
+                                status="ok",
+                                step_hash=st_hash,
+                                attempt_count=attempt_num,
+                                duration_ms=dur,
+                                output=out,
+                            )
+                            _record_step_done(st, cp, out)
+                        except SecurityViolationError:
+                            raise
+                        except Exception as exc:
+                            fb = _handle_step_failure(st, st_hash, exc, attempt_num, step_start, in_flight, executor)
+                            if fb:
+                                fallback_used = fb
+
+                    now_after = time.monotonic()
+                    expired = [f for f, meta in list(in_flight.items()) if now_after >= meta[4]]
+                    if expired:
+                        # Isolate wedged worker threads from downstream retries/fallbacks by rotating pool.
+                        had_timeout = True
+                        retired_executors.append(executor)
+                        executor = ThreadPoolExecutor(max_workers=max(1, pool_workers))
+                        for fut in expired:
+                            st, st_hash, attempt_num, step_start, _deadline = in_flight.pop(fut)
+                            fut.cancel()
+                            t_exc = TimeoutError(f"Step '{st.step_id}' exceeded timeout_sec={st.timeout_sec}")
+                            fb = _handle_step_failure(st, st_hash, t_exc, attempt_num, step_start, in_flight, executor)
+                            if fb:
+                                fallback_used = fb
         finally:
-            if executor is not None:
-                executor.shutdown(wait=True, cancel_futures=True)
+            for ret_ex in retired_executors:
+                ret_ex.shutdown(wait=False, cancel_futures=True)
+            executor.shutdown(wait=not had_timeout, cancel_futures=True)
+
+        for skipped_fb in sorted(deferred_fallbacks):
+            stage_statuses.setdefault(skipped_fb, "skipped")
 
         return checkpoints, step_results, stage_statuses, fallback_used

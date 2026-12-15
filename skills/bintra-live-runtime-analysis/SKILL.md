@@ -12,7 +12,7 @@ metadata:
 Use this skill whenever an agent or engineer needs to inspect the virtual memory layout, read-only value state, pointer chains, heap object structure, or post-mortem crash register/VAD causality of a target process.
 
 > [!IMPORTANT]
-> **Strictly Read-Only Telemetry Guarantee:** Every memory tool in this skill uses passive `PROCESS_QUERY_LIMITED_INFORMATION` / `VirtualQueryEx` / `PROCESS_VM_READ` (`ReadProcessMemory`) only. Bintra contains **no** `WriteProcessMemory`, **no** `VirtualProtectEx`, and **no** code/DLL injection.
+> **Access limits** Live inspection may require process query and memory read permissions. Report denied and partial reads. The inspection workflow does not write to target memory.
 
 ---
 

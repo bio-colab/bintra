@@ -41,7 +41,7 @@ Architecture details: see [`ghidra-bridge-status.md`](../bintra/references/ghidr
 | **P-Code Deobfuscation** | `bintra_deobfuscate_pcode` | `deobfuscate-pcode [--file <pcode.json> \| --pcode '<json>']` |
 | **Mutation Plan Builder** | `bintra_ghidra_analyze` / CLI planner | `ghidra-plan --address <addr> --name <name> [--return-type void] [--comment <txt>]` |
 | **Batch Analyze & Query** | `bintra_ghidra_analyze` | `ghidra-analyze --input <export.json\|.jsonl\|.db> [--output <plan.json>] [--to-sqlite <db>] [--query <q>] [--opcode <op>] [--xref <sym>] [--function <name>] [--sensitive-only] [--profile] [--limit 50]` |
-| **Headless Analyzer** | `bintra_ghidra_headless` | `ghidra-headless --binary <target.exe> [--ghidra-path <dir>] [--project-dir <dir>] [--project-name <n>] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project]` |
+| **Headless Analyzer** | `bintra_ghidra_headless` | `ghidra-headless --binary <target.exe> [--ghidra-path <dir>] [--project-dir <dir>] [--project-name <n>] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project] [--format json\|text]` |
 | **Ghidra Export Diff** | `bintra_binary_diff` | `diff-binaries --baseline <a.json> --target <b.json> --mode ghidra_export` |
 | **Causal Evidence Fusion** | `bintra_fuse_evidence` | `fuse-evidence [--binary <exe>] [--dmp <crash.dmp>] [--ghidra-json <export>] [--function <name>]` |
 
@@ -95,7 +95,7 @@ bintra ghidra-bridge --stop --port 41718
 - **Evidence Fusion & Provenance Quarantine (`bintra_fuse_evidence` / `fuse-evidence`):**
   - Requires cryptographic `sha256` match against the target PE before admitting a Ghidra export as causal evidence (`CAUSALLY_VALIDATED` / `CAUSALLY_VALIDATED_FAULT_PATHWAY`). Mismatched hashes, mismatched filenames, or exports lacking `sha256` metadata are quarantined (`PROVENANCE_HASH_MISMATCH`, `PROVENANCE_NAME_MISMATCH`, `UNVERIFIED_NO_METADATA`, `UNVERIFIED_PROVENANCE_QUARANTINED`) rather than promoted to causal claims.
 - **Headless Runner Contract (`GhidraHeadlessRunner`):**
-  - Bounded timeout defaults to `300s` (returning `exit_code: 124`, `is_timeout: true`, `is_error: true` on expiration) and scans stdout/stderr for Ghidra script errors (`script_error_detected: true` forces exit `1`), always cleaning transient `GhidraProjectGuard` directories unless `--keep-project` / `delete_project: false` is set.
+  - The default timeout is 300 seconds. A timeout reports `exit_code` 124. Use `--format json` to check `status`, `bridge_completed`, `analysis_warnings` and `project_cleaned`. Other scripts can fail to load even if the bridge finishes. See [Windows diagnostics](../../docs/windows-diagnostics.md).
 - **Live Bridge Read-Only Queries (`ghidra_live_bridge.py` & `BintraLiveBridgeService.py`):**
   - `bintra.request_live_function_fetch` queues `FETCH_FUNCTION_DEEP` in Ghidra to push `callees`, `xrefs`, `decompiled_c`, `signature`, and `pcode_ops`.
   - `bintra.query_call_graph`, `bintra.query_data_flow`, and `bintra.query_decompiled_c` query cached live functions over authenticated localhost JSON-RPC.

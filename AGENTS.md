@@ -10,7 +10,7 @@
 Autonomous agents can interact with `bintra` via three direct modalities:
 
 ### Modality 1: Model Context Protocol (MCP) -- Recommended for Direct Tool Calls
-Launch the native zero-dependency MCP server via stdio:
+Launch the native MCP server (uses project dependencies, no separate MCP SDK) via stdio:
 ```json
 {
   "mcpServers": {
@@ -32,7 +32,7 @@ Exposes **51 type-safe tools** (with MCP `annotations`), **4 MCP resources** (`r
 bintra <command> [options]
 # Or: python -m cli <command> [options]
 ```
-Commands produce machine-readable JSON on `stdout` and exit with code `0` on success.
+Use the command help to select an output format. In particular, `ghidra-headless` defaults to text. Pass `--format json` and inspect warnings even when the bridge completes.
 
 > **Exception — human-oriented defaults:** the Task Manager / Device Manager / Registry Editor style commands default to Markdown (or a text tree). Always pass `--format json` when parsing their output:
 > `proc-list`, `proc-search`, `proc-info`, `sys-perf`, `dev-classes`, `dev-list`, `dev-search`, `dev-info`, `reg-read` / `registry-read`, `reg-search`, `reg-import` (default `md`) and `hw-tree` (default `tree`).
@@ -76,7 +76,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 2. **[`bintra-safe-binary-patching`](skills/bintra-safe-binary-patching/SKILL.md):**  
    Safe byte modification, stack frame balance proprioception ($\Delta RSP/RBP$ guard), automated PE checksum recalculation, strict workspace isolation, fail-closed `AuditLogger` persistence.
 3. **[`bintra-windows-troubleshooter`](skills/bintra-windows-troubleshooter/SKILL.md):**  
-   Crash diagnostics (0xc0000005, `access_violation_details`), MiniDump (.dmp) & WER inspection, Restart Manager file locks, DLL/API-Set/SxS dependency resolution, COM/LPT ports, PnP topology & hardware-to-ring0 dissection, dual-view registry, Authenticode/Catalog verification (`sig-verify`/`sig-audit`), causal evidence fusion (`fuse-evidence`).
+   Crash diagnostics (0xc0000005, `access_violation_details`), MiniDump (.dmp) & WER inspection, Windows file usage and lock evidence, DLL/API-Set/SxS dependency resolution, COM/LPT ports, PnP topology & hardware-to-ring0 dissection, dual-view registry, Authenticode/Catalog verification (`sig-verify`/`sig-audit`), causal evidence fusion (`fuse-evidence`).
 4. **[`bintra-neural-weight-security`](skills/bintra-neural-weight-security/SKILL.md):**  
    Safetensors weight auditing without execution, dual-axis row/column trojan outliers ($>4.5\sigma$), spectral effective rank, selective column direction subtraction without training, `audit_neural_weights` prompt.
 5. **[`bintra-live-runtime-analysis`](skills/bintra-live-runtime-analysis/SKILL.md):**  
@@ -105,6 +105,10 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 
 ## 4. Command Reference & Payload Matrix
 
+Other registered names include `match-functions` for the two hex inputs, `sensory-audit` for `sense` and `triage-binary` for `triage`. Without input, `sense` uses example data. Its readiness score is not measured accuracy.
+
+Check stage results even on exit 0. MCP `summary_only` reduces output. Use `include_deobfuscation`, `include_sensory` and `include_hybrid_scan` to control work. CLI skip flags have the opposite polarity.
+
 | Command | Purpose | Input Flags | Expected Output JSON Keys |
 |:---|:---|:---|:---|
 | `inspect` | PE32/PE32+ deep inspection (headers, imports, exports) | `--file <path>` | `format`, `windows_security_mitigations`, `imports`, `exports`, `sections` |
@@ -118,7 +122,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 | `deobfuscate-pcode`| Simplify P-code dead branches | `--file <pcode.json>` | `is_obfuscated`, `opaque_predicates_count`, `prunable_operations` |
 | `ghidra-plan` | Generate Ghidra database mutation plan | `--address <addr> --name <name> [--return-type void] [--comment <txt>]` | Target address, recovered symbol, signature & comment plan |
 | `ghidra-analyze`| Batch-analyze/query Ghidra P-Code export | `--input <export.json\|.jsonl\|.db> [--output <plan.json>] [--to-sqlite <db>] [--query <q>] [--opcode <op>] [--xref <sym>] [--function <fn>] [--sensitive-only] [--profile] [--limit 50]` | `analyzed_functions`, `rename_actions`, `comment_actions`, `summary` |
-| `ghidra-headless`| Run Ghidra headless deobfuscation | `--binary <path> [--ghidra-path <dir>] [--project-dir <dir>] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project]` | `exit_code`, `is_timeout`, `script_error_detected`, `analyzed_functions_count` |
+| `ghidra-headless`| Run Ghidra headless deobfuscation | `--binary <path> [--ghidra-path <dir>] [--project-dir <dir>] [--project-name <name>] [--format json\|text] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project]` | `exit_code`, `is_timeout`, `status`, `bridge_completed`, `analysis_warnings`, `project_cleaned`, `analyzed_functions_count` |
 | `wsp-audit` | Audit embedded weights | `--model <model.safetensors> [--tensor <name>]` | `primary_tensor`, `effective_rank_analysis`, `surgical_amenability`, `zero_eval_security_audit` |
 | `patch-weights` | Column direction subtraction | `--source <in> --output <out> --tensor <t> [--operation column_direction_subtract] [--num-columns 64]` | `output_path`, `output_sha256`, `patched_tensor_names`, `metrics` |
 | `subspace` | SVD / sparse weight subspace extraction | `--model <m> --tensor <t> [--mode svd_modes\|sparse_extremes\|coordinate_slice] [--top-k 8]` | Extracted singular modes / subspace coordinates |
@@ -151,7 +155,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 | `sig-audit` | Bulk directory signature trust triage | `<dir> [--pattern *.sys] [--recursive] [--limit 100] [--format json\|md]` | Directory summary & WHQL/OEM signature classifications |
 | `dmp-inspect` | Multi-stream MiniDump & AV analysis | `[--file <f>] [--scan] [--format json\|md]` | `status`, `system_info`, `exception_info` (`access_violation_details`) |
 | `etw-audit` | Audit ETW sessions & TDH providers | `[--session <s>] [--providers] [--query <q>] [--provider-info <guid>] [--active-kernel] [--limit 50] [--format json\|md]` | `standard_sessions_probed`, `active_sessions`, `providers` |
-| `file-locks` | Detect processes holding file locks | `--file <path>` | `status`, `is_locked`, `usage_classifications`, `locking_processes` |
+| `file-locks` | List observed file users and possible locks | `--file <path>` | `status`, `is_locked`, `usage_classifications`, `locking_processes` |
 | `proc-modules` | Find processes hosting loaded DLL | `--module <name>` | `status`, `query`, `hosting_processes_count`, `hosting_processes` |
 | `sys-perf` | Task Manager Performance tab metrics | `[--format md\|json]` | `status`, `cpu_utilization_percent`, `memory`, `uptime`, `topology` *(default `md`)* |
 | `proc-list` | Live Task Manager process table | `[--limit N] [--sort s] [--query q] [--resolve-users] [--format md\|json]` | `status`, `total_processes`, `matched_processes`, `processes` *(default `md`)* |
@@ -170,7 +174,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 | `etw-capture` | Hybrid ETW / Event Log timeline capture | `--session-name <s> [--pid <pid>] [--duration 2.0] [--format json\|md]` | `session_info`, `events_count`, `event_sources`, `temporal_verdict` |
 | `proc-profile` | Longitudinal process profiler & leak diagnoser | `--pid <pid> [--samples 10] [--interval 0.2] [--format json\|md]` *(aliases: `process-profile`, `leak-audit`)* | `status`, `target_pid`, `total_samples`, `behavior_classification`, `metrics_summary` (`delta_*`, `slope_*`, `gdi_handles`, `user_handles`), `samples` |
 | `slack-audit` | Binary slack space & overlay forensic auditor | `--file <path> [--format json\|md]` *(aliases: `overlay-inspect`, `inspect-slack`)* | `status`, `format`, `file_size`, `has_trailing_slack`, `slack_bytes_count`, `slack_entropy`, `slack_type` |
-| `triage` | Unified binary triage dossier | `--file <path> [--dmp <dmp>] [--ghidra <exp>] [--format json\|md] [--output <path>] [--skip-deobf] [--skip-sensory] [--skip-hybrid-scan]` | `status`, `file_name`, `target_sha256`, `stage_statuses`, `failed_stages`, `partial_stages`, `summary`, `evidence_graph` |
+| `triage` | Unified binary triage dossier | `--file <path> [--dmp <dmp>] [--ghidra <exp>] [--format json\|md] [--output <path>] [--summary-only] [--function <name>] [--workers <n>] [--skip-deobf] [--skip-sensory] [--skip-hybrid-scan]` | `status`, `file_name`, `target_sha256`, `stage_statuses`, `failed_stages`, `partial_stages`, `summary`, `evidence_graph` |
 | `pe-forensics` | Offline `.pdata`, MSVC RTTI & local PDB audit | `--file <path> [--pdb <path.pdb>] [--limit 500]` | `status`, `file`, `sha256`, `architecture`, `pdata_functions`, `msvc_rtti`, `pdb_correlation`, `slack_and_overlay` |
 | `diff-binaries` | Semantic diff of PEs or Ghidra exports | `--baseline <a.bin> --target <b.bin> [--mode pe\|ghidra_export]` | WL-CFG + P-Code cosine + API/String anchor similarity diff |
 | `py-bytecode` | `.pyc`/`.py`/PyInstaller bytecode disassembly | `--file <path> [--compare-with <p2>] [--limit 50] [--threshold 15]` *(alias: `py-dissect`)* | `status`, `file`, `sha256`, `code_objects_analyzed`, `total_basic_blocks`, `functions` |
@@ -181,9 +185,9 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 | `ghidra-bridge` | Authenticated localhost Ghidra JSON-RPC | `--start\|--daemon\|--status\|--stop\|--annotate-* [--no-temp-marker]` | `is_running`, `port`, `ghidra_client_connected`, `queued_commands` |
 | `capabilities` | Host-aware MCP/CLI capability manifest | `[--platform all\|cross_platform\|windows_native\|ghidra_required]` | `status`, `host_os`, `total_tools`, `tools`, `recommended_workflows` |
 | `mcp` | Launch JSON-RPC 2.0 stdio MCP server | `bintra mcp` *(alias: `mcp-server` / `bintra-mcp`)* | Stdio MCP JSON-RPC 2.0 server loop |
-| `update` | Check or apply fast-forward git updates | `[--check \| --yes] [--branch main] [--ref <tag_or_sha>]` *(alias: `self-update`)* | Update check (`rc=2` if updates exist) / pull status |
+| `update` | Check or apply fast-forward git updates | `[--check \| --yes] [--branch main] [--ref <tag_or_sha>]` *(alias: `self-update`)* | Read the text result. A check may exit 0 with updates available or when skipped. |
 
-*(Archived experimental lineage outside core v1.1 scope per `SCOPE.md`: `bintra synthesize-weights --archived-lineage ...`.)*
+*(Archived experimental lineage outside core scope per `SCOPE.md`: `bintra synthesize-weights --archived-lineage ...`.)*
 
 > **Audit Integrity, HMAC Trust Anchors & Failure Disclosures:** Mutation commands (`patch`, `patch-binary`, `patch-weights`, confirmed `update --yes`) fail closed (`AUDIT_INIT_FAILED`) if the hash-chained audit log cannot be recovered or written. Read-only commands surface persistent log degradation via `"audit_degraded": true` and `audit_degraded_reason`. Optional `BINTRA_AUDIT_HMAC_KEY` enforces HMAC-SHA256 record authentication with strict fail-closed downgrade refusal if signed records appear without the key; `BINTRA_PROVENANCE_HMAC_KEY` enforces HMAC-SHA256 verification on Ghidra `.provenance.json` manifests (active across `bintra_extract_pcode.py`, `BintraGhidraBridge.java`, and `verify_ghidra_export_provenance`).
 
@@ -207,7 +211,7 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
    ```
 
 ### Scenario 2: User says "This file is locked and I can't replace it."
-1. Interrogate the Windows Restart Manager:
+1. Check file users and inspect `audit_method` and `restart_manager_error` (see [Windows diagnostics](docs/windows-diagnostics.md)).
    ```powershell
    bintra file-locks --file "C:\path\to\locked.dll"
    ```

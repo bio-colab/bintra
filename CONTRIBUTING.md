@@ -139,7 +139,7 @@ Every contribution must preserve Bintra's foundational safety and reliability in
 
 ## Testing Guidelines
 
-Bintra enforces a **100% pass requirement** on all test suites before any pull request is merged.
+Run the suite before submitting a change. Report the interpreter, OS, skipped checks and failures. The [CI workflow](.github/workflows/windows-ci.yml) uses unittest. A local run does not establish the remote CI result.
 
 ### Run Full Test Suite
 ```powershell
@@ -148,11 +148,11 @@ python -m unittest discover -s tests -p "test_*.py"
 
 Or via `pytest`:
 ```powershell
-pytest tests -q
+python -m pytest tests -q
 ```
 
 ### Adding New Tests
-- If you fix a bug, add a regression test in `tests/test_suite.py` or `tests/test_security_remediation.py` that fails before your fix and passes after.
+- If you fix a bug, add a regression test in the relevant test module under `tests/` that fails before your fix and passes after.
 - If you introduce a new feature, provide unit tests covering:
   1. Standard canonical execution.
   2. Edge cases (empty buffers, boundary values, malformed inputs).

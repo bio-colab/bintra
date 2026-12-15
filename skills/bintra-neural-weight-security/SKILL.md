@@ -1,6 +1,6 @@
 ---
 name: bintra-neural-weight-security
-description: Audit embedded neural models and Safetensors weights without execution, detect dormant trojan/backdoor neurons (>4.5σ), compute spectral effective rank, and surgically cure infinite loop attractors using selective column direction subtraction without retraining.
+description: Inspect Safetensors weights, review unusually large norms and effective rank, and compare modified copies.
 metadata:
   framework: bintra
   version: "1.2.0"
@@ -9,7 +9,7 @@ metadata:
 
 # Bintra: Weight Security & Safetensors Surgery Skill
 
-Use this skill whenever an AI coding agent or user needs to audit embedded AI models, inspect `.safetensors` weight matrices, detect hidden backdoors/trojans, or fix pathological looping without running costly backpropagation or training pipelines.
+Use this skill whenever an AI coding agent or user needs to audit embedded AI models, inspect `.safetensors` weight matrices, review statistical outliers, or fix pathological looping without running costly backpropagation or training pipelines.
 
 ---
 
@@ -25,17 +25,17 @@ Activate this skill when the user asks:
 
 ---
 
-## 2. Theoretical Grounding (MIT CSAIL Weight-Space Programming)
+## 2. Interpreting the metrics
 
-This skill operationalizes recent breakthroughs from MIT CSAIL (*"Sparks of Weight-Space Programming"*, Takehi, Teoh, Zhang, Khattab, 2026):
+Apply these checks to a supported weight file. Import names in a PE file do not establish that usable tensors are present.
 
 1. **Zero-Execution Weight Auditing:**
    Weights can be inspected directly as spatial representations:
-   - **First-Layer Receptive Fields:** Expose the model's perceptual focus directly from weight norms.
-   - **Spectral Effective Rank:** Evaluates singular value entropy ($H(\mathbf{p})$) to measure model expressive capacity without tokens.
-   - **Backdoor / Trojan Outliers:** Maliciously grafted trigger neurons exhibit extreme norm z-scores ($> 4.5\sigma$) relative to the background weight distribution.
+   - **Weight norms** summarize magnitude. They do not reveal behavior on an input.
+   - **Effective rank** describes the distribution of singular values. It does not measure model quality.
+   - **Outliers** flag candidates for review. A high score cannot prove a malicious trigger, and a low score cannot exclude one.
 2. **Selective Column Direction Subtraction:**
-   Pathological loop attractors (repetitive loops) concentrate along specific singular projection directions. Rather than fine-tuning with gradients, Bintra subtracts the loop vector exclusively from the top-$K$ most active columns (e.g., 64 of 4096 columns; $\approx 1.56\%$ of weights), curing the loop while leaving $98.4\%$ of parameters untouched.
+   The selected column count depends on the configuration and matrix shape. Verify the actual output and test behavior separately.
 
 ---
 
@@ -118,7 +118,7 @@ bintra wsp-audit --model "C:\path\to\model.safetensors"
 
 ---
 
-### Task C: Curing Pathological Loops via Column Direction Subtraction
+### Task C: Testing Column Direction Subtraction
 
 > [!IMPORTANT]
 > **Workspace Confinement:** Always write the patched safetensors model to a dedicated workspace folder outside the source directory!
@@ -129,7 +129,7 @@ bintra wsp-audit --model "C:\path\to\model.safetensors"
   "name": "bintra_patch_weights",
   "arguments": {
     "source_path": "C:\\models\\llama_base.safetensors",
-    "output_path": "C:\\workspace\\llama_cured.safetensors",
+    "output_path": "C:\\workspace\\llama_modified.safetensors",
     "tensor_name": "model.layers.15.mlp.down_proj.weight",
     "num_columns": 64
   }
@@ -140,7 +140,7 @@ bintra wsp-audit --model "C:\path\to\model.safetensors"
 ```powershell
 bintra patch-weights `
   --source "C:\models\llama_base.safetensors" `
-  --output ".\workspace\llama_cured.safetensors" `
+  --output ".\workspace\llama_modified.safetensors" `
   --tensor "model.layers.15.mlp.down_proj.weight" `
   --operation column_direction_subtract `
   --num-columns 64
@@ -153,7 +153,7 @@ bintra patch-weights `
 - `bintra diff-weights --baseline <orig> --patched <new> --tensor <t>` (`frobenius_relative_shift`, `is_within_safety_bound`)
 - `bintra probe-trace --model <m> --prompt "<text>" [--max-tokens 32]` (seeded SVD operator simulation)
 - `bintra verify-behavior --baseline <orig> --patched <new> [--tolerance 0.005]` (`is_equilibrium_preserved`, `max_frobenius_relative_shift`)
-- *(Archived experimental lineage — [SCOPE.md](../../SCOPE.md): `bintra synthesize-weights` is decoupled from core v1.1 scope and requires explicit `--archived-lineage` opt-in.)*
+- *(Archived experimental lineage — [SCOPE.md](../../SCOPE.md): `bintra synthesize-weights` is decoupled from core scope and requires explicit `--archived-lineage` opt-in.)*
 
 > [!NOTE]
 > **Fail-Closed Audit Persistence:** Mutating operations (`bintra patch-weights`) initialize `AuditLogger` fail-closed before writing output files; audit initialization failures abort with `AUDIT_INIT_FAILED` (exit code `1`).

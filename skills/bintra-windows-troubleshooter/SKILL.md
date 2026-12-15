@@ -32,7 +32,7 @@ Activate this skill when the user asks:
 flowchart TD
     Issue{Observed Issue?}
     
-    Issue -->|File Locked / In Use| LockFlow[Inspect Lock Holders via Restart Manager]
+    Issue -->|File Locked / In Use| LockFlow[Check file users and query source]
     Issue -->|Crash / Exception / 0xc0000005| CrashFlow[MiniDump & WER Access Violation Analysis]
     Issue -->|Missing DLL / Won't Launch| DepFlow[DLL Search Order & API-Set Resolution]
     Issue -->|Driver / Hardware Failure| DevFlow[PnP Problem Code & Driver Store Match]
@@ -69,7 +69,7 @@ flowchart TD
 
 ### Task A: Discovering File Locks (Without Killing Processes)
 
-Instead of using brute-force tools, Bintra leverages the native **Windows Restart Manager API**:
+Check `audit_method` before interpreting the result. On Restart Manager startup error 29, `WINDOWS_FILE_USER_PIDS` can report shared readers. It retains `restart_manager_error`. A PID alone cannot prove an exclusive lock. An absent `is_locked` means unknown. See [Windows diagnostics](../../docs/windows-diagnostics.md).
 
 **MCP Tool:**
 ```json
@@ -90,7 +90,7 @@ bintra file-locks --file "C:\Program Files\App\resource.dll"
 **Output Keys (`usage_breakdown` & `locking_processes`):**
 - `is_locked`, `resource_state`, `usage_classifications`, `locking_processes_count`.
 - Inside `usage_breakdown`: `is_actively_executing`, `is_loaded_as_dll`, `has_restart_manager_handle`, `has_exclusive_lock`.
-- Inside each entry of `locking_processes`: `process_id`, `application_name`, `service_name`, `is_restartable`.
+- Inspect available process fields. Service names and restartability may be unavailable on the fallback path.
 
 **All 8 Supported `bintra_process_resource_audit` Actions:**
 - `find_file_locks` (requires `file_path`)

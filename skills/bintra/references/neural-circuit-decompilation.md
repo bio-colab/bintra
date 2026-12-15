@@ -1,5 +1,7 @@
 # Neural Circuit Decompilation Methodology
 
+These concepts describe possible interpretations of weight patterns. They are not a list of validated BINTRA detectors. A match requires independent behavioral evidence.
+
 ## 1. Concept: Decompiling Weights to Logic
 
 In classical reverse engineering, Ghidra or IDA Pro translates assembly opcodes into High-Pcode or C pseudocode:

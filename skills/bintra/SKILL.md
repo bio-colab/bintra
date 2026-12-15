@@ -17,7 +17,7 @@ metadata:
 
 # Bintra (Autonomous Binary Analysis Master Skill)
 
-`Bintra` is an agent-native, next-generation reverse engineering and Windows system forensics framework. It combines deterministic PE disassembly, continuous semantic representations (MIT CSAIL Weight-Space Programming), read-only process telemetry, and fail-closed Reference Monitoring via the **Safety Kernel**.
+BINTRA inspects Windows PE files, optional crash dumps and Ghidra exports. Native queries depend on Windows access. Read [Windows diagnostics](../../docs/windows-diagnostics.md) before interpreting file-use and headless results.
 
 ---
 
@@ -29,7 +29,7 @@ Depending on what the user asks for in natural language, navigate to the special
 |:---|:---|:---|
 | **Binary Dissection, Triage & Diffing** | [`bintra-binary-dissection`](../bintra-binary-dissection/SKILL.md) | PE32/PE32+/ELF headers, ASLR/DEP/CFG mitigations, REX-aware opaque predicates, CFF recovery, x86/ARM64 matching, `.pdata`/RTTI/PDB forensics, slack/overlay inspection (`slack-audit`), Python `.pyc` bytecode (`py-bytecode`), unified `triage`, 10 Metaphorical Senses. |
 | **Surgical Binary Patching** | [`bintra-safe-binary-patching`](../bintra-safe-binary-patching/SKILL.md) | Safe byte patching, stack frame balance proprioception ($\Delta RSP/RBP$ guard), automated PE checksum recalculation, strict workspace isolation, fail-closed audit logging. |
-| **Windows System Forensics** | [`bintra-windows-troubleshooter`](../bintra-windows-troubleshooter/SKILL.md) | Restart Manager file locks, 0xc0000005 MiniDump (.dmp) & WER inspection, DLL/API-Set/SxS dependencies, PnP/COM/network topology & hardware-to-ring0 dissection, dual-view registry, Authenticode Trust, evidence fusion. |
+| **Windows System Forensics** | [`bintra-windows-troubleshooter`](../bintra-windows-troubleshooter/SKILL.md) | Windows file users and lock evidence, 0xc0000005 MiniDump (.dmp) & WER inspection, DLL/API-Set/SxS dependencies, PnP/COM/network topology & hardware-to-ring0 dissection, dual-view registry, Authenticode Trust, evidence fusion. |
 | **Weight-Space & Safetensors Security** | [`bintra-neural-weight-security`](../bintra-neural-weight-security/SKILL.md) | Zero-execution Safetensors auditing, dual-axis row/column trojan outliers ($>4.5\sigma$), spectral effective rank, selective column direction subtraction without training, `audit_neural_weights` prompt. |
 | **Live Runtime Memory & Profiling** | [`bintra-live-runtime-analysis`](../bintra-live-runtime-analysis/SKILL.md) | Passive VAD mapping, read-only `PROCESS_VM_READ` First/Next scans, depth 1-3 pointer resolution, 4-byte-granularity struct dissection, longitudinal `proc-profile` leak diagnosis, CPython memory forensics (`py-mem-inspect`), Crash RCA. |
 | **ETW Telemetry & Causality** | [`bintra-etw-telemetry`](../bintra-etw-telemetry/SKILL.md) | Native Advapi32 `OpenTraceW`/`ProcessTrace` ETW consumption (elevated), `WEVTAPI` Event Log polling + Toolhelp32 module-delta fallback, temporal crash correlation. |
@@ -71,7 +71,7 @@ Bintra exposes 51 type-safe tools over JSON-RPC 2.0 stdio (`bintra-mcp`):
 - `bintra_ghidra_analyze`: Batch-analyze Ghidra P-Code export and generate mutation plans.
 - `bintra_ghidra_headless`: Launch Ghidra headless deobfuscation bridge.
 - `bintra_wsp_audit`: Zero-evaluation Safetensors weight-space audit.
-- `bintra_patch_weights`: Selective column direction subtraction for loop attractor cure.
+- `bintra_patch_weights`: Write a modified tensor copy. Behavioral effects require separate testing.
 
 ### Tier 2: Windows System & Diagnostic Intelligence (21 Tools)
 - `bintra_windows_env_audit`: Host OS build, WOW64 mode, security mitigations.
@@ -92,7 +92,7 @@ Bintra exposes 51 type-safe tools over JSON-RPC 2.0 stdio (`bintra-mcp`):
 - `bintra_etw_audit`: Event Tracing for Windows (ETW) active sessions and providers.
 - `bintra_evidence_graph`: Formal directed Evidence Graph connecting binary, OS, and crash telemetry.
 - `bintra_device_driver_intelligence`: Driver Store package matching and estimated driver rank.
-- `bintra_process_resource_audit`: Restart Manager file locks, module holders, and process tree.
+- `bintra_process_resource_audit`: Windows file users and lock evidence, module holders, and process tree.
 - `bintra_profile_process`: Passive longitudinal resource profiler & leak diagnoser.
 - `bintra_inspect_slack_space`: Audits binary slack space, PE overlays, and document EOF padding.
 
@@ -129,7 +129,7 @@ bintra mcp   # alias: mcp-server (or standalone: bintra-mcp)
 
 # Binary dissection, deep forensics, slack/bytecode & unified triage
 bintra inspect --file <path>
-bintra triage --file <path> [--dmp <crash.dmp>] [--ghidra <export.json|.jsonl|.db>] [--function <name>] [--skip-deobf] [--skip-sensory] [--skip-hybrid-scan] [--format json|md] [--output <path>]   # alias: triage-binary
+bintra triage --file <path> [--dmp <crash.dmp>] [--ghidra <export.json|.jsonl|.db>] [--function <name>] [--summary-only] [--workers <n>] [--skip-deobf] [--skip-sensory] [--skip-hybrid-scan] [--format json|md] [--output <path>]   # alias: triage-binary
 bintra pe-forensics --file <path> [--pdb <path.pdb>] [--limit 500]
 bintra diff-binaries --baseline <a.exe> --target <b.exe> [--mode pe|ghidra_export]
 bintra slack-audit --file <path> [--format json|md]   # aliases: overlay-inspect, inspect-slack
@@ -194,7 +194,7 @@ bintra match-pcode --func1 <f1.json> --func2 <f2.json>
 bintra deobfuscate-pcode [--file <pcode.json> | --pcode '<json>']
 bintra ghidra-plan --address <addr> --name <name> [--return-type void] [--comment <text>]
 bintra ghidra-analyze --input <export.json|.jsonl|.db> [--output <plan.json>] [--to-sqlite <db>] [--query <q>] [--opcode <op>] [--xref <sym>] [--function <name>] [--sensitive-only] [--profile] [--limit 50]
-bintra ghidra-headless --binary <path> [--ghidra-path <dir>] [--project-dir <dir>] [--project-name <name>] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project]
+bintra ghidra-headless --binary <path> [--ghidra-path <dir>] [--project-dir <dir>] [--project-name <name>] [--post-script BintraGhidraBridge.java] [--apply] [--timeout 300] [--max-cpu <n>] [--keep-project] [--format json|text]
 bintra ghidra-bridge [--start|--daemon|--status|--stop] [--port 41718] [--no-temp-marker]
 bintra ghidra-callgraph --input <export> [--function <name>] [--max-depth 4]
 bintra ghidra-dataflow --input <export> --function <name> [--var <v>]
@@ -243,4 +243,5 @@ bintra update [--check | --yes] [--branch main] [--ref <tag_or_sha>]   # alias: 
   - `diff_binary_versions`
   - `audit_neural_weights`
 - **`tools/list` Cursor Pagination:** Supports MCP `2025-06-18` `cursor` / `nextCursor` paging; omitting `cursor` returns the full tool list in one response.
-- **CLI Exit-Code Contract:** Commands return non-zero (`1`) on execution errors, guard blocks, `AUDIT_INIT_FAILED`, or failed payloads; `bintra ghidra-headless` propagates tool timeout/error exit codes; `bintra update --check` returns exit code `2` when newer upstream commits exist.
+- **CLI results** Check the exit code and payload. Headless analysis may exit 0 with `partial_success`. Read the text of `update --check` because exit 0 can also mean an available update or a skipped check.
+- **Triage** MCP `summary_only` changes output detail. Set the relevant `include_*` fields to false to omit stages. The `sensory-audit` command also accepts the name `sense`. Supply real input to avoid example data.

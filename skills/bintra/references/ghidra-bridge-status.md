@@ -33,7 +33,7 @@ sequenceDiagram
 
 ### Detailed Breakdown of the Steps:
 1. **Target Loading:** Analyst loads any compiled Windows executable (`.exe`, `.dll`) or native binary into Ghidra. Auto-analysis runs standard disassembler and decompiler preparation.
-2. **Bridge Activation:** Analyst runs `BintraGhidraBridge.java` from Ghidra's Script Manager (category `Bintra`), or executes headless automation via `python src/cli.py ghidra-headless --binary target.exe --apply`.
+2. **Bridge Activation:** Analyst runs `BintraGhidraBridge.java` from Ghidra's Script Manager (category `Bintra`), or executes headless automation via `python src/cli.py ghidra-headless --binary target.exe --format json`.
 3. **High P-Code Extraction:** The bridge script uses Ghidra's `DecompInterface` to decompile each function into SSA `HighFunction` representation. It extracts:
    - Full `PcodeOpAST` stream (opcodes, Varnode inputs, Varnode outputs).
    - Control flow graph structure and branch destinations.
@@ -110,9 +110,9 @@ sequenceDiagram
 5. Once analysis completes, review the summary dialog and click **Yes** to apply all deobfuscated renames and comments to the Program Database.
 
 ### Method B: From Bintra Unified CLI (Headless Automation)
-To deobfuscate and annotate a binary on Windows in a single automated step:
+For a read-only bridge run, omit the apply option. Check [JDK setup and partial results](../../../docs/windows-diagnostics.md).
 ```powershell
-python src/cli.py ghidra-headless --binary "C:\path\to\target.exe" --apply
+bintra ghidra-headless --binary "C:\path\to\target.exe" --format json
 ```
 
 ### Method C: Offline File Exchange, Query & Similarity Search

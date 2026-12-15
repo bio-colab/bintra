@@ -26,7 +26,7 @@ supported reverse-engineering surface and must not be presented as product capab
 - `CircuitGrafter.graft_conditional_subcircuit` (grafting new circuits into a model)
 - `ForwardPassHarness.run_budgeted_optimization` (training-like weight optimization)
 
-Running `synthesize-weights` emits a scope warning for this reason.
+The CLI blocks `synthesize-weights` without `--archived-lineage` and emits a scope warning when that flag is supplied.
 
 ## Why
 Respecting the project's identity means keeping its reverse-engineering mission sharp.

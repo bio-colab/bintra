@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## Unreleased local changes
+
+- Documented triage summary output, skipped stages and separate Python and framework indicators.
+- Added a Windows file-user fallback for Restart Manager startup error 29 and preserved the native error.
+- Added temporary compilation for the bundled Windows Ghidra bridge and distinguished bridge completion from other script warnings.
+- Recorded [local verification and limitations](docs/verification.md). Historical release counts below refer to their own versions.
+
 ## [1.2.0] - 2026-11-30
 
 Full release consolidating all architectural, reverse-engineering, orchestration, and security-kernel advances landed after `v1.0.0` (including the expanded 51-tool MCP platform and modular productionization passes).

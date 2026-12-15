@@ -20,6 +20,11 @@ from ..system_introspection import NativeDeviceInspector, KernelDriverInspector
 from ..runtime_telemetry import MiniDumpParser, EventLogCollector
 
 
+def _usage_only(report: Dict[str, Any]) -> bool:
+    return report.get("audit_method") == "WINDOWS_FILE_USER_PIDS" and not (
+        report.get("usage_breakdown") or {}).get("has_exclusive_lock")
+
+
 def _observer_wow64(profile: Dict[str, Any]) -> Optional[bool]:
     """The profiler measures the observing process, not the target."""
     info = profile.get("process_wow64") or {}
@@ -190,15 +195,16 @@ class CausalitySynthesizer:
             if locks.get("is_locked"):
                 for proc in locks.get("locking_processes", []):
                     lock_pid = proc.get("process_id")
-                    lock_id = f"LOCK:{lock_pid}"
+                    usage_only = _usage_only(locks)
+                    lock_id = f"USER:{lock_pid}" if usage_only else f"LOCK:{lock_pid}"
                     graph.add_node(
                         lock_id,
-                        node_type="FILE_LOCK",
-                        label=f"Locked by: {_lock_label(proc)} ({lock_pid})",
+                        node_type="FILE_USER" if usage_only else "FILE_LOCK",
+                        label=("Used by: " if usage_only else "Locked by: ") + f"{_lock_label(proc)} ({lock_pid})",
                         process_id=lock_pid,
                         app_name=_lock_label(proc)
                     )
-                    graph.add_edge(bin_id, lock_id, relation="LOCKED_BY")
+                    graph.add_edge(bin_id, lock_id, relation="FILE_IN_USE_BY" if usage_only else "LOCKED_BY")
 
             active_procs = pre["running_instances"] if isinstance(pre.get("running_instances"), list) else ProcessInventory.find_processes_by_file(norm_path)
             for ap in active_procs:
@@ -695,7 +701,13 @@ class CausalitySynthesizer:
 
         # (B.1) Process & Resource Observations and Facts
         fl = resource_data.get("file_locks", {})
-        if fl.get("is_locked"):
+        if fl.get("restart_manager_error"):
+            code = fl["restart_manager_error"].get("win32_error")
+            observations.append(f"Restart Manager unavailable (code {code}). File users queried directly, sharing mode unknown.")
+        if fl.get("is_locked") and _usage_only(fl):
+            users = ", ".join(str(p["process_id"]) for p in fl.get("locking_processes", []))
+            facts.append(f"Open file references observed for PID(s): {users}.")
+        elif fl.get("is_locked"):
             p_names = [f"{_lock_label(p)} ({p.get('process_id')})" for p in fl.get("locking_processes", [])]
             facts.append(f"Target file is actively LOCKED on disk by {len(p_names)} process(es): {', '.join(p_names)}.")
             observations.append(f"File lock handles prevent write, modification, or patching operations on '{bin_name}'.")

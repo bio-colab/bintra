@@ -130,3 +130,13 @@ class TestDiagnosticContracts(unittest.TestCase):
         cmd=d["command"]
         self.assertEqual(cmd[cmd.index("-postScript")+2:], ["fixture"])
         self.assertLess(cmd.index("-max-cpu" if "-max-cpu" in cmd else "-maxCpu"),cmd.index("-postScript"))
+
+    def test_shared_user_does_not_prove_exclusivity(self):
+        report = self.dossier({'is_wow64':False}, {'process_id':31}, {
+            'status':'success', 'is_locked':True, 'audit_method':'WINDOWS_FILE_USER_PIDS',
+            'restart_manager_error':{'win32_error':29}, 'usage_breakdown':{'has_exclusive_lock':False},
+            'locking_processes':[{'process_id':10, 'application_name':'reader'}]})
+        self.assertNotEqual(report['verdict'], 'FILE_LOCKED_BY_ACTIVE_PROCESS')
+        self.assertNotIn('LOCKED_BY', str(report['evidence_graph']))
+        self.assertIn('FILE_IN_USE_BY', str(report['evidence_graph']))
+        self.assertIn('Restart Manager', str(report['epistemic_classification']['observations']))

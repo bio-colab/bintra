@@ -57,7 +57,11 @@ public class BintraGhidraBridge extends GhidraScript {
         }
 
         File bintraRoot = resolveBintraRoot();
-        if (bintraRoot == null || !new File(bintraRoot, "src/cli.py").exists()) {
+        File cliPy = bintraRoot == null ? null : new File(bintraRoot, "src/cli.py");
+        if (cliPy != null && !cliPy.isFile()) {
+            cliPy = new File(bintraRoot, "cli.py");
+        }
+        if (cliPy == null || !cliPy.isFile()) {
             printerr("[Bintra] Could not locate Bintra repository root (containing src/cli.py).");
             return;
         }
@@ -253,7 +257,7 @@ public class BintraGhidraBridge extends GhidraScript {
         // 4. Invoke Bintra Engine
         println("[Bintra] Invoking Bintra Continuous Semantic Engine (ghidra-analyze)...");
         String pythonExe = resolvePythonExe();
-        File cliPy = new File(bintraRoot, "src/cli.py");
+
 
         ProcessBuilder pb = new ProcessBuilder(
             pythonExe,

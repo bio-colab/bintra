@@ -114,6 +114,10 @@ class GhidraToolsMixin:
 
         return {
             "exit_code": run_res["exit_code"],
+            "status": run_res.get("status", "error" if run_res["is_error"] else "ok"),
+            "analysis_warnings": run_res.get("analysis_warnings", []),
+            "bridge_completed": run_res.get("bridge_completed"),
+            "precompiled_bridge": run_res.get("precompiled_bridge"),
             "is_timeout": run_res["is_timeout"],
             "timeout_seconds": run_res["timeout_seconds"],
             "script_error_detected": run_res["script_error_detected"],

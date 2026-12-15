@@ -141,7 +141,15 @@ class FileUsageInspector:
 
         res_start = rm.RmStartSession(ctypes.byref(session_handle), 0, session_key)
         if res_start != 0:
-            return api_error("RmStartSession", res_start)
+            error = api_error("RmStartSession", res_start)
+            if res_start != 29:
+                return error
+            try:
+                pids = cls._file_user_pids(norm_path)
+            except (OSError, AttributeError) as exc:
+                return {**error, "fallback_error": str(exc)}
+            users = [{"process_id": pid, "application_name": None} for pid in pids]
+            return cls._usage_report(norm_path, users, error)
 
         locking_processes = []
         try:
@@ -194,6 +202,44 @@ class FileUsageInspector:
         finally:
             rm.RmEndSession(session_handle)
 
+        return cls._usage_report(norm_path, locking_processes)
+
+    @staticmethod
+    def _file_user_pids(path: str) -> list[int]:
+        """Query local file users via a metadata-only handle, with bounded retries."""
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        query = ctypes.WinDLL("ntdll").NtQueryInformationFile
+        query.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.ULONG, wintypes.ULONG]
+        query.restype = wintypes.ULONG
+        handle = create(path, 0, 7, None, 3, 0, None)  # Share read/write/delete, OPEN_EXISTING
+        if handle in (None, wintypes.HANDLE(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            word = ctypes.c_size_t
+            for capacity in (64, 1024, 16384, 65536):
+                ios = (word * 2)()
+                # ULONG count, padding to native alignment, then ULONG_PTR process IDs.
+                buf = (word * (capacity + 1))()
+                status = query(handle, ios, buf, ctypes.sizeof(buf), 47)  # FileProcessIdsUsingFileInformation
+                if status in (0x80000005, 0xC0000004, 0xC0000023):
+                    continue
+                if status:
+                    raise OSError(f"File user query failed (NTSTATUS 0x{status:08X})")
+                count = buf[0] & 0xFFFFFFFF
+                if count > capacity or not (count + 1) * ctypes.sizeof(word) <= ios[1] <= ctypes.sizeof(buf):
+                    raise OSError("Invalid file user response size")
+                return sorted(set(buf[1:count + 1]))
+            raise OSError("File user list exceeds the query limit")
+        finally:
+            kernel.CloseHandle(handle)
+
+    @staticmethod
+    def _usage_report(norm_path, locking_processes, rm_error=None) -> Dict[str, Any]:
         is_in_use = len(locking_processes) > 0
 
         # Detailed breakdown of usage states (Executing vs DLL vs Restart Manager vs Lock)
@@ -203,16 +249,22 @@ class FileUsageInspector:
 
         # 1. Probe for exclusive file lock
         try:
-            with open(norm_path, "r+b"):
+            with open(norm_path, "rb"):
                 pass
-        except (PermissionError, OSError):
-            has_exclusive_lock = True
+        except OSError as exc:
+            has_exclusive_lock = getattr(exc, "winerror", None) in (32, 33)
 
         # 2. Check if running process matches image path
         base_name = os.path.basename(norm_path).lower()
         try:
             from .process_inventory import ProcessInventory
             running = ProcessInventory.enumerate_processes(resolve_paths=True, max_processes=128)
+            if rm_error:
+                # Names only: do not open unrelated processes to resolve their full image paths.
+                inventory = ProcessInventory.enumerate_processes(resolve_paths=False, max_processes=8192) if locking_processes else []
+                names = {p.get("process_id"): p.get("executable_name") for p in inventory}
+                for user in locking_processes:
+                    user["application_name"] = names.get(user["process_id"])
             for rp in running:
                 rp_path = (rp.get("image_path") or "").lower()
                 if rp_path and os.path.abspath(rp_path) == norm_path.lower():
@@ -237,7 +289,7 @@ class FileUsageInspector:
         if is_loaded_as_dll:
             usage_classifications.append("MODULE_LOADED_DLL")
         if len(locking_processes) > 0:
-            usage_classifications.append("RESTART_MANAGER_HANDLE")
+            usage_classifications.append("FILE_USER_PID" if rm_error else "RESTART_MANAGER_HANDLE")
         if has_exclusive_lock:
             usage_classifications.append("FILE_LOCK_EXCLUSIVE")
 
@@ -250,12 +302,13 @@ class FileUsageInspector:
             "usage_breakdown": {
                 "is_actively_executing": is_actively_executing,
                 "is_loaded_as_dll": is_loaded_as_dll,
-                "has_restart_manager_handle": is_in_use,
+                "has_restart_manager_handle": is_in_use and not rm_error,
                 "has_exclusive_lock": has_exclusive_lock
             },
             "handle_exclusivity": "POTENTIALLY_SHARED_OR_LOCKED",
             "locking_processes_count": len(locking_processes),
             "locking_processes": locking_processes,
-            "audit_method": "WINDOWS_RESTART_MANAGER_AND_TOOLHELP32",
+            "audit_method": "WINDOWS_FILE_USER_PIDS" if rm_error else "WINDOWS_RESTART_MANAGER_AND_TOOLHELP32",
+            **({"restart_manager_error": rm_error, "usage_scope": "Open file users, sharing mode not inferred"} if rm_error else {}),
             "read_only_guarantee": True
         }

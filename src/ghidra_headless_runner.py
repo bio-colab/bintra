@@ -18,7 +18,11 @@ Ghidra project through ``GhidraProjectGuard``.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +46,43 @@ SCRIPT_ERROR_MARKERS = [
     "JDK 21+ (64-bit) could not be found",
     "NullPointerException",
 ]
+
+
+def _headless_env():
+    """Use a configured virtual-environment JDK only for child processes."""
+    env = os.environ.copy()
+    config = Path(sys.prefix) / "bintra-java-home.txt"
+    if sys.prefix != sys.base_prefix and not env.get("JAVA_HOME") and config.is_file():
+        home = Path(config.read_text(encoding="utf-8-sig").strip())
+        if home.is_absolute() and (home / "bin" / "javac.exe").is_file():
+            env["JAVA_HOME"] = str(home)
+            env["PATH"] = str(home / "bin") + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _prepare_bridge(launcher: Path, source: Path, output: Path, timeout: float, env):
+    """Compile only the bundled bridge. Ghidra can load a .class without the OSGi source compiler."""
+    home = env.get("JAVA_HOME")
+    if os.name != "nt" or not home or not os.path.isabs(home):
+        return False, ""
+    javac = Path(home) / "bin" / "javac.exe"
+    ghidra = launcher.parent.parent / "Ghidra"
+    if not javac.is_file() or not ghidra.is_dir():
+        return False, ""
+    modules = {"Base", "Decompiler", "DB", "Docking", "FileSystem", "Generic",
+               "Gui", "Project", "SoftwareModeling", "Utility"}
+    libs = sorted(str(jar) for jar in ghidra.glob("*/*/lib/*.jar")
+                  if jar.stem in modules or jar.name.startswith("gson-"))
+    if not libs:
+        return False, ""
+    result = subprocess.run(
+        [str(javac), "-proc:none", "-encoding", "UTF-8", "-classpath", os.pathsep.join(libs),
+         "-d", str(output), str(source)], stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", timeout=timeout, env=env,
+    )
+    artifact = output / "BintraGhidraBridge.class"
+    valid = result.returncode == 0 and artifact.is_file() and artifact.read_bytes().startswith(bytes.fromhex("cafebabe"))
+    return valid, (result.stdout + result.stderr)[-4096:]
 
 
 class GhidraHeadlessRunner:
@@ -92,12 +133,12 @@ class GhidraHeadlessRunner:
         for line in (stdout or "").splitlines():
             if "Proven Invariant Tautologies" in line:
                 try:
-                    opaque_detected = int(line.split(":")[-1].strip())
+                    opaque_detected = int(line.rsplit(":", 1)[-1].strip().split()[0])
                 except Exception:
                     pass
             elif "Control Flow Flattening" in line:
                 try:
-                    cff_detected = int(line.split(":")[-1].strip())
+                    cff_detected = int(line.rsplit(":", 1)[-1].strip().split()[0])
                 except Exception:
                     pass
             elif "Extracted High P-Code & Full CFG for" in line:
@@ -166,50 +207,69 @@ class GhidraHeadlessRunner:
         if apply and "apply" not in effective_script_args:
             effective_script_args.append("apply")
 
-        cmd = [
-            str(headless_bin),
-            proj_dir,
-            proj_name,
-            "-import", binary_path,
-            "-overwrite",
-            "-scriptPath", str(script_dir),
-        ]
-        # Headless options must precede -postScript or they become script arguments.
-        if max_cpu:
-            cmd.extend(["-max-cpu", str(max_cpu)])
-        cmd.extend(["-postScript", post_script, *effective_script_args])
-
+        compiled = False
+        compiler_log = ""
+        env = _headless_env()
+        bundled = post_script == "BintraGhidraBridge.java"
+        if bundled:
+            env["BINTRA_ROOT"] = str(REPO_ROOT if SRC_DIR.name == "src" else SRC_DIR)
+            env["PYTHON_EXE"] = sys.executable
+        cmd = [str(headless_bin), proj_dir, proj_name, "-import", binary_path, "-overwrite"]
+        deadline = time.monotonic() + timeout_sec
         try:
-            proc = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-            )
-            stdout = proc.stdout or ""
-            stderr = proc.stderr or ""
-            returncode = proc.returncode
-            timed_out = False
+            with tempfile.TemporaryDirectory(prefix="bridge_", dir=proj_dir) as temp:
+                if bundled:
+                    compiled, compiler_log = _prepare_bridge(headless_bin, script_dir / post_script, Path(temp), timeout_sec, env)
+                cmd.extend(["-scriptPath", temp if compiled else str(script_dir)])
+                if max_cpu:
+                    cmd.extend(["-max-cpu", str(max_cpu)])
+                cmd.extend(["-postScript", "BintraGhidraBridge.class" if compiled else post_script, *effective_script_args])
+                proc = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", env=env,
+                    timeout=max(0.01, deadline - time.monotonic()),
+                )
+                stdout, stderr = proc.stdout or "", proc.stderr or ""
+                returncode, timed_out = proc.returncode, False
         except subprocess.TimeoutExpired as tex:
-            stdout = tex.stdout or "" if isinstance(tex.stdout, str) else ""
-            stderr = tex.stderr or "" if isinstance(tex.stderr, str) else ""
-            returncode = 124
-            timed_out = True
-
-        project_cleaned = False
-        if delete_project:
-            project_cleaned = GhidraProjectGuard.clean_transient_project(guard_component, proj_dir, proj_name)
+            stdout = tex.stdout if isinstance(tex.stdout, str) else ""
+            stderr = tex.stderr if isinstance(tex.stderr, str) else ""
+            returncode, timed_out = 124, True
+        finally:
+            project_cleaned = False
+            if delete_project:
+                project_cleaned = GhidraProjectGuard.clean_transient_project(guard_component, proj_dir, proj_name)
 
         combined = stdout + "\n" + stderr
-        has_script_error = any(m in combined for m in SCRIPT_ERROR_MARKERS)
+        bridge_completed = bundled and "[Bintra] Analysis Complete:" in stdout
+        warnings = []
+        # Ghidra may mirror a nonfatal analyzer warning to stderr as an exception.
+        # Exclude only that exact diagnostic after both analysis passes succeeded.
+        if (bridge_completed and returncode == 0 and "REPORT: Analysis succeeded" in stdout
+                and "REPORT: Post-analysis succeeded" in stdout):
+            for line in stdout.splitlines():
+                if (line.startswith("WARN ") and "GhidraScriptLoadException:" in line
+                        and "bundle containing script:" in line and ".java" in line
+                        and "BintraGhidraBridge" not in line):
+                    warnings.append(line.strip())
+        mirrored = {w[4:].strip().removesuffix(" (java)") for w in warnings}
+        has_script_error = any(
+            marker in line for line in combined.splitlines()
+            if line.strip() not in warnings and line.strip() not in mirrored
+            for marker in SCRIPT_ERROR_MARKERS
+        )
+        if compiled and not bridge_completed:
+            has_script_error = True
         effective_exit = returncode if returncode != 0 else (1 if has_script_error else 0)
         metrics = cls.parse_bridge_metrics(stdout)
 
         return {
             "command": cmd,
+            "status": "error" if effective_exit else "partial_success" if warnings else "ok",
+            "analysis_warnings": warnings,
+            "bridge_completed": bridge_completed,
+            "precompiled_bridge": compiled,
+            "compiler_log": compiler_log,
             "headless_binary": str(headless_bin),
             "exit_code": effective_exit,
             "raw_returncode": returncode,

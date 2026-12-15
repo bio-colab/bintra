@@ -250,6 +250,12 @@ def main():
                         workspace_arg = os.path.dirname(os.path.abspath(sys.argv[out_idx + 1]))
                         break
 
+        # Ghidra ProjectLocator rejects dot-prefixed path components such as ~/.bintra.
+        # Keep explicit workspaces under the usual TargetScope validation.
+        if cmd_lower == "ghidra-headless" and workspace_arg is None:
+            from security.config import default_headless_workspace
+            workspace_arg = default_headless_workspace()
+
         streaming_cmds = {"mcp", "mcp-server", "ghidra-bridge", "ghidra-headless", "etw-capture", "update", "self-update"}
         should_buffer = cmd_lower not in streaming_cmds
         try:

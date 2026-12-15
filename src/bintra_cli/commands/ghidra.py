@@ -168,6 +168,7 @@ def cmd_ghidra_headless(cmd: str) -> None:
     parser.add_argument("--ghidra-path", default=None, help="Ghidra installation directory (default: auto-discover)")
     parser.add_argument("--project-dir", default=None, help="Ghidra project directory (default: temp)")
     parser.add_argument("--project-name", default=None, help="Ghidra project name (default: auto-generated isolated)")
+    parser.add_argument("--format", choices=["json", "text"], default="json", help="Structured result or console log")
     parser.add_argument("--post-script", default="BintraGhidraBridge.java", help="Bridge script to execute (default: BintraGhidraBridge.java)")
     parser.add_argument("--apply", action="store_true", help="Automatically commit mutations to Ghidra database")
     parser.add_argument("--timeout", type=int, default=300, help="Timeout in seconds for headless analysis (default: 300)")
@@ -197,9 +198,8 @@ def cmd_ghidra_headless(cmd: str) -> None:
 
     from ghidra_headless_runner import GhidraHeadlessRunner
 
-    print("[Bintra] Launching Ghidra Headless Analyzer...")
-    print(f"[Bintra] Binary: {args.binary}")
-    print(f"[Bintra] Script: {args.post_script}")
+    if args.format == "text":
+        print(f"[Bintra] Launching Ghidra Headless Analyzer for {args.binary} with {args.post_script}")
 
     try:
         run_res = GhidraHeadlessRunner.run(
@@ -215,8 +215,15 @@ def cmd_ghidra_headless(cmd: str) -> None:
             guard_component="cli",
         )
     except FileNotFoundError as fnf:
-        print(f"Error: {fnf}")
+        if args.format == "json":
+            print(json.dumps({"status": "error", "exit_code": 1, "error": str(fnf), "is_error": True}))
+        else:
+            print(f"Error: {fnf}")
         sys.exit(1)
+
+    if args.format == "json":
+        print(json.dumps(run_res, ensure_ascii=False))
+        sys.exit(run_res["exit_code"])
 
     if run_res["is_timeout"]:
         sys.stderr.write(f"[Bintra] Ghidra Headless Analyzer timed out after {args.timeout}s.\n")

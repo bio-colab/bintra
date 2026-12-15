@@ -82,7 +82,9 @@ class BintraMcpServer(
             self._audit_integrity_violation = str(audit_int_err)
             AuditLogger.mark_tampered(str(audit_int_err))
         default_ws = os.path.join(os.path.expanduser("~"), ".bintra", "workspace")
-        chosen_ws = workspace_root or os.environ.get("BINTRA_MCP_WORKSPACE") or default_ws
+        configured_ws = workspace_root or os.environ.get("BINTRA_MCP_WORKSPACE")
+        chosen_ws = configured_ws or default_ws
+        self._uses_default_root = not configured_ws
         os.makedirs(chosen_ws, exist_ok=True)
         can_host_ws = PathIdentity.canonicalize(chosen_ws)
         unsafe_reason = TargetScope._is_unsafe_workspace_root(can_host_ws)
@@ -698,6 +700,11 @@ class BintraMcpServer(
             # Extract target path and derive workspace strictly server-side
             target_path = next((args.get(k) for k in TARGET_PATH_ARG_KEYS if args.get(k)), None)
             workspace_dir = self._resolve_server_workspace(args)
+            if (tool_name == "bintra_ghidra_headless" and self._uses_default_root
+                    and not args.get("workspace_dir") and not args.get("workspace")):
+                # Host-selected default only. Never relocate a caller-specified root.
+                from security.config import default_headless_workspace
+                workspace_dir = default_headless_workspace()
 
             # Determine mediated target name
             effective_target = args.get(target_param) if target_param else (target_path or tool_name)

@@ -250,6 +250,11 @@ def default_workspace_dir() -> str:
     return os.path.join(default_bintra_home(), "workspace")
 
 
+def default_headless_workspace() -> str:
+    """ProjectLocator rejects path components beginning with a dot."""
+    return os.path.join(os.path.expanduser("~"), "Bintra", "GhidraWorkspace")
+
+
 def default_ghidra_projects_dir() -> str:
     """Returns the default directory for transient Ghidra projects."""
     return os.path.join(default_workspace_dir(), "ghidra_projects")

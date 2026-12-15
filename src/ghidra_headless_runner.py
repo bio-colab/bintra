@@ -173,11 +173,11 @@ class GhidraHeadlessRunner:
             "-import", binary_path,
             "-overwrite",
             "-scriptPath", str(script_dir),
-            "-postScript", post_script,
         ]
+        # Headless options must precede -postScript or they become script arguments.
         if max_cpu:
-            cmd.extend(["-maxCpu", str(max_cpu)])
-        cmd.extend(effective_script_args)
+            cmd.extend(["-max-cpu", str(max_cpu)])
+        cmd.extend(["-postScript", post_script, *effective_script_args])
 
         try:
             proc = subprocess.run(

@@ -20,6 +20,22 @@ from ..system_introspection import NativeDeviceInspector, KernelDriverInspector
 from ..runtime_telemetry import MiniDumpParser, EventLogCollector
 
 
+def _observer_wow64(profile: Dict[str, Any]) -> Optional[bool]:
+    """The profiler measures the observing process, not the target."""
+    info = profile.get("process_wow64") or {}
+    if info.get("error") or info.get("reason") == "non_windows":
+        return None
+    return info.get("is_wow64", (profile.get("kernel") or {}).get("is_wow64_process"))
+
+
+def _process_label(record: Dict[str, Any], fallback: str) -> str:
+    return record.get("executable_name") or record.get("exe_name") or fallback
+
+
+def _lock_label(record: Dict[str, Any]) -> str:
+    return record.get("application_name") or record.get("app_name") or "PID"
+
+
 class CausalitySynthesizer:
     """
     Synthesizes multi-source forensic evidence into a formal directed Evidence Graph G = (V, E).
@@ -71,7 +87,7 @@ class CausalitySynthesizer:
             node_type="HOST_OS",
             label=f"Windows {kernel_info.get('build_number', 'NT')}",
             build_number=kernel_info.get("build_number"),
-            is_wow64=kernel_info.get("is_wow64_process"),
+            is_wow64=_observer_wow64(os_prof),
             compat_layer=os_prof.get("appcompat_flags", {}).get("applied_layers")
         )
         graph.add_edge(bin_id, os_node_id, relation="HOSTED_ON")
@@ -178,20 +194,22 @@ class CausalitySynthesizer:
                     graph.add_node(
                         lock_id,
                         node_type="FILE_LOCK",
-                        label=f"Locked by: {proc.get('app_name', 'PID')} ({lock_pid})",
+                        label=f"Locked by: {_lock_label(proc)} ({lock_pid})",
                         process_id=lock_pid,
-                        app_name=proc.get("app_name")
+                        app_name=_lock_label(proc)
                     )
                     graph.add_edge(bin_id, lock_id, relation="LOCKED_BY")
 
             active_procs = pre["running_instances"] if isinstance(pre.get("running_instances"), list) else ProcessInventory.find_processes_by_file(norm_path)
             for ap in active_procs:
+                if ap.get("match_confidence") == "BASENAME_FALLBACK_UNVERIFIED_PATH":
+                    continue
                 ap_pid = ap.get("process_id")
                 proc_id = f"PROC:{ap_pid}"
                 graph.add_node(
                     proc_id,
                     node_type="RUNNING_INSTANCE",
-                    label=f"Running: {ap.get('exe_name', bin_name)} ({ap_pid})",
+                    label=f"Running: {_process_label(ap, bin_name)} ({ap_pid})",
                     process_id=ap_pid,
                     parent_process_id=ap.get("parent_process_id")
                 )
@@ -663,8 +681,9 @@ class CausalitySynthesizer:
 
         # (B) Environmental Observations
         k_info = os_data.get("kernel", {})
+        observer_wow64 = _observer_wow64(os_data)
         observations.append(
-            f"Host OS: Windows Build {k_info.get('build_number')} (Architecture: {os_data.get('architecture', {}).get('native_architecture')}, WOW64: {k_info.get('is_wow64_process')})."
+            f"Host OS: Windows Build {k_info.get('build_number')} (Architecture: {os_data.get('architecture', {}).get('native_architecture')}, observer WOW64: {observer_wow64 if observer_wow64 is not None else 'unknown'})."
         )
         observations.append(
             f"Dependency Resolution: {dep_data.get('resolved_dlls_count')}/{dep_data.get('total_imported_dlls')} DLLs resolved. "
@@ -677,7 +696,7 @@ class CausalitySynthesizer:
         # (B.1) Process & Resource Observations and Facts
         fl = resource_data.get("file_locks", {})
         if fl.get("is_locked"):
-            p_names = [f"{p.get('app_name', 'PID')} ({p.get('process_id')})" for p in fl.get("locking_processes", [])]
+            p_names = [f"{_lock_label(p)} ({p.get('process_id')})" for p in fl.get("locking_processes", [])]
             facts.append(f"Target file is actively LOCKED on disk by {len(p_names)} process(es): {', '.join(p_names)}.")
             observations.append(f"File lock handles prevent write, modification, or patching operations on '{bin_name}'.")
             if not is_internal_fault and not crash_record and verdict == "HEALTHY_ENVIRONMENT":
@@ -686,8 +705,12 @@ class CausalitySynthesizer:
             root_cause_points.append(f"Target binary file is locked by running process(es): {', '.join(p_names)}.")
             remediation_steps.append("Close or terminate the locking application before attempting to modify or patch the binary.")
 
+        unverified_pids = []
         for rproc in resource_data.get("running_instances", []):
-            facts.append(f"Target binary is currently running as active process PID {rproc.get('process_id')} ('{rproc.get('exe_name')}').")
+            if rproc.get("match_confidence") == "BASENAME_FALLBACK_UNVERIFIED_PATH":
+                unverified_pids.append(str(rproc.get("process_id")))
+                continue
+            facts.append(f"Target binary is currently running as active process PID {rproc.get('process_id')} ('{_process_label(rproc, bin_name)}').")
 
         # (C) Diagnostic Hypotheses & Root Cause Synthesis
         if dep_data.get("missing_dlls_count", 0) > 0:
@@ -766,6 +789,16 @@ class CausalitySynthesizer:
 
         # 5. Compile Epistemic Unknowns Ledger
         unknowns = []
+        if unverified_pids:
+            unknowns.append("Same executable name only, target path not verified for PID(s): " + ", ".join(unverified_pids))
+        if fl.get("status") == "error" or resource_data.get("error"):
+            detail = fl.get("error") or resource_data.get("error") or "No lock result"
+            unknowns.append(f"File lock state unavailable: {detail}")
+            if verdict == "HEALTHY_ENVIRONMENT":
+                verdict = "INCOMPLETE_ENVIRONMENT_CHECK"
+                severity = "WARNING"
+                root_cause_points.append("The available evidence does not establish file lock status.")
+                remediation_steps.append("Repeat the file lock check when Windows Restart Manager is available.")
         if not crash_record:
             unknowns.append("Empirical crash telemetry is unavailable (no local MiniDump or Event 1000 record detected).")
         elif raw_fault_module == "UNKNOWN_MODULE":

@@ -80,7 +80,7 @@ class TestDiagnosticContracts(unittest.TestCase):
                 project = Path(GhidraProjectGuard.resolve_project_dir(None))
                 self.assertFalse(any(p.startswith(".") for p in project.parts))
                 if explicit:
-                    self.assertEqual(project.parent, Path(explicit))
+                    self.assertEqual(project.parent, Path(explicit).resolve())
                 return dict(exit_code=0)
             for explicit in (None, str(Path(tmp).parent / 'custom-output')):
                 args = ['bintra','ghidra-headless','--binary',target]
@@ -116,7 +116,7 @@ class TestDiagnosticContracts(unittest.TestCase):
                 self.assertFalse(response["isError"], response)
                 self.assertEqual(len(visited),1)
                 if explicit:
-                    self.assertEqual(visited[0].parent,Path(tmp))
+                    self.assertEqual(visited[0].parent, Path(tmp).resolve())
                 else:
                     self.assertNotIn(".bintra",visited[0].parts)
 

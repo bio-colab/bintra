@@ -110,7 +110,7 @@ class TestReportIntegrity(unittest.TestCase):
         from binary_neural_engine import BinaryFormatInspector
         from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
         from security import ExecutionGuard
-        target = str(self.target)
+        target = str(self.target.resolve())
         _build_minimal_pe(target)
         with ExecutionGuard.scoped_session(target_binary_path=target):
             direct = ContinuousDeobfuscator.analyze_file(target)

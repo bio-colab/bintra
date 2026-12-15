@@ -31,6 +31,34 @@ from orchestration import (
 )
 
 
+def summarize_triage(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Reduce artifact details without discarding stage results or provenance."""
+    data = dict(report)
+    artifacts = data.get("artifacts")
+    if isinstance(artifacts, dict):
+        condensed_arts = {}
+        for art_key, art_val in artifacts.items():
+            if art_val is None:
+                continue
+            if isinstance(art_val, dict):
+                condensed_arts[art_key] = {
+                    k: v for k, v in art_val.items()
+                    if k in ("status", "format", "architecture", "trust_status", "is_verified", "has_trailing_slack", "slack_type", "is_hybrid_binary", "embedded_logic_assets_count")
+                } or {"present": True}
+            else:
+                condensed_arts[art_key] = {"present": True}
+        data["artifacts"] = condensed_arts
+    eg = data.get("evidence_graph")
+    if isinstance(eg, dict) and ("nodes" in eg or "edges" in eg):
+        data["evidence_graph"] = {
+            "total_nodes": eg.get("total_nodes", len(eg.get("nodes") or [])),
+            "total_edges": eg.get("total_edges", len(eg.get("edges") or [])),
+            "summary_omitted": True,
+        }
+
+    return data
+
+
 class BinaryTriageOrchestrator:
     """
     Coordinates PE inspection, PE deep forensics (.pdata/RTTI/PDB),
@@ -79,6 +107,7 @@ class BinaryTriageOrchestrator:
                 step_id="slack_and_overlay",
                 operation="triage_slack_and_overlay",
                 handler_key="slack_and_overlay",
+                depends_on=("pe_deep_forensics",),
                 required_capability=Capability.FILE_READ.value,
                 access_mode="READ",
                 metadata={"component": "analysis_orchestrator", "target": can_path},
@@ -90,6 +119,7 @@ class BinaryTriageOrchestrator:
                     step_id="deobfuscation",
                     operation="triage_deobfuscation",
                     handler_key="deobfuscation",
+                    depends_on=("binary_inspection",),
                     required_capability=Capability.FILE_READ.value,
                     access_mode="READ",
                     metadata={"component": "analysis_orchestrator", "target": can_path},
@@ -101,6 +131,7 @@ class BinaryTriageOrchestrator:
                     step_id="sensory_perception",
                     operation="triage_sensory_perception",
                     handler_key="sensory_perception",
+                    depends_on=("binary_inspection", "embedded_ai_scan") if include_hybrid_scan else ("binary_inspection",),
                     required_capability=Capability.FILE_READ.value,
                     access_mode="READ",
                     metadata={"component": "analysis_orchestrator", "target": can_path},
@@ -291,7 +322,9 @@ class BinaryTriageOrchestrator:
         def _stage_deobfuscation(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import ContinuousDeobfuscator
-                deobf_res = ContinuousDeobfuscator.analyze_file(can_path, length=4096)
+                deobf_res = ContinuousDeobfuscator.analyze_file(
+                    can_path, length=4096, inspection=(_deps.get("binary_inspection") or {}).get("artifact")
+                )
                 st_deobf = deobf_res.get("status", "ok") if isinstance(deobf_res, dict) else "ok"
                 return {"stage": {"status": st_deobf}, "artifact": deobf_res}
             except SecurityViolationError:
@@ -302,11 +335,21 @@ class BinaryTriageOrchestrator:
         def _stage_sensory_perception(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import SensoryCortex
-                sensory_res = SensoryCortex().evaluate_all_senses(file_path=can_path)
+                if os.path.getsize(can_path) == 0:
+                    return {"stage": {"status": "skipped", "reason": "empty_input"}, "artifact": None}
+                hybrid = (_deps.get("embedded_ai_scan") or {}).get("artifact")
+                sensory_res = SensoryCortex().evaluate_all_senses(
+                    file_path=can_path,
+                    inspection=(_deps.get("binary_inspection") or {}).get("artifact"),
+                    include_deobfuscation=include_deobfuscation,
+                    include_hybrid_scan=include_hybrid_scan and hybrid is not None,
+                    hybrid_report=hybrid,
+                )
                 return {
                     "stage": {
                         "status": "ok" if isinstance(sensory_res, dict) and sensory_res.get("senses") else "partial",
                         "active_senses_count": sensory_res.get("active_senses_count", 0) if isinstance(sensory_res, dict) else 0,
+                        "score_semantics": "Static capability indicator, not measured accuracy",
                         "overall_sensory_efficiency": sensory_res.get("overall_sensory_efficiency") if isinstance(sensory_res, dict) else None,
                     },
                     "artifact": sensory_res,
@@ -337,7 +380,11 @@ class BinaryTriageOrchestrator:
         def _stage_slack_and_overlay(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
-                slack_res = BinarySlackInspector.inspect_file(can_path)
+                # Only reuse a successful PE result. Other formats need their own dispatcher.
+                deep = (_deps.get("pe_deep_forensics") or {}).get("artifact") or {}
+                slack_res = deep.get("slack_and_overlay")
+                if not isinstance(slack_res, dict) or slack_res.get("status") != "ok":
+                    slack_res = BinarySlackInspector.inspect_file(can_path)
                 st_slack = slack_res.get("status", "ok") if isinstance(slack_res, dict) else "ok"
                 return {
                     "stage": {
@@ -599,6 +646,7 @@ class BinaryTriageOrchestrator:
             "evidence_fusion": _stage_evidence_fusion,
         }
         req_params = {
+            "report_revision": 2,
             "file_path": can_path,
             "dmp_path": dmp_path,
             "dmp_sha256": cls._hash_optional_companion(dmp_path),
@@ -930,11 +978,7 @@ class BinaryTriageOrchestrator:
 
         if sensory_res and isinstance(sensory_res, dict) and sensory_res.get("senses"):
             active_cnt = sensory_res.get("active_senses_count", 0)
-            efficiency = sensory_res.get("overall_sensory_efficiency")
-            observed_facts.append(
-                f"Sensory Cortex perception active on {active_cnt}/10 metaphorical senses "
-                + (f"(overall efficiency {efficiency})" if isinstance(efficiency, (int, float)) else "")
-            )
+            observed_facts.append(f"Sensory Cortex reported {active_cnt}/10 capability groups (static, not accuracy)")
             for s_key, s_val in sensory_res.get("senses", {}).items():
                 if not isinstance(s_val, dict):
                     continue

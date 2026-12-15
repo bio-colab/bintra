@@ -248,6 +248,7 @@ def cmd_triage(cmd: str) -> None:
     ap.add_argument("--dmp", default=None, help="Optional MiniDump (.dmp) file for crash RCA correlation")
     ap.add_argument("--ghidra", default=None, help="Optional Ghidra export (.json, .jsonl, .db)")
     ap.add_argument("--function", default=None, help="Optional target function name for Ghidra slicing")
+    ap.add_argument("--summary-only", action="store_true", help="Summarize artifacts and graph in JSON, or print the Markdown summary")
     ap.add_argument("--skip-deobf", action="store_true", help="Skip entry-point obfuscation analysis")
     ap.add_argument("--skip-sensory", action="store_true", help="Skip 10-sense Sensory Cortex perception stage")
     ap.add_argument("--skip-hybrid-scan", action="store_true", help="Skip embedded neural inference asset scan")
@@ -307,8 +308,18 @@ def cmd_triage(cmd: str) -> None:
             md_lines.append(f"- **Notice:** {res['dry_run_notice']}")
         out_content = "\n".join(md_lines)
     elif ns.format == "md":
-        out_content = BinaryTriageOrchestrator.generate_markdown_report(res)
+        if ns.summary_only:
+            lines = [f"# {res.get('file_name', target_file)}", "", f"Status: {res.get('status')}"]
+            for group, values in (res.get("summary") or {}).items():
+                lines.extend(["", "## " + group.replace("_", " ").title(), ""])
+                lines.extend(f"- {item}" for item in values)
+            out_content = "\n".join(lines)
+        else:
+            out_content = BinaryTriageOrchestrator.generate_markdown_report(res)
     else:
+        if ns.summary_only and not ns.dry_run:
+            from analysis_orchestrator import summarize_triage
+            res = summarize_triage(res)
         out_content = json.dumps(res, indent=2, ensure_ascii=False)
 
     if ns.output and not ns.dry_run:

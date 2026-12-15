@@ -613,7 +613,6 @@ class BintraMcpServer(
 
         data = dict(result_data)
         if tool_name == "bintra_sensory_audit" and (compact or summary_only):
-            data.pop("score_semantics", None)
             senses = data.get("senses")
             if isinstance(senses, dict) and summary_only:
                 condensed = {}
@@ -621,34 +620,15 @@ class BintraMcpServer(
                     if isinstance(s_val, dict):
                         condensed[s_name] = {
                             k: v for k, v in s_val.items()
-                            if k in ("status", "score", "efficiency", "entropy", "anomalies_count", "is_safe", "recommendation")
+                            if k in ("status", "present", "efficiency_score", "telemetry", "recommendation")
                         }
                     else:
                         condensed[s_name] = s_val
                 data["senses"] = condensed
 
         elif tool_name == "bintra_triage_binary" and summary_only:
-            artifacts = data.get("artifacts")
-            if isinstance(artifacts, dict):
-                condensed_arts = {}
-                for art_key, art_val in artifacts.items():
-                    if art_val is None:
-                        continue
-                    if isinstance(art_val, dict):
-                        condensed_arts[art_key] = {
-                            k: v for k, v in art_val.items()
-                            if k in ("status", "format", "architecture", "trust_status", "is_verified", "has_trailing_slack", "slack_type", "is_hybrid_binary", "embedded_logic_assets_count")
-                        } or {"present": True}
-                    else:
-                        condensed_arts[art_key] = {"present": True}
-                data["artifacts"] = condensed_arts
-            eg = data.get("evidence_graph")
-            if isinstance(eg, dict) and ("nodes" in eg or "edges" in eg):
-                data["evidence_graph"] = {
-                    "total_nodes": eg.get("total_nodes", len(eg.get("nodes") or [])),
-                    "total_edges": eg.get("total_edges", len(eg.get("edges") or [])),
-                    "summary_omitted": True,
-                }
+            from analysis_orchestrator import summarize_triage
+            data = summarize_triage(data)
 
         elif tool_name == "bintra_ghidra_call_graph" and (compact or summary_only):
             if summary_only:

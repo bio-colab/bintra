@@ -296,7 +296,7 @@ class FrozenPythonDetector:
 
         is_pyd_ext = file_path.lower().endswith(".pyd") or ("CPYTHON_PYD_EXT" in categories)
         return {
-            "is_frozen_python": len(findings) > 0,
+            "is_frozen_python": bool(categories & {"PYINSTALLER", "NUITKA"}),
             "is_pyd_extension": is_pyd_ext,
             "detected_toolchains": sorted(categories),
             "markers_count": len(findings),

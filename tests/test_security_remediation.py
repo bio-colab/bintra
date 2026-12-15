@@ -316,6 +316,10 @@ class TestSecurityRemediation(unittest.TestCase):
         if res.returncode != 0 and ("Git fetch error" in res.stdout or "Could not resolve" in res.stdout or "fatal:" in res.stderr):
             self.skipTest(f"Transient git fetch/network error: {res.stdout.strip()} {res.stderr.strip()}")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        if not os.path.isdir(os.path.join(repo_root, ".git")):
+            self.assertIn("Package is installed without a local git working tree.", res.stdout)
+            self.assertIn("bintra update --yes --ref", res.stdout)
+            return
         documented_outcomes = (
             "Bintra is already at the latest commit",
             "New updates available",

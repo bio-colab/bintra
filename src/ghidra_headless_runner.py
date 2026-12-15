@@ -25,6 +25,12 @@ from typing import Any, Dict, List, Optional
 SRC_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SRC_DIR.parent
 
+def get_script_dir() -> Path:
+    """Use the scripts shipped beside the runner, or the source checkout."""
+    bundled = SRC_DIR / "ghidra_scripts"
+    return bundled if bundled.is_dir() else REPO_ROOT / "ghidra_scripts"
+
+
 SCRIPT_ERROR_MARKERS = [
     "SCRIPT ERROR:",
     "Analysis failed for file:",
@@ -151,7 +157,7 @@ class GhidraHeadlessRunner:
                 "analyzeHeadless executable not found. Configure GHIDRA_INSTALL_DIR or pass an explicit ghidra path."
             )
 
-        script_dir = REPO_ROOT / "ghidra_scripts"
+        script_dir = get_script_dir()
         proj_name = GhidraProjectGuard.sanitize_project_name(project_name)
         proj_dir = GhidraProjectGuard.resolve_project_dir(project_dir)
         rep_path, gpr_path = GhidraProjectGuard.register_and_prepare_project(guard_component, proj_dir, proj_name)

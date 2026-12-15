@@ -129,31 +129,35 @@ class FileUsageInspector:
         session_handle = wintypes.DWORD(0)
         session_key = (ctypes.c_wchar * (CCH_RM_SESSION_KEY + 1))()
 
-        res_start = rm.RmStartSession(ctypes.byref(session_handle), 0, session_key)
-        if res_start != 0:
+        def api_error(operation: str, code: int) -> Dict[str, Any]:
+            # Missing evidence must never be reported as an unlocked file.
             return {
                 "status": "error",
                 "file_path": norm_path,
-                "error": f"RmStartSession failed with Win32 error code {res_start}."
+                "win32_error": code,
+                "operation": operation,
+                "error": f"{operation} failed with Win32 error code {code}."
             }
+
+        res_start = rm.RmStartSession(ctypes.byref(session_handle), 0, session_key)
+        if res_start != 0:
+            return api_error("RmStartSession", res_start)
 
         locking_processes = []
         try:
             file_array = (ctypes.c_wchar_p * 1)(norm_path)
             res_reg = rm.RmRegisterResources(session_handle, 1, file_array, 0, None, 0, None)
             if res_reg != 0:
-                return {
-                    "status": "error",
-                    "file_path": norm_path,
-                    "error": f"RmRegisterResources failed with Win32 error code {res_reg}."
-                }
+                return api_error("RmRegisterResources", res_reg)
 
             n_needed = wintypes.UINT(0)
             n_proc = wintypes.UINT(0)
             reboot_reasons = wintypes.DWORD(0)
 
             # Initial query to determine buffer size
-            rm.RmGetList(session_handle, ctypes.byref(n_needed), ctypes.byref(n_proc), None, ctypes.byref(reboot_reasons))
+            res_size = rm.RmGetList(session_handle, ctypes.byref(n_needed), ctypes.byref(n_proc), None, ctypes.byref(reboot_reasons))
+            if res_size != 0 and not (res_size == 234 and n_needed.value > 0):  # ERROR_MORE_DATA
+                return api_error("RmGetList", res_size)
 
             if n_needed.value > 0:
                 proc_info_array = (RM_PROCESS_INFO * n_needed.value)()
@@ -166,7 +170,9 @@ class FileUsageInspector:
                     ctypes.byref(reboot_reasons)
                 )
 
-                if res_list == 0:
+                if res_list != 0:
+                    return api_error("RmGetList", res_list)
+                if n_proc.value:
                     for i in range(n_proc.value):
                         item = proc_info_array[i]
                         pid = item.Process.dwProcessId

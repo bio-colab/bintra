@@ -135,6 +135,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "summary_only": {
+                    "type": "boolean",
+                    "description": "Reduce report detail while retaining stage results or sensory telemetry."
+                },
                 "file_path": {
                     "type": "string",
                     "description": "Path to binary or safetensors file"
@@ -1140,6 +1144,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "summary_only": {
+                    "type": "boolean",
+                    "description": "Reduce report detail while retaining stage results or sensory telemetry."
+                },
                 "file_path": {
                     "type": "string",
                     "description": "Absolute filesystem path to the target binary (.exe, .dll, or .sys)"

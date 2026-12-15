@@ -798,6 +798,7 @@ def fuse_static_dynamic_ghidra(
                 "evidence_source": "CONTINUOUS_SENSORY_CORTEX",
                 "verification_level": "HEURISTIC_PERCEPTION_MODEL",
                 "active_senses_count": sensory_audit.get("active_senses_count", 0),
+                "score_semantics": "Static capability indicator, not measured accuracy",
                 "overall_sensory_efficiency": sensory_audit.get("overall_sensory_efficiency"),
             },
         )

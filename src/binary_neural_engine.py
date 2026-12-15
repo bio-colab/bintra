@@ -1721,14 +1721,14 @@ class ContinuousDeobfuscator:
         }
 
     @staticmethod
-    def deobfuscate_file(file_path: str, offset: Optional[int] = None, length: int = 4096) -> Dict[str, Any]:
+    def deobfuscate_file(file_path: str, offset: Optional[int] = None, length: int = 4096, *, inspection: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Deobfuscates machine code directly from a binary file at a specified offset or entry point."""
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"File not found: {file_path}")
         if length <= 0:
             raise ValueError(f"Length must be positive, got {length}")
 
-        pe_info = BinaryFormatInspector.inspect(file_path)
+        pe_info = inspection if inspection is not None else BinaryFormatInspector.inspect(file_path)
         is_64bit = True
         if pe_info.get("format") == "PE" and pe_info.get("pe_type") == "PE32 (32-bit)":
             is_64bit = False
@@ -1768,10 +1768,12 @@ class ContinuousDeobfuscator:
         cls,
         file_path: str,
         offset: Optional[int] = None,
-        length: int = 4096
+        length: int = 4096,
+        *,
+        inspection: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Polymorphic entry point for binary triage and analysis orchestrators."""
-        return cls.deobfuscate_file(file_path, offset=offset, length=length)
+        return cls.deobfuscate_file(file_path, offset=offset, length=length, inspection=inspection)
 
 
 class SemanticFunctionMatcher:
@@ -2627,9 +2629,10 @@ class HybridBinaryDissector:
                 "file_path": file_path,
                 "is_hybrid_binary": False,
                 "target_modality": "PYTHON_SOURCE",
-                "embedded_logic_assets_count": len(findings),
+                "framework_imports": findings,
+                "embedded_logic_assets_count": 0,
                 "overall_shannon_entropy": overall_entropy,
-                "findings": findings
+                "findings": []
             }
 
         # 1. TensorFlow Lite: FlatBuffer file identifier 'TFL3' at offset +4
@@ -2789,19 +2792,12 @@ class HybridBinaryDissector:
 
         from python_intelligence import FrozenPythonDetector
         frozen_info = FrozenPythonDetector.scan_bytes(data, file_path=file_path)
-        for fm in frozen_info.get("markers", []):
-            findings.append({
-                "type": f"Frozen Python ({fm['category']})",
-                "file_offset": fm["offset"],
-                "identifier": fm["category"],
-                "confidence": "HIGH",
-                "details": fm["description"],
-            })
         return {
             "file_path": file_path,
             "is_hybrid_binary": len(findings) > 0,
             "frozen_python_detected": frozen_info["is_frozen_python"],
             "frozen_python_toolchains": frozen_info["detected_toolchains"],
+            "python_markers": frozen_info["markers"],
             "embedded_logic_assets_count": len(findings),
             "overall_shannon_entropy": overall_entropy,
             "findings": findings
@@ -2825,28 +2821,33 @@ class SensoryCortex:
     ]
 
     @staticmethod
-    def _extract_code_sample(file_path: Optional[str], code_hex: Optional[str]) -> bytes:
+    def _extract_code_sample(file_path: Optional[str], code_hex: Optional[str], info: Optional[Dict[str, Any]] = None) -> bytes:
         if code_hex:
             return bytes.fromhex(code_hex.replace(" ", "").replace("\n", ""))
         if file_path and os.path.exists(file_path):
-            info = BinaryFormatInspector.inspect(file_path)
+            info = info if info is not None else BinaryFormatInspector.inspect(file_path)
             with open(file_path, "rb") as f:
-                data = f.read()
-            if info.get("format") == "PE":
-                for sec in info.get("sections", []):
-                    if sec.get("is_executable") and sec["raw_size"] > 0:
-                        start = sec["raw_offset"]
-                        end = min(start + min(sec["raw_size"], 4096), len(data))
-                        if end > start:
-                            return data[start:end]
-            return data[:min(len(data), 1024)]
+                if info.get("format") == "PE":
+                    for sec in info.get("sections", []):
+                        if sec.get("is_executable") and sec["raw_size"] > 0:
+                            f.seek(sec["raw_offset"])
+                            sample = f.read(min(sec["raw_size"], 4096))
+                            if sample:
+                                return sample
+                    f.seek(0)
+                return f.read(1024)
         return bytes.fromhex("55 48 89 e5 48 31 c0 74 05 b8 55 00 00 00 5d c3")
 
     @classmethod
     def evaluate_all_senses(
         cls,
         file_path: Optional[str] = None,
-        code_hex: Optional[str] = None
+        code_hex: Optional[str] = None,
+        *,
+        include_deobfuscation: bool = True,
+        include_hybrid_scan: bool = True,
+        inspection: Optional[Dict[str, Any]] = None,
+        hybrid_report: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         from bintra_engine import (
             SafetensorsHandler, SubspaceAnalyzer, ActivationTraceProber
@@ -2854,10 +2855,22 @@ class SensoryCortex:
         if file_path and not os.path.isfile(file_path):
             # Never fabricate a full sensory report for a target that does not exist.
             raise FileNotFoundError(f"Target file does not exist: {file_path}")
+        if file_path and not code_hex and os.path.getsize(file_path) == 0:
+            return {
+                "engine": "Bintra Sensory Cortex v1.0.0",
+                "status": "skipped",
+                "reason": "empty_input",
+                "active_senses_count": 0,
+                "overall_sensory_efficiency": None,
+                "score_semantics": "No data to measure.",
+                "senses": {},
+            }
         is_safetensors = bool(file_path and file_path.endswith(".safetensors") and os.path.exists(file_path))
-        pe_info = BinaryFormatInspector.inspect(file_path) if (file_path and os.path.exists(file_path) and not is_safetensors) else None
+        pe_info = inspection
+        if pe_info is None and file_path and not is_safetensors:
+            pe_info = BinaryFormatInspector.inspect(file_path)
         is_python = bool(pe_info and pe_info.get("format") == "PYTHON_SOURCE")
-        code_sample = cls._extract_code_sample(file_path if (not is_safetensors and not is_python) else None, code_hex) if not is_python else b""
+        code_sample = cls._extract_code_sample(file_path if (not is_safetensors and not is_python) else None, code_hex, pe_info) if not is_python else b""
 
         senses_output: Dict[str, Dict[str, Any]] = {}
 
@@ -2931,18 +2944,18 @@ class SensoryCortex:
         }
 
         # 4. Exploratory Smell
-        deob = ContinuousDeobfuscator.deobfuscate_cfg(code_sample)
-        hybrid_count = 0
+        deob = ContinuousDeobfuscator.deobfuscate_cfg(code_sample) if include_deobfuscation else {}
+        hybrid_count = 0 if include_hybrid_scan else None
         entropy_val = BinaryFormatInspector.compute_shannon_entropy(code_sample)
-        if file_path and os.path.exists(file_path):
-            hyb = HybridBinaryDissector.scan_for_embedded_logic(file_path)
+        if include_hybrid_scan and file_path:
+            hyb = hybrid_report if hybrid_report is not None else HybridBinaryDissector.scan_for_embedded_logic(file_path)
             hybrid_count = hyb["embedded_logic_assets_count"]
             entropy_val = hyb["overall_shannon_entropy"]
         senses_output["exploratory_smell"] = {
             "id": 4, "name_ar": "الشم الاستكشافي", "name_en": "Exploratory Smell",
             "present": True, "efficiency_score": 0.96, "importance_rank": 4,
             "telemetry": {
-                "opaque_predicates_sniffed": deob["opaque_predicates_detected"],
+                "opaque_predicates_sniffed": deob.get("opaque_predicates_detected"),
                 "embedded_ai_assets_sniffed": hybrid_count,
                 "shannon_entropy_bits": round(entropy_val, 4),
                 "packed_or_encrypted_scent": entropy_val > 7.2,
@@ -3033,7 +3046,7 @@ class SensoryCortex:
         }
 
         # 10. Sense of Rhythm
-        cff_info = deob["control_flow_flattening"]
+        cff_info = deob.get("control_flow_flattening", {})
         byte_arr = np.frombuffer(code_sample[:256], dtype=np.uint8).astype(np.float32)
         if byte_arr.size > 8:
             centered = byte_arr - np.mean(byte_arr)
@@ -3045,8 +3058,8 @@ class SensoryCortex:
             "id": 10, "name_ar": "الإحساس بالإيقاع", "name_en": "Sense of Rhythm / Chronoception",
             "present": True, "efficiency_score": 0.94, "importance_rank": 10,
             "telemetry": {
-                "dispatcher_cadence_regularity": cff_info["dispatcher_cadence_regularity"],
-                "has_flattened_loop_rhythm": cff_info["has_control_flow_flattening"],
+                "dispatcher_cadence_regularity": cff_info.get("dispatcher_cadence_regularity"),
+                "has_flattened_loop_rhythm": cff_info.get("has_control_flow_flattening"),
                 "byte_stream_lag4_autocorrelation": round(autocorr_lag4, 4),
             }
         }

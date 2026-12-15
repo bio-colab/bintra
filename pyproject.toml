@@ -29,11 +29,15 @@ bintra-cli = "cli:main"
 bintra-mcp = "mcp_server:main"
 
 [tool.setuptools]
-package-dir = {"" = "src"}
+package-dir = {"" = "src", ghidra_scripts = "ghidra_scripts"}
 py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "bintra_engine", "sensory_cortex", "ghidra_export_store", "ghidra_pcode_vectorizer", "ghidra_headless_runner", "ghidra_live_bridge", "mcp_server", "pe_deep_forensics", "python_intelligence", "python_package_intelligence", "token_telemetry"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
+where = ["src", "."]
+include = ["bintra_cli*", "bintra_mcp*", "orchestration*", "security*", "windows_intelligence*", "ghidra_scripts"]
+
+[tool.setuptools.package-data]
+ghidra_scripts = ["*.java"]
 
 [project.optional-dependencies]
 dev = ["ruff==0.17.6"]

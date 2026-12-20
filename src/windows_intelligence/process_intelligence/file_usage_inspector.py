@@ -12,6 +12,9 @@ import ctypes
 from ctypes import wintypes
 from typing import Dict, Any
 
+from security._win32 import open_read
+from security.file_metadata import file_error
+
 
 CCH_RM_SESSION_KEY = 32
 CCH_RM_MAX_APP_NAME = 255
@@ -111,11 +114,15 @@ class FileUsageInspector:
             )
         except ImportError:
             pass
-        if not os.path.exists(norm_path):
+        try:
+            os.stat(norm_path)
+        except OSError as exc:
             return {
                 "status": "error",
+                "readable": False if isinstance(exc, FileNotFoundError) else None,
+                **file_error(exc),
                 "file_path": norm_path,
-                "error": f"Target file does not exist on disk: {norm_path}"
+                "error": str(exc)
             }
 
         rm = cls._get_restart_manager()
@@ -247,26 +254,29 @@ class FileUsageInspector:
         is_loaded_as_dll = False
         has_exclusive_lock = False
 
-        # 1. Probe for exclusive file lock
+        # Read-open access and observed file users are independent signals.
+        access = {"readable": True}
         try:
-            with open(norm_path, "rb"):
+            with open_read(norm_path):
                 pass
         except OSError as exc:
-            has_exclusive_lock = getattr(exc, "winerror", None) in (32, 33)
+            access = {"readable": False, **file_error(exc)}
+            has_exclusive_lock = access["winerror"] in (32, 33)
 
         # 2. Check if running process matches image path
         base_name = os.path.basename(norm_path).lower()
         try:
             from .process_inventory import ProcessInventory
-            running = ProcessInventory.enumerate_processes(resolve_paths=True, max_processes=128)
+            running = ProcessInventory.enumerate_processes(resolve_paths=False, max_processes=8192)
             if rm_error:
                 # Names only: do not open unrelated processes to resolve their full image paths.
-                inventory = ProcessInventory.enumerate_processes(resolve_paths=False, max_processes=8192) if locking_processes else []
-                names = {p.get("process_id"): p.get("executable_name") for p in inventory}
+                names = {p.get("process_id"): p.get("executable_name") for p in running}
                 for user in locking_processes:
                     user["application_name"] = names.get(user["process_id"])
             for rp in running:
-                rp_path = (rp.get("image_path") or "").lower()
+                if (rp.get("executable_name") or "").lower() != base_name:
+                    continue
+                rp_path = (ProcessInventory.get_process_image_path(rp["process_id"]) or "").lower()
                 if rp_path and os.path.abspath(rp_path) == norm_path.lower():
                     is_actively_executing = True
                     break
@@ -296,6 +306,7 @@ class FileUsageInspector:
         return {
             "status": "success",
             "file_path": norm_path,
+            **access,
             "resource_state": "RESOURCE_IN_USE" if (is_in_use or usage_classifications) else "RESOURCE_AVAILABLE",
             "is_locked": has_exclusive_lock or is_in_use,
             "usage_classifications": usage_classifications,

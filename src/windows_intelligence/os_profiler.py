@@ -267,6 +267,12 @@ class WindowsOSProfiler:
             "process_wow64": process_wow64,
             "registry_info": reg_info
         }
+        if binary_path:
+            from security.file_metadata import file_error, file_metadata
+            try:
+                report["file_metadata"] = file_metadata(os.stat(binary_path))
+            except OSError as exc:
+                report["file_metadata"] = {"status": "error", **file_error(exc)}
         if compat:
             report["compatibility_shims"] = compat
         return report

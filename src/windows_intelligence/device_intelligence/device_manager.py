@@ -125,9 +125,9 @@ class DeviceManagerInspector:
         return cls.FRIENDLY_CLASS_NAMES.get(class_name, f"{class_name} devices")
 
     @classmethod
-    def get_device_classes(cls) -> Dict[str, Any]:
+    def get_device_classes(cls, class_filter: Optional[str] = None, problems_only: bool = False) -> Dict[str, Any]:
         """
-        Returns all device classes with device counts, problem counts, and friendly names.
+        Returns matching device classes with device counts, problem counts, and friendly names.
         Mirrors the default tree view of devmgmt.msc.
         """
         if not cls._is_windows():
@@ -141,7 +141,9 @@ class DeviceManagerInspector:
             }
 
         from windows_intelligence.system_introspection.device_inspector import NativeDeviceInspector
-        raw_devices = NativeDeviceInspector.enumerate_devices(max_devices=4096)
+        raw_devices = NativeDeviceInspector.enumerate_devices(
+            class_filter=class_filter, filter_problems_only=problems_only, max_devices=4096, class_summary=True
+        )
 
         class_map: Dict[str, Dict[str, Any]] = {}
         total_problems = 0

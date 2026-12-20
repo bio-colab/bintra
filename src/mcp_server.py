@@ -13,6 +13,7 @@ import os
 import sys
 import json
 import traceback
+from bintra_reporting import signals_failure, contract
 from token_telemetry import (
     TokenSessionTracker,
     compact_tool_schema,
@@ -27,6 +28,7 @@ SRC_DIR = Path(__file__).resolve().parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from bintra_mcp import agent_transport
 from bintra_mcp.config import (  # noqa: E402,F401  (public re-exports)
     DEFAULT_PROTOCOL_VERSION, LATEST_PROTOCOL_VERSION, MCP_PROMPTS, MCP_RESOURCES,
     MCP_TOOL_PROFILES, PROTOCOL_VERSION, SERVER_NAME, SERVER_VERSION, SIDE_EFFECT_CAPABLE_TOOLS,
@@ -51,6 +53,7 @@ class BintraMcpServer(
         workspace_root: Optional[str] = None,
         allowed_workspace_roots: Optional[List[str]] = None,
     ):
+        self.report_tools = contract.selected_tools()
         self.handlers = {
             "initialize": self.handle_initialize,
             "notifications/initialized": self.handle_initialized_notification,
@@ -399,21 +402,31 @@ class BintraMcpServer(
         page = tools[offset : offset + self.TOOLS_LIST_PAGE_SIZE] if cursor is not None else tools
         next_offset = offset + self.TOOLS_LIST_PAGE_SIZE if cursor is not None else 0
 
+        shared = None
+        if agent_transport.requested(params):
+            shared = agent_transport.shared_schema(t["name"] for t in page if t["name"] in self.report_tools)
         enriched_tools = []
         for t in page:
             item = compact_tool_schema(t) if compact else dict(t)
             item["annotations"] = self._derive_tool_annotations(item["name"])
+            if item["name"] in self.report_tools:
+                if shared:
+                    item.pop("outputSchema", None)
+                else:
+                    item["outputSchema"] = contract.output_schema(item["name"])
             enriched_tools.append(item)
 
         base_tok = estimate_tokens(TOOLS_REGISTRY)
-        act_tok = estimate_tokens(enriched_tools)
+        act_tok = estimate_tokens(enriched_tools) + (estimate_tokens(shared) if shared else 0)
         self.token_tracker.record_schema_footprint(act_tok, base_tok)
         result: Dict[str, Any] = {
             "tools": enriched_tools
         }
+        if shared:
+            result["_meta"] = {agent_transport.KEY: shared}
         if cursor is not None and next_offset < len(tools):
             result["nextCursor"] = str(next_offset)
-        return self._decorate_result(result, ttl_ms=3600000, cache_scope="public")
+        return self._decorate_result(result, ttl_ms=3600000, cache_scope="private" if shared else "public")
 
     @classmethod
     def _derive_tool_annotations(cls, tool_name: str) -> Dict[str, Any]:
@@ -616,17 +629,22 @@ class BintraMcpServer(
         data = dict(result_data)
         if tool_name == "bintra_sensory_audit" and (compact or summary_only):
             senses = data.get("senses")
-            if isinstance(senses, dict) and summary_only:
+            if isinstance(senses, dict):
                 condensed = {}
                 for s_name, s_val in senses.items():
                     if isinstance(s_val, dict):
                         condensed[s_name] = {
                             k: v for k, v in s_val.items()
-                            if k in ("status", "present", "efficiency_score", "telemetry", "recommendation")
+                            if k not in ("name_ar", "name_en") and (
+                                not summary_only or k in (
+                                    "status", "present", "efficiency_score", "telemetry", "recommendation"
+                                )
+                            )
                         }
                     else:
                         condensed[s_name] = s_val
                 data["senses"] = condensed
+                data["_senses_view"] = "summary" if summary_only else "labels_omitted"
 
         elif tool_name == "bintra_triage_binary" and summary_only:
             from analysis_orchestrator import summarize_triage
@@ -645,9 +663,7 @@ class BintraMcpServer(
                         data[f"_{map_key}_truncated"] = {"total": len(m), "shown": max_items}
 
         if isinstance(max_items, int) and max_items > 0:
-            data, _ = prune_payload(data, max_list_items=max_items, drop_empty=compact)
-        elif compact:
-            data, _ = prune_payload(data, max_list_items=0, drop_empty=True)
+            data, _ = prune_payload(data, max_list_items=max_items)
         return data
 
     def handle_tools_call(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -656,6 +672,7 @@ class BintraMcpServer(
         if tool_name not in self.TOOL_SECURITY_METADATA and f"bintra_{tool_name}" in self.TOOL_SECURITY_METADATA:
             tool_name = f"bintra_{tool_name}"
 
+        single = agent_transport.requested(params) and tool_name in self.report_tools
         try:
             from security import AuditLogger, ExecutionGuard, Capability, SecurityViolationError
 
@@ -736,56 +753,7 @@ class BintraMcpServer(
                             access_mode="WRITE",
                         )
                 raw_result_data = self.dispatch_tool(tool_name, args)
-                pretty_print = (os.environ.get("BINTRA_PRETTY_PRINT") == "1")
-                baseline_pretty_str = json.dumps(raw_result_data, indent=2, ensure_ascii=False)
-                baseline_tok = estimate_tokens(baseline_pretty_str)
-                result_data = self._apply_token_diet(tool_name, raw_result_data, args if isinstance(args, dict) else {})
-                if isinstance(result_data, dict) and AuditLogger.is_tamper_detected():
-                    result_data = dict(result_data)
-                    result_data["audit_degraded"] = True
-                    result_data["audit_tamper_detected"] = True
-                    result_data["audit_degraded_reason"] = AuditLogger.get_tamper_reason() or self._audit_integrity_violation
-                serialized_text = (
-                    json.dumps(result_data, indent=2, ensure_ascii=False)
-                    if pretty_print
-                    else json.dumps(result_data, separators=(",", ":"), ensure_ascii=False)
-                )
-                call_stats = self.token_tracker.record_tool_call(
-                    tool_name=tool_name,
-                    args_text=json.dumps(args, separators=(",", ":"), ensure_ascii=False),
-                    output_text=serialized_text,
-                    baseline_output_tokens=baseline_tok,
-                )
-                if os.environ.get("BINTRA_TOKEN_TELEMETRY") == "1" and isinstance(result_data, dict):
-                    result_data = dict(result_data)
-                    result_data["_token_telemetry"] = {
-                        "call": call_stats,
-                        "session": self.token_tracker.summary(),
-                    }
-                    serialized_text = (
-                        json.dumps(result_data, indent=2, ensure_ascii=False)
-                        if pretty_print
-                        else json.dumps(result_data, separators=(",", ":"), ensure_ascii=False)
-                    )
-                is_structured_error = (
-                    isinstance(raw_result_data, dict)
-                    and (
-                        raw_result_data.get("status") == "error"
-                        or raw_result_data.get("decision") == "DENY"
-                    )
-                )
-                ret_obj = {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": serialized_text
-                        }
-                    ],
-                    "isError": is_structured_error
-                }
-                if isinstance(result_data, dict):
-                    ret_obj["structuredContent"] = result_data
-                return self._decorate_result(ret_obj)
+                return self._format_tool_result(tool_name, args, raw_result_data, single=single)
         except Exception as exc:
             tb = traceback.format_exc()
             err_msg = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
@@ -794,15 +762,21 @@ class BintraMcpServer(
                 "tool": tool_name,
                 "error": err_msg,
             }
+            if isinstance(exc, OSError) and tool_name in (
+                "bintra_dump_bytes", "bintra_inspect_binary", "bintra_process_resource_audit"
+            ):
+                from security.file_metadata import file_error
+                err_payload.update(file_error(exc))
+                if getattr(exc, "winerror", None) in (32, 33) and args.get("file_path"):
+                    err_payload["readable"] = False
             if os.environ.get("BINTRA_DEBUG") == "1":
                 err_payload["traceback"] = tb
-            err_text = (
-                json.dumps(err_payload, indent=2)
-                if os.environ.get("BINTRA_PRETTY_PRINT") == "1"
-                else json.dumps(err_payload, separators=(",", ":"))
-            )
+            if tool_name in self.report_tools:
+                contract.classify_exception(err_payload, exc)
+                err_payload = contract.report(tool_name, err_payload)
+            err_text = None if single else contract.serialize(err_payload, os.getenv("BINTRA_PRETTY_PRINT") == "1")
             return self._decorate_result({
-                "content": [
+                "content": [] if single else [
                     {
                         "type": "text",
                         "text": err_text
@@ -811,6 +785,56 @@ class BintraMcpServer(
                 "structuredContent": err_payload,
                 "isError": True
             })
+
+    def _format_tool_result(self, tool_name, args, raw_result_data, *, single=False):
+        """Render a completed call without invoking the producer a second time."""
+        from security import AuditLogger
+
+        if tool_name in self.report_tools:
+            raw_result_data = contract.object_data(raw_result_data)
+        pretty_print = (os.environ.get("BINTRA_PRETTY_PRINT") == "1")
+        baseline_pretty_str = contract.serialize(raw_result_data, pretty=True)
+        baseline_tok = estimate_tokens(baseline_pretty_str)
+        result_data = self._apply_token_diet(tool_name, raw_result_data, args if isinstance(args, dict) else {})
+        if isinstance(result_data, dict) and AuditLogger.is_tamper_detected():
+            result_data = dict(result_data)
+            result_data["audit_degraded"] = True
+            result_data["audit_tamper_detected"] = True
+            result_data["audit_degraded_reason"] = AuditLogger.get_tamper_reason() or self._audit_integrity_violation
+        if tool_name in self.report_tools:
+            mode = "full"
+            if args.get("summary_only"):
+                mode = "summary"
+            elif args.get("compact") or args.get("max_list_items") or os.getenv("BINTRA_COMPACT_OUTPUT") == "1":
+                mode = "compact"
+            result_data = contract.report(tool_name, raw_result_data, result_data, mode)
+        serialized_text = contract.serialize(result_data, pretty_print)
+        call_stats = self.token_tracker.record_tool_call(
+            tool_name=tool_name,
+            args_text=json.dumps(args, separators=(",", ":"), ensure_ascii=False),
+            output_text=serialized_text,
+            baseline_output_tokens=baseline_tok,
+        )
+        if os.environ.get("BINTRA_TOKEN_TELEMETRY") == "1" and isinstance(result_data, dict):
+            result_data = dict(result_data)
+            result_data["_token_telemetry"] = {
+                "call": call_stats,
+                "session": self.token_tracker.summary(),
+            }
+            serialized_text = contract.serialize(result_data, pretty_print)
+        is_structured_error = signals_failure(result_data)
+        ret_obj = {
+            "content": [] if single and isinstance(result_data, dict) else [
+                {
+                    "type": "text",
+                    "text": serialized_text
+                }
+            ],
+            "isError": is_structured_error
+        }
+        if isinstance(result_data, dict):
+            ret_obj["structuredContent"] = result_data
+        return self._decorate_result(ret_obj)
 
     def dispatch_tool(self, name: str, args: Dict[str, Any]) -> Any:
         if name not in self.TOOL_SECURITY_METADATA and f"bintra_{name}" in self.TOOL_SECURITY_METADATA:
@@ -1024,7 +1048,7 @@ class BintraMcpServer(
                                 "message": "Invalid Request: empty batch"
                             }
                         }
-                        sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                        sys.stdout.write(contract.serialize(err_resp) + "\n")
                         sys.stdout.flush()
                     else:
                         batch_resps = []
@@ -1033,12 +1057,12 @@ class BintraMcpServer(
                             if r is not None:
                                 batch_resps.append(r)
                         if batch_resps:
-                            sys.stdout.write(json.dumps(batch_resps, ensure_ascii=False) + "\n")
+                            sys.stdout.write(contract.serialize(batch_resps) + "\n")
                             sys.stdout.flush()
                 else:
                     r = self._handle_single_request(msg)
                     if r is not None:
-                        sys.stdout.write(json.dumps(r, ensure_ascii=False) + "\n")
+                        sys.stdout.write(contract.serialize(r) + "\n")
                         sys.stdout.flush()
 
             except json.JSONDecodeError as jde:
@@ -1050,7 +1074,7 @@ class BintraMcpServer(
                         "message": f"Parse error: {jde}"
                     }
                 }
-                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                sys.stdout.write(contract.serialize(err_resp) + "\n")
                 sys.stdout.flush()
             except Exception as ex:
                 err_resp = {
@@ -1061,7 +1085,7 @@ class BintraMcpServer(
                         "message": f"Internal error: {ex}"
                     }
                 }
-                sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
+                sys.stdout.write(contract.serialize(err_resp) + "\n")
                 sys.stdout.flush()
 
 

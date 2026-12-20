@@ -124,6 +124,8 @@ class GhidraToolsMixin:
             "is_error": run_res["is_error"],
             "project_name": run_res["project_name"],
             "project_cleaned": run_res["project_cleaned"],
+            "enumerated_functions_count": run_res.get("enumerated_functions_count"),
+            "ghidra_diagnostics": run_res.get("ghidra_diagnostics", []),
             "analyzed_functions_count": run_res["analyzed_functions_count"],
             "opaque_predicates_detected": run_res["opaque_predicates_detected"],
             "cff_backbones_detected": run_res["cff_backbones_detected"],

@@ -1,4 +1,6 @@
 """Bintra CLI commands: Windows host profiling, dependency resolution, crash correlation and registry intelligence."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
 import json
 import os
@@ -26,6 +28,7 @@ def cmd_win_audit(cmd: str) -> None:
         "security": WindowsSecurityInspector.audit(args.binary)
     }
     if args.format == "md":
+        print_intro(cmd, report)
         os_rep = report.get("os", {})
         sec_rep = report.get("security", {})
         dev_rep = report.get("devices", {})
@@ -48,7 +51,7 @@ def cmd_win_audit(cmd: str) -> None:
             ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -77,6 +80,7 @@ def cmd_registry_read(cmd: str) -> None:
     from windows_intelligence.registry_intelligence import WindowsRegistryReader
     res = WindowsRegistryReader.read_key(hive=args.hive, subkey=target_key, view=args.view)
     if args.format == "md":
+        print_intro(cmd, res)
         if res.get("status") == "not_applicable":
             print(f"# Windows Registry - {args.hive}\\{target_key}\n- **Status:** `not_applicable` (Requires Windows NT)")
             return
@@ -125,7 +129,7 @@ def cmd_registry_read(cmd: str) -> None:
 
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, default=str))
+        print(render(cmd, res, indent=2, default=str))
     return
 
 
@@ -168,6 +172,7 @@ def cmd_reg_search(cmd: str) -> None:
         view=args.view
     )
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Windows Registry Search - '{q_val}' ({res.get('matched_count', len(res.get('matches', [])))} matches)",
             f"- **Hive:** `{res.get('hive')}` | **Root Key:** `{res.get('root_key')}`",
@@ -188,7 +193,7 @@ def cmd_reg_search(cmd: str) -> None:
             lines.append(f"| `{m_type}` | `{p}` | `{vn}` | `{vt}` | {prev} |")
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, default=str))
+        print(render(cmd, res, indent=2, default=str))
     return
 
 
@@ -266,6 +271,7 @@ def cmd_reg_import(cmd: str) -> None:
     if args.diff:
         res = WindowsRegistryEditor.diff_reg_file(reg_content_or_path=target_file, view=args.view)
         if args.format == "md":
+            print_intro(cmd, res)
             lines = [
                 f"# Registry Drift Audit - '{target_file}'",
                 f"- **Format:** `{res.get('format_version')}`",
@@ -287,10 +293,11 @@ def cmd_reg_import(cmd: str) -> None:
                 lines.append(f"| `{k_lbl}` | {st_badge} | `{exp_v}` | `{act_v}` |")
             print("\n".join(lines))
         else:
-            print(json.dumps(res, indent=2, default=str))
+            print(render(cmd, res, indent=2, default=str))
     else:
         res = WindowsRegistryEditor.parse_reg_file(target_file)
         if args.format == "md":
+            print_intro(cmd, res)
             lines = [
                 f"# Parsed Registry File - '{target_file}'",
                 f"- **Format:** `{res.get('format_version')}`",
@@ -312,7 +319,7 @@ def cmd_reg_import(cmd: str) -> None:
                 lines.append("")
             print("\n".join(lines))
         else:
-            print(json.dumps(res, indent=2, default=str))
+            print(render(cmd, res, indent=2, default=str))
     return
 
 
@@ -332,6 +339,7 @@ def cmd_resolve_deps(cmd: str) -> None:
 
     report = WindowsDependencyResolver.audit_dependencies(target_binary, app_dir=args.app_dir)
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             f"# Dependency Audit for `{os.path.basename(target_binary)}`",
             f"- **Verdict:** `{report.get('verdict')}`",
@@ -341,13 +349,19 @@ def cmd_resolve_deps(cmd: str) -> None:
             f"- **Architecture Mismatches:** {report.get('architecture_mismatches_count')}",
             f"- **Missing Exports:** {report.get('missing_exports_count')}"
         ]
+        if report.get("managed"):
+            managed = report["managed"]
+            lines.append("### Local CLR assembly references")
+            lines.append(managed.get("reason") or managed["limitation"])
+            for ref in managed["references"]:
+                lines.append(f"- {ref['name']} ({ref['version']}) - {ref['state']}")
         if report.get("missing_dlls"):
             lines.append("\n### Missing DLLs:")
             for m in report["missing_dlls"]:
                 lines.append(f"- `{m['imported_name']}` (Required functions: {m['functions_count']})")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -370,6 +384,7 @@ def cmd_wer_inspect(cmd: str) -> None:
 
     report = WindowsCrashAnalyzer.collect_crash_evidence(args.binary)
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             "# Windows Crash Telemetry Report",
             f"- **Target Filter:** `{args.binary or 'ALL'}`",
@@ -382,7 +397,7 @@ def cmd_wer_inspect(cmd: str) -> None:
             lines.append(f"- [Event 1000] {e.get('app_name')} | Module: {e.get('fault_module')} at {e.get('fault_offset')}")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -410,9 +425,10 @@ def cmd_diagnose(cmd: str) -> None:
         args.binary, crash_record=crash_rec, ghidra_export=ghidra_data
     )
     if args.format == "md":
+        print_intro(cmd, dossier)
         print(DiagnosticEvidenceCorrelator.format_markdown(dossier))
     else:
-        print(json.dumps(dossier, indent=2, ensure_ascii=False))
+        print(render(cmd, dossier, indent=2, ensure_ascii=False))
     return
 
 
@@ -427,6 +443,7 @@ def cmd_win_cmd(cmd: str) -> None:
     if args.cmd_id == "list":
         catalog_list = CommandCatalog.list_available_commands()
         if args.format == "md":
+            print_intro(cmd, catalog_list)
             lines = [
                 "# Available Safe Windows Catalog Commands",
                 "",
@@ -437,11 +454,12 @@ def cmd_win_cmd(cmd: str) -> None:
                 lines.append(f"| `{c['command_id']}` | `{c['binary']}` | {c['min_build']} | {c['requires_admin']} | `{c['output_schema']}` |")
             print("\n".join(lines))
         else:
-            print(json.dumps(catalog_list, indent=2, ensure_ascii=False))
+            print(render(cmd, catalog_list, indent=2, ensure_ascii=False))
         return
 
     res = CommandExecutor.execute(args.cmd_id)
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Execution: `{args.cmd_id}` ({res.get('status')})",
             f"- **Schema:** `{res.get('schema')}`",
@@ -452,7 +470,7 @@ def cmd_win_cmd(cmd: str) -> None:
         print("\n".join(lines))
         print(json.dumps(res.get("data"), indent=2, ensure_ascii=False))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -471,6 +489,7 @@ def cmd_reg_audit(cmd: str) -> None:
         report = WindowsRegistryAnalyzer.audit_all(target_binary_path=args.binary)
 
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             "# Windows Registry Intelligence Audit",
             f"- **Domains Inspected:** {report.get('total_domains_audited', 1)}",
@@ -483,6 +502,6 @@ def cmd_reg_audit(cmd: str) -> None:
                 lines.append(f"- {f}")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 

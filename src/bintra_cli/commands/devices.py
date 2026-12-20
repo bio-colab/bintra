@@ -1,6 +1,7 @@
 """Bintra CLI commands: PnP hardware, drivers, services, ports and network adapter introspection."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
-import json
 import sys
 
 
@@ -42,6 +43,7 @@ def cmd_hw_audit(cmd: str) -> None:
         report["storage_devices"] = NativeDeviceInspector.audit_storage_devices()
 
     if args.format == "md":
+        print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "is_hardware_healthy" not in report:
             lines = [
                 "# Native Hardware Subsystem Audit (SetupAPI / CfgMgr32)",
@@ -68,7 +70,7 @@ def cmd_hw_audit(cmd: str) -> None:
                     lines.append(f"- **Drive {d.get('drive_index')}** (`{d.get('bus_type')}`): `{d.get('product_id')}` (Rev: `{d.get('product_revision')}`)")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -100,6 +102,7 @@ def cmd_port_audit(cmd: str) -> None:
         report = PortInspector.audit_all_ports(include_modem_status=inc_modem)
 
     if args.format == "md":
+        print_intro(cmd, report)
         if report.get("status") == "not_applicable":
             print(f"# Port Audit\n- **Status:** `not_applicable`\n- **Note:** {report.get('message')}")
         else:
@@ -128,7 +131,7 @@ def cmd_port_audit(cmd: str) -> None:
                         lines.append(f"  - Baud: {lc.get('baud_rate')}, DataBits: {lc.get('data_bits', lc.get('byte_size'))}, Parity: {lc.get('parity')}, StopBits: {lc.get('stop_bits')}")
             print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -160,7 +163,7 @@ def cmd_hw_tree(cmd: str) -> None:
     if args.format in ("tree", "mermaid"):
         print(report.get("rendered", ""))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -183,6 +186,7 @@ def cmd_hw_net(cmd: str) -> None:
     from windows_intelligence import NetworkHardwareInspector
     report = NetworkHardwareInspector.audit_network_adapters(include_virtual=args.virtual)
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             "# Windows Network Adapters & NDIS Telemetry",
             f"- **Total Adapters:** {report.get('total_adapters', 0)}",
@@ -198,7 +202,7 @@ def cmd_hw_net(cmd: str) -> None:
             lines.append(f"| {a.get('friendly_name')} | {a.get('description')} | `{a.get('physical_mac_address') or 'N/A'}` | {a.get('operational_status')} | {speed_str} | `{ips}` |")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -221,6 +225,7 @@ def cmd_hw_dissect(cmd: str) -> None:
     from windows_intelligence import NetworkHardwareInspector
     report = NetworkHardwareInspector.deep_dissect_network_device(target_query=args.target)
     if args.format == "md":
+        print_intro(cmd, report)
         l1 = report.get("layer_1_physical_bus", {})
         l2 = report.get("layer_2_ndis_telemetry", {})
         l3 = report.get("layer_3_driver_registry", {})
@@ -274,7 +279,7 @@ def cmd_hw_dissect(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -297,6 +302,7 @@ def cmd_net_conns(cmd: str) -> None:
     from windows_intelligence import NetworkHardwareInspector
     report = NetworkHardwareInspector.audit_tcp_connections(pid=args.pid)
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             "# Active TCP Network Connections",
             f"- **Filtered PID:** `{report.get('filter_pid')}`",
@@ -310,7 +316,7 @@ def cmd_net_conns(cmd: str) -> None:
             lines.append(f"| {c.get('pid')} | `{c.get('local_address')}` | `{c.get('remote_address')}` | {c.get('state')} |")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -323,6 +329,7 @@ def cmd_driver_audit(cmd: str) -> None:
 
     report = KernelDriverInspector.audit_drivers()
     if args.format == "md":
+        print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "total_drivers_loaded" not in report:
             lines = [
                 "# Kernel Drivers Introspection (PSAPI)",
@@ -342,7 +349,7 @@ def cmd_driver_audit(cmd: str) -> None:
                 lines.append(f"- **`{g.get('driver_name')}`**: Base `{g.get('kernel_image_base')}` (Path: `{g.get('file_path')}`)")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -355,6 +362,7 @@ def cmd_service_audit(cmd: str) -> None:
 
     report = ServiceManagerInspector.audit_services()
     if args.format == "md":
+        print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "total_services_enumerated" not in report:
             lines = [
                 "# Service Control Manager Audit (Advapi32)",
@@ -370,7 +378,7 @@ def cmd_service_audit(cmd: str) -> None:
             ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -378,6 +386,8 @@ def cmd_dev_classes(cmd: str) -> None:
     """bintra dev-classes"""
     parser = argparse.ArgumentParser(prog="bintra dev-classes", description="Device Manager class hierarchy with friendly categories and error tallies")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
+    parser.add_argument("--class-filter", help="Case-insensitive class substring")
+    parser.add_argument("--problems-only", action="store_true")
     args = parser.parse_args(sys.argv[2:])
     from security import ExecutionGuard, Capability
     ExecutionGuard.request_access(
@@ -388,8 +398,9 @@ def cmd_dev_classes(cmd: str) -> None:
         access_mode="QUERY"
     )
     from windows_intelligence.device_intelligence import DeviceManagerInspector
-    res = DeviceManagerInspector.get_device_classes()
+    res = DeviceManagerInspector.get_device_classes(class_filter=args.class_filter, problems_only=args.problems_only)
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             "# Windows Device Manager - Hardware Classes",
             f"- **Status:** `{res.get('status')}`",
@@ -413,7 +424,7 @@ def cmd_dev_classes(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -440,6 +451,7 @@ def cmd_dev_list(cmd: str) -> None:
         limit=args.limit
     )
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Windows Device Manager - Active Devices ({res.get('matched_count', len(res.get('devices', [])))} matches)",
             f"- **Total Enumerated:** {res.get('total_devices', 0)}",
@@ -460,7 +472,7 @@ def cmd_dev_list(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -484,6 +496,7 @@ def cmd_dev_search(cmd: str) -> None:
     from windows_intelligence.device_intelligence import DeviceManagerInspector
     res = DeviceManagerInspector.search_devices(query=query_val, limit=args.limit)
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Windows Device Manager - Search Results for '{query_val}' ({res.get('matched_count', len(res.get('devices', [])))} matches)",
             "",
@@ -501,7 +514,7 @@ def cmd_dev_search(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -524,6 +537,7 @@ def cmd_dev_info(cmd: str) -> None:
     from windows_intelligence.device_intelligence import DeviceManagerInspector
     res = DeviceManagerInspector.get_device_details(target_dev)
     if args.format == "md":
+        print_intro(cmd, res)
         if res.get("status") != "success":
             print(f"# Device Manager Dossier - Error\n- **Status:** `{res.get('status')}`\n- **Error:** {res.get('error', 'Unknown error')}")
             return
@@ -587,7 +601,7 @@ def cmd_dev_info(cmd: str) -> None:
         ])
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -612,6 +626,6 @@ def cmd_dev_match(cmd: str) -> None:
         class_filter=args.class_filter,
         problems_only=args.problems_only
     )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 

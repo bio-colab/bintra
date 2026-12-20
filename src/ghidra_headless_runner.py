@@ -19,6 +19,7 @@ Ghidra project through ``GhidraProjectGuard``.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -127,10 +128,24 @@ class GhidraHeadlessRunner:
     @staticmethod
     def parse_bridge_metrics(stdout: str) -> Dict[str, int]:
         """Heuristically extracts summary metrics emitted by BintraGhidraBridge.java."""
+        return GhidraHeadlessRunner._bridge_summary(stdout)[0]
+
+    @staticmethod
+    def _bridge_summary(stdout: str):
         analyzed_funcs = 0
+        total = None
+        diagnostics = set()
         opaque_detected = 0
         cff_detected = 0
         for line in (stdout or "").splitlines():
+            if line.startswith("ERROR Invalid symbol count:"):
+                diagnostics.add("invalid_symbol_count")
+            if line.startswith("Error laying down NT header:"):
+                diagnostics.add("nt_header_mapping_failed")
+            if line.startswith("WARN ") and "pcode error at" in line:
+                diagnostics.add("pcode_warning")
+            if line.startswith("WARN ") and "GhidraScriptLoadException:" in line:
+                diagnostics.add("script_load_warning")
             if "Proven Invariant Tautologies" in line:
                 try:
                     opaque_detected = int(line.rsplit(":", 1)[-1].strip().split()[0])
@@ -142,15 +157,16 @@ class GhidraHeadlessRunner:
                 except Exception:
                     pass
             elif "Extracted High P-Code & Full CFG for" in line:
-                try:
-                    analyzed_funcs = int(line.split("for")[-1].split("/")[0].strip())
-                except Exception:
-                    pass
+                counts = re.search(r"Full CFG for ([0-9]{1,10})\s*/\s*([0-9]{1,10})\b", line)
+                if counts:
+                    done, seen = map(int, counts.groups())
+                    if done <= seen:
+                        analyzed_funcs, total = done, seen
         return {
             "analyzed_functions_count": analyzed_funcs,
             "opaque_predicates_detected": opaque_detected,
             "cff_backbones_detected": cff_detected,
-        }
+        }, total, sorted(diagnostics)
 
     @classmethod
     def run(
@@ -261,11 +277,14 @@ class GhidraHeadlessRunner:
         if compiled and not bridge_completed:
             has_script_error = True
         effective_exit = returncode if returncode != 0 else (1 if has_script_error else 0)
-        metrics = cls.parse_bridge_metrics(stdout)
+        metrics, total, diagnostics = cls._bridge_summary(stdout)
+        incomplete = bundled and (total is None or total == 0 or metrics["analyzed_functions_count"] < total)
 
         return {
             "command": cmd,
-            "status": "error" if effective_exit else "partial_success" if warnings else "ok",
+            "status": "error" if effective_exit else "partial_success" if warnings or diagnostics or incomplete else "ok",
+            "enumerated_functions_count": total,
+            "ghidra_diagnostics": diagnostics,
             "analysis_warnings": warnings,
             "bridge_completed": bridge_completed,
             "precompiled_bridge": compiled,

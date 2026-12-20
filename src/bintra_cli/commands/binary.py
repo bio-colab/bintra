@@ -1,6 +1,6 @@
 """Bintra CLI commands: PE inspection, deobfuscation, matching, patching and the 10-sense audit."""
+from bintra_reporting.contract import render
 import argparse
-import json
 import os
 import sys
 from typing import List
@@ -32,6 +32,9 @@ def run_binary_engine(argv: List[str]) -> None:
     insp_p = subparsers.add_parser("inspect", help="Inspect executable PE/ELF header")
     insp_p.add_argument("--file", required=True, help="Path to executable binary")
 
+    insp_p.add_argument("--fields", nargs="+", choices=BinaryFormatInspector.METADATA_FIELDS,
+                        help="Only return selected file metadata, skipping deep inspection")
+
     deob_p = subparsers.add_parser("deobfuscate", help="Detect and prune opaque predicates in code bytes or binary file")
     deob_p.add_argument("--hex", default=None, help="Hex-encoded machine code bytes")
     deob_p.add_argument("--file", default=None, help="Path to executable binary")
@@ -61,14 +64,14 @@ def run_binary_engine(argv: List[str]) -> None:
     args = parser.parse_args(argv[1:])
 
     if args.command == "inspect":
-        res = BinaryFormatInspector.inspect(args.file)
+        res = BinaryFormatInspector.inspect(args.file, fields=args.fields)
     elif args.command == "deobfuscate":
         if args.hex:
             res = ContinuousDeobfuscator.deobfuscate_cfg(bytes.fromhex(args.hex.replace(" ", "")))
         elif args.file:
             res = ContinuousDeobfuscator.deobfuscate_file(args.file, offset=args.offset, length=args.size)
         else:
-            print(json.dumps({"error": "Must provide either --hex or --file for deobfuscation."}))
+            print(render(("patch-binary" if args.command == "patch" else args.command), {"error": "Must provide either --hex or --file for deobfuscation."}))
             sys.exit(1)
     elif args.command == "dump":
         res = SurgicalBinaryPatcher.read_bytes(args.file, args.offset, args.length)
@@ -81,7 +84,7 @@ def run_binary_engine(argv: List[str]) -> None:
         )
     else:  # scan-hybrid
         res = HybridBinaryDissector.scan_for_embedded_logic(args.file)
-    print(json.dumps(res, indent=2))
+    print(render(("patch-binary" if args.command == "patch" else args.command), res, indent=2))
 
 
 def cmd_sense(cmd: str) -> None:
@@ -92,7 +95,7 @@ def cmd_sense(cmd: str) -> None:
     parser.add_argument("--hex", default=None, help="Optional hex string of machine code")
     args = parser.parse_args()
     report = SensoryCortex.evaluate_all_senses(file_path=args.file, code_hex=args.hex)
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    print(render(cmd, report, indent=2, ensure_ascii=False))
 
 
 def cmd_patch_binary(cmd: str) -> None:

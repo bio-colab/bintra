@@ -1,4 +1,5 @@
 """Bintra CLI commands: Safetensors weight-space commands (audit, patch, diff, decompile) and archived lineage."""
+from bintra_reporting.contract import render
 import argparse
 import json
 import struct
@@ -227,7 +228,7 @@ def run_weight_engine(argv: List[str]) -> None:
         res = _wsp_audit(args)
     else:  # synthesize-weights
         res = _synthesize(args)
-    print(json.dumps(res, indent=2))
+    print(render(("patch-weights" if args.command == "patch" else args.command), res, indent=2))
 
 
 def cmd_weight_engine(cmd: str) -> None:

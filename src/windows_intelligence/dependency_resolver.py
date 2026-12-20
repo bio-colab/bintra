@@ -562,6 +562,14 @@ class WindowsDependencyResolver:
             or len(delay_res["missing_exports"]) > 0
         )
         verdict = "HEALTHY" if not has_critical_failure else "DEPENDENCY_INTEGRITY_FAILURE"
+        managed = None
+        if custom_imports is None and (pe_info.get("clr_metadata") or {}).get("is_dotnet"):
+            from .managed_dependencies import audit_managed
+            managed = audit_managed(binary_path, pe_info, app_dir)
+            if not has_critical_failure:
+                verdict = "MANAGED_BINDING_UNVERIFIED"
+                if any(r["state"] == "architecture_mismatch" for r in managed["references"]):
+                    verdict = "LOCAL_MANAGED_ARCHITECTURE_MISMATCH"
         delay_verdict = (
             "NO_DELAY_IMPORTS"
             if not delay_imports
@@ -576,6 +584,7 @@ class WindowsDependencyResolver:
             "loader_mode": "WOW64 (32-on-64)" if is_32bit_on_64bit else "Native",
             "known_dlls_enforced": len(known_dlls),
             "verdict": verdict,
+            **({"managed": managed} if managed is not None else {}),
             "delay_dependency_health": delay_verdict,
             "total_imported_dlls": len(imports),
             "resolved_dlls_count": len(resolved_modules),

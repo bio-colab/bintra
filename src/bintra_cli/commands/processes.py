@@ -1,6 +1,7 @@
 """Bintra CLI commands: Live process inventory, mitigations, module hosting, file locks and leak profiling."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
-import json
 import sys
 
 
@@ -25,7 +26,7 @@ def cmd_process_mitigations(cmd: str) -> None:
         access_mode="QUERY",
     )
     res = ProcessMitigationInspector.inspect_process(pid=args.pid)
-    print(json.dumps(res, indent=2, default=str))
+    print(render(cmd, res, indent=2, default=str))
     return
 
 
@@ -44,7 +45,7 @@ def cmd_file_locks(cmd: str) -> None:
     )
     from windows_intelligence.process_intelligence import FileUsageInspector
     res = FileUsageInspector.inspect_file_locks(args.file)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -63,7 +64,7 @@ def cmd_proc_modules(cmd: str) -> None:
     )
     from windows_intelligence.process_intelligence import ModuleInventory
     res = ModuleInventory.find_processes_hosting_module(args.module)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -87,6 +88,7 @@ def cmd_proc_list(cmd: str) -> None:
     from windows_intelligence.process_intelligence import TaskManagerInspector
     res = TaskManagerInspector.list_processes(limit=args.limit, sort_by=args.sort, query=args.query, resolve_users=args.resolve_users)
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Windows Task Manager - Active Processes ({res.get('matched_processes', len(res.get('processes', [])))} matches)",
             f"- **Total System Processes:** {res.get('total_processes', 0)}",
@@ -103,7 +105,7 @@ def cmd_proc_list(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -125,6 +127,7 @@ def cmd_proc_search(cmd: str) -> None:
     from windows_intelligence.process_intelligence import TaskManagerInspector
     res = TaskManagerInspector.search_processes(query=args.query, max_results=args.limit)
     if args.format == "md":
+        print_intro(cmd, res)
         lines = [
             f"# Process Search Results for `{args.query}` ({res.get('matched_processes', 0)} matches)",
             "",
@@ -140,13 +143,16 @@ def cmd_proc_search(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
 def cmd_proc_info(cmd: str) -> None:
     """bintra proc-info"""
     parser = argparse.ArgumentParser(prog="bintra proc-info", description="Deep Task Manager forensic telemetry for a process")
+    from windows_intelligence.process_intelligence import TaskManagerInspector
+    parser.add_argument("--fields", nargs="+", choices=TaskManagerInspector.SNAPSHOT_FIELDS,
+                        help="Only return selected process snapshot fields")
     parser.add_argument("--pid", type=int, required=True, help="Target process ID (PID)")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
     args = parser.parse_args(sys.argv[2:])
@@ -158,9 +164,13 @@ def cmd_proc_info(cmd: str) -> None:
         capability=Capability.PROCESS_QUERY,
         access_mode="QUERY"
     )
-    from windows_intelligence.process_intelligence import TaskManagerInspector
-    res = TaskManagerInspector.get_process_details(args.pid)
+    res = TaskManagerInspector.get_process_details(args.pid, fields=args.fields)
+    if args.format == "md" and args.fields:
+        print_intro(cmd, res)
+        print("\n".join(f"- **{key}:** {value}" for key, value in res.items()))
+        return
     if args.format == "md":
+        print_intro(cmd, res)
         mem = res.get("memory", {})
         cpu = res.get("cpu_and_timing", {})
         ioc = res.get("io_counters", {})
@@ -203,7 +213,7 @@ def cmd_proc_info(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -223,6 +233,7 @@ def cmd_sys_perf(cmd: str) -> None:
     from windows_intelligence.process_intelligence import TaskManagerInspector
     res = TaskManagerInspector.get_system_performance()
     if args.format == "md":
+        print_intro(cmd, res)
         mem = res.get("memory", {})
         upt = res.get("uptime", {})
         top = res.get("topology", {})
@@ -247,7 +258,7 @@ def cmd_sys_perf(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -284,6 +295,7 @@ def cmd_proc_profile(cmd: str) -> None:
         interval_seconds=args.interval
     )
     if args.format == "md":
+        print_intro(cmd, report)
         m = report.get("metrics_summary", {})
         lines = [
             f"# Process Longitudinal Profiling Report: PID `{target_pid}`",
@@ -298,6 +310,6 @@ def cmd_proc_profile(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 

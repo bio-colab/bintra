@@ -127,18 +127,39 @@ Maintenance & Update Commands:
 """)
 
 
+def _parse_output(raw_out):
+    if raw_out.lstrip().startswith(("{", "[")):
+        try:
+            return json.loads(raw_out)
+        except ValueError:
+            pass
+    return None
+
+
 def _payload_signals_failure(raw_out: str) -> bool:
-    """True when a single JSON object payload reports an error or a missing target."""
-    text = (raw_out or "").strip()
-    if not text.startswith("{"):
-        return False
-    try:
-        parsed = json.loads(text)
-    except Exception:
-        return False
-    if not isinstance(parsed, dict):
-        return False
-    return str(parsed.get("status", "")).lower() == "error" or parsed.get("format") == "FILE_NOT_FOUND"
+    from bintra_reporting import signals_failure
+    return signals_failure(_parse_output(raw_out))
+
+
+def _format_output(raw_out, compact, audit):
+    """Decode buffered CLI output once for formatting, audit markers and exit status."""
+    from bintra_reporting import signals_failure
+    from bintra_reporting.contract import serialize
+    parsed = _parse_output(raw_out)
+    degraded = audit.is_audit_degraded() and raw_out.strip()
+    if degraded:
+        if isinstance(parsed, dict):
+            parsed["audit_degraded"] = True
+            if audit.is_tamper_detected():
+                parsed["audit_tamper_detected"] = True
+            parsed["audit_degraded_reason"] = audit.get_degraded_reason()
+        else:
+            sys.stderr.write(
+                f"[AUDIT DEGRADED] Persistent audit logging unavailable: {audit.get_degraded_reason()}\n"
+            )
+    if parsed is not None and (compact or (degraded and isinstance(parsed, dict))):
+        raw_out = serialize(parsed, pretty=not compact) + "\n"
+    return raw_out, signals_failure(parsed)
 
 
 def main():
@@ -271,33 +292,7 @@ def main():
                         dispatch_completed = True
                     finally:
                         raw_out = cap_buf.getvalue()
-                        final_out = raw_out
-                        if AuditLogger.is_audit_degraded() and raw_out.strip():
-                            injected = False
-                            try:
-                                parsed = json.loads(raw_out)
-                                if isinstance(parsed, dict):
-                                    parsed["audit_degraded"] = True
-                                    if AuditLogger.is_tamper_detected():
-                                        parsed["audit_tamper_detected"] = True
-                                    parsed["audit_degraded_reason"] = AuditLogger.get_degraded_reason()
-                                    if compact_mode:
-                                        final_out = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False) + "\n"
-                                    else:
-                                        final_out = json.dumps(parsed, indent=2, ensure_ascii=False) + "\n"
-                                    injected = True
-                            except Exception:
-                                pass
-                            if not injected:
-                                sys.stderr.write(
-                                    f"[AUDIT DEGRADED] Persistent audit logging unavailable: {AuditLogger.get_degraded_reason()}\n"
-                                )
-                        elif compact_mode and raw_out.strip():
-                            try:
-                                parsed = json.loads(raw_out)
-                                final_out = json.dumps(parsed, separators=(",", ":"), ensure_ascii=False) + "\n"
-                            except Exception:
-                                pass
+                        final_out, failed = _format_output(raw_out, compact_mode, AuditLogger)
                         sys.stdout.write(final_out)
                         sys.stdout.flush()
                         if token_report_mode and final_out.strip():
@@ -313,7 +308,7 @@ def main():
                             sys.stderr.flush()
                     # Exit-code contract: a command that returned normally but reported a
                     # failure payload (status=error / missing target) must not exit 0.
-                    if dispatch_completed and _payload_signals_failure(raw_out):
+                    if dispatch_completed and failed:
                         sys.exit(1)
                 else:
                     _dispatch_cli()
@@ -335,7 +330,10 @@ def main():
             if os.environ.get("BINTRA_DEBUG") == "1":
                 import traceback
                 err_payload["traceback"] = traceback.format_exc()
-            print(json.dumps(err_payload, indent=2, ensure_ascii=False))
+            from bintra_reporting.contract import active, classify_exception, render
+            if active(cmd_lower):
+                classify_exception(err_payload, e)
+            print(render(cmd_lower, err_payload, indent=2, ensure_ascii=False))
             sys.exit(1)
     finally:
         AuditLogger.set_strict_persistence(prev_strict)

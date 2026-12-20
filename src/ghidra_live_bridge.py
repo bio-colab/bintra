@@ -293,6 +293,9 @@ class GhidraLiveBridgeServer:
                 "ghidra_version": params.get("ghidra_version", "12.x"),
                 "registered_at": time.time()
             }
+            for key in ("program_sha256", "language_id"):
+                if params.get(key):
+                    self.client_metadata[key] = params[key]
             self.last_client_heartbeat = time.time()
             return {"status": "registered", "auth_token_accepted": True}
 

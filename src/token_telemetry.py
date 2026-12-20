@@ -116,22 +116,15 @@ def compact_tool_schema(tool_def: Dict[str, Any]) -> Dict[str, Any]:
         first_sentence = first_sentence[:107].rstrip() + "..."
 
     schema = tool_def.get("inputSchema", {})
-    compact_props: Dict[str, Any] = {}
-    for pname, pspec in schema.get("properties", {}).items():
-        entry: Dict[str, Any] = {}
-        for keep_key in ("type", "enum", "default", "items"):
-            if keep_key in pspec:
-                entry[keep_key] = pspec[keep_key]
-        compact_props[pname] = entry
-
-    compact_schema: Dict[str, Any] = {
-        "type": schema.get("type", "object"),
-        "properties": compact_props,
-    }
-    if "required" in schema:
-        compact_schema["required"] = list(schema["required"])
-    if "additionalProperties" in schema:
-        compact_schema["additionalProperties"] = schema["additionalProperties"]
+    # Drop documentation only. Rebuilding from a whitelist loses minItems,
+    # bounds, patterns and schema composition constraints.
+    compact_schema = {k: v for k, v in schema.items() if k != "description"}
+    if "properties" in schema:
+        compact_schema["properties"] = {
+            name: {k: v for k, v in prop.items() if k != "description"}
+            if isinstance(prop, dict) else prop
+            for name, prop in schema["properties"].items()
+        }
 
     return {
         "name": tool_def["name"],
@@ -153,37 +146,45 @@ def prune_payload(
     """
     stats: Dict[str, int] = {"lists_truncated": 0, "items_omitted": 0, "strings_truncated": 0}
 
-    def _walk(node: Any) -> Any:
+    nested = []
+
+    def _walk(node: Any, path: str = "") -> Any:
         if isinstance(node, dict):
             out: Dict[str, Any] = {}
             for k, v in node.items():
                 if drop_empty and (v is None or v == [] or v == {} or v == ""):
                     continue
+                child = path + "/" + str(k).replace("~", "~0").replace("/", "~1")
                 if isinstance(v, list) and max_list_items > 0 and len(v) > max_list_items:
                     omitted = len(v) - max_list_items
                     stats["lists_truncated"] += 1
                     stats["items_omitted"] += omitted
-                    out[k] = [_walk(item) for item in v[:max_list_items]]
+                    out[k] = [_walk(item, f"{child}/{i}") for i, item in enumerate(v[:max_list_items])]
                     out[f"_{k}_truncated"] = {
                         "total": len(v),
                         "shown": max_list_items,
                         "omitted": omitted,
                     }
                 else:
-                    out[k] = _walk(v)
+                    out[k] = _walk(v, child)
             return out
         elif isinstance(node, list):
             if max_list_items > 0 and len(node) > max_list_items:
                 stats["lists_truncated"] += 1
                 stats["items_omitted"] += len(node) - max_list_items
-                return [_walk(item) for item in node[:max_list_items]]
-            return [_walk(item) for item in node]
+                nested.append({"path": path, "total": len(node), "shown": max_list_items,
+                               "omitted": len(node) - max_list_items})
+                node = node[:max_list_items]
+            return [_walk(item, f"{path}/{i}") for i, item in enumerate(node)]
         elif isinstance(node, str) and max_str_len > 0 and len(node) > max_str_len:
             stats["strings_truncated"] += 1
             return node[:max_str_len] + f"...[+{len(node) - max_str_len} chars]"
         return node
 
-    return _walk(data), stats
+    result = _walk(data)
+    if nested and isinstance(result, dict):
+        result["_nested_truncations"] = nested
+    return result, stats
 
 
 class TokenSessionTracker:

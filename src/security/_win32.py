@@ -11,7 +11,7 @@ import hashlib
 import os
 import sys
 import threading
-from typing import Any, Optional, Tuple
+from typing import Any, BinaryIO, Optional, Tuple
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _FILE_READ_ATTRIBUTES = 0x0080
@@ -23,10 +23,30 @@ _K32_LOCK = threading.Lock()
 _K32_INSTANCE: Optional[Any] = None
 
 
+def open_read(path: str) -> BinaryIO:
+    """Preserve Win32 errors that the CRT collapses into a generic EACCES."""
+    if os.name != "nt":
+        return open(path, "rb")
+    import msvcrt
+
+    def opener(name, flags):
+        # GENERIC_READ, share read/write as for CRT rb. Never create or truncate.
+        handle = get_kernel32().CreateFileW(name, 0x80000000, 3, None, _OPEN_EXISTING, 0, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            close_handle_quiet(handle)
+            raise
+
+    return open(path, "rb", opener=opener)
+
+
 def streaming_file_sha256(file_path: str, chunk_size: int = 65536) -> str:
     """Computes a streaming SHA-256 hex digest of a regular file on disk."""
     digest = hashlib.sha256()
-    with open(file_path, "rb") as fh:
+    with open_read(file_path) as fh:
         while chunk := fh.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()

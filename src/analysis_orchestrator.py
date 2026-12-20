@@ -951,13 +951,22 @@ class BinaryTriageOrchestrator:
                 disabled = [k for k, v in mit.items() if v is False]
                 if disabled:
                     observed_facts.append(f"Disabled PE mitigations: {', '.join(sorted(disabled))}")
-            entropy = (
-                pe_inspect.get("overall_entropy")
-                or pe_inspect.get("overall_shannon_entropy")
-                or pe_inspect.get("shannon_entropy")
-                or (pe_inspect.get("embedded_ai_scan") or {}).get("overall_shannon_entropy")
-            )
-            if not isinstance(entropy, (int, float)):
+            # The embedded scan is a fallback, not a peer measurement.
+            values = [pe_inspect.get(k) for k in (
+                "overall_entropy", "overall_shannon_entropy", "shannon_entropy"
+            )]
+            values = [v for v in values if type(v) in (int, float) and 0 <= v <= 8]
+            conflict = len(set(values)) > 1
+            entropy = None
+            if conflict:
+                heuristic_indicators.append("ENTROPY_SOURCE_CONFLICT")
+            elif values:
+                entropy = values[0]
+            elif isinstance(pe_inspect.get("embedded_ai_scan"), dict):
+                fallback = pe_inspect["embedded_ai_scan"].get("overall_shannon_entropy")
+                if type(fallback) in (int, float) and 0 <= fallback <= 8:
+                    entropy = fallback
+            if entropy is None and not conflict:
                 secs = [s for s in (pe_inspect.get("sections") or []) if isinstance(s, dict) and isinstance(s.get("shannon_entropy"), (int, float))]
                 if secs:
                     total_raw = sum(max(1, int(s.get("raw_size", 0))) for s in secs)

@@ -44,10 +44,14 @@ class RuntimeTelemetryToolsMixin:
         from windows_intelligence import EtwLiveCaptureSession, EtwTimelineCorrelator
         session = EtwLiveCaptureSession(session_name=s_name, target_pid=t_pid)
         s_info = session.start_session()
-        time.sleep(min(dur, 5.0))
-        stop_info = session.stop_session()
+        try:
+            time.sleep(min(dur, 5.0))
+        finally:
+            stop_info = session.stop_session()
         timeline = session.get_timeline(pid=t_pid)
         report = EtwTimelineCorrelator.correlate_crash_timeline(timeline)
+        from bintra_reporting.contract import etw_observation
+        report["observation"] = etw_observation(report, s_info)
         report["session_info"] = s_info
         report["stop_info"] = stop_info
         return report
@@ -205,6 +209,8 @@ class RuntimeTelemetryToolsMixin:
         sort_by = args.get("sort_by", "memory")
         limit = int(args.get("limit", 50))
 
+        if args.get("fields") is not None and action != "audit_process":
+            raise ValueError("fields requires action audit_process")
         if action == "find_file_locks":
             if not f_path:
                 return {"status": "error", "error": "file_path is required for action 'find_file_locks'"}
@@ -227,7 +233,7 @@ class RuntimeTelemetryToolsMixin:
             return TaskManagerInspector.get_system_performance()
         elif action == "audit_process":
             target_pid = pid or os.getpid()
-            return TaskManagerInspector.get_process_details(target_pid)
+            return TaskManagerInspector.get_process_details(target_pid, fields=args.get("fields"))
         else:
             return {"status": "error", "error": f"Unknown action: '{action}'"}
 

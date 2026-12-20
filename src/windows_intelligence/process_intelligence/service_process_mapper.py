@@ -16,6 +16,10 @@ class ServiceProcessMapper:
     verified SERVICE_HOSTED and SERVICE_PROCESS relationships.
     """
 
+    @staticmethod
+    def _service_entry(service: Dict[str, Any]) -> Dict[str, Any]:
+        return {key: service.get(key) for key in ("service_name", "display_name", "state", "service_type")}
+
     @classmethod
     def get_service_process_mapping(cls) -> Dict[str, Any]:
         """
@@ -37,12 +41,7 @@ class ServiceProcessMapper:
             if not s_name:
                 continue
 
-            svc_entry = {
-                "service_name": s_name,
-                "display_name": svc.get("display_name"),
-                "state": svc.get("state"),
-                "service_type": svc.get("service_type")
-            }
+            svc_entry = cls._service_entry(svc)
 
             if pid and pid > 0:
                 if pid not in pid_to_services:
@@ -83,5 +82,10 @@ class ServiceProcessMapper:
     @classmethod
     def get_services_for_process(cls, pid: int) -> List[Dict[str, Any]]:
         """Returns all services hosted inside a specific process ID."""
-        mapping = cls.get_service_process_mapping()
-        return mapping.get("pid_to_services", {}).get(pid, [])
+        if pid <= 0:
+            return []
+        return [
+            cls._service_entry(svc)
+            for svc in ServiceManagerInspector.enumerate_services(max_services=512)
+            if svc.get("service_name") and svc.get("process_id", svc.get("pid", 0)) == pid
+        ]

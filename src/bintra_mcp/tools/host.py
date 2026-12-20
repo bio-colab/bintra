@@ -43,13 +43,8 @@ class WindowsHostToolsMixin:
         from windows_intelligence import CommandCatalog, CommandExecutor
         cmd_id = str(args.get("command_id", "")).strip()
         if cmd_id.lower() in ("list", "__list__"):
-            commands = CommandCatalog.list_available_commands()
-            return {
-                "status": "success",
-                "action": "list",
-                "commands_count": len(commands),
-                "commands": commands,
-            }
+            from bintra_reporting.contract import catalog_result
+            return catalog_result(CommandCatalog.list_available_commands())
         flags = tuple(args.get("extra_flags", [])) if args.get("extra_flags") else None
         return CommandExecutor.execute(cmd_id, extra_flags=flags)
 

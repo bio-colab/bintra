@@ -1,4 +1,6 @@
 """Bintra CLI commands: Ghidra P-Code matching, export analysis, headless automation and the live bridge."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
 import ast
 import json
@@ -38,7 +40,7 @@ def cmd_match_pcode(cmd: str) -> None:
     p1 = _load_pcode_input(args.func1)
     p2 = _load_pcode_input(args.func2)
     res = PcodeFunctionMatcher.match(p1, p2)
-    print(json.dumps(res, indent=2))
+    print(render(cmd, res, indent=2))
     return
 
 
@@ -58,7 +60,7 @@ def cmd_deobfuscate_pcode(cmd: str) -> None:
         print("Must provide --file or --pcode JSON")
         sys.exit(1)
     res = PcodeDeobfuscator.detect_opaque_predicates(ops)
-    print(json.dumps(res, indent=2))
+    print(render(cmd, res, indent=2))
     return
 
 
@@ -74,7 +76,7 @@ def cmd_ghidra_plan(cmd: str) -> None:
     plan = GhidraAnnotationPlanner.build_function_annotation_plan(
         args.address, args.name, return_type=args.return_type, comment=args.comment
     )
-    print(json.dumps(plan, indent=2))
+    print(render(cmd, plan, indent=2))
     return
 
 
@@ -122,7 +124,7 @@ def cmd_ghidra_analyze(cmd: str) -> None:
         )
         is_jsonl = str(args.input).lower().endswith(".jsonl")
         GhidraExportStore.ingest_to_sqlite(args.input, args.to_sqlite, is_jsonl=is_jsonl)
-        print(json.dumps({"status": "ok", "action": "exported_to_sqlite", "sqlite_db": args.to_sqlite}, indent=2))
+        print(render(cmd, {"status": "ok", "action": "exported_to_sqlite", "sqlite_db": args.to_sqlite}, indent=2))
         return
 
     with GhidraExportStore.from_path(args.input) as store:
@@ -130,9 +132,9 @@ def cmd_ghidra_analyze(cmd: str) -> None:
         if args.function:
             res = store.inspect_function(args.function)
             if not res:
-                print(json.dumps({"status": "not_found", "function_name": args.function}, indent=2))
+                print(render(cmd, {"status": "not_found", "function_name": args.function}, indent=2))
             else:
-                print(json.dumps(res, indent=2))
+                print(render(cmd, res, indent=2))
             return
 
         # 2. Search / Query functions
@@ -144,20 +146,20 @@ def cmd_ghidra_analyze(cmd: str) -> None:
                 sensitive_only=args.sensitive_only,
                 limit=args.limit
             )
-            print(json.dumps(res, indent=2))
+            print(render(cmd, res, indent=2))
             return
 
         # 3. Global computational profile
         if args.profile:
             res = store.query_computational_profile()
-            print(json.dumps(res, indent=2))
+            print(render(cmd, res, indent=2))
             return
 
         # 4. Batch annotation plan (default)
         plan = GhidraAnnotationPlanner.analyze_program_export(store)
         if args.output:
             SafeFileAccess.write_workspace_file(args.output, json.dumps(plan, indent=2))
-        print(json.dumps(plan, indent=2))
+        print(render(cmd, plan, indent=2))
         return
 
 
@@ -216,13 +218,13 @@ def cmd_ghidra_headless(cmd: str) -> None:
         )
     except FileNotFoundError as fnf:
         if args.format == "json":
-            print(json.dumps({"status": "error", "exit_code": 1, "error": str(fnf), "is_error": True}))
+            print(render(cmd, {"status": "error", "exit_code": 1, "error": str(fnf), "is_error": True}))
         else:
             print(f"Error: {fnf}")
         sys.exit(1)
 
     if args.format == "json":
-        print(json.dumps(run_res, ensure_ascii=False))
+        print(render(cmd, run_res, ensure_ascii=False))
         sys.exit(run_res["exit_code"])
 
     if run_res["is_timeout"]:
@@ -272,7 +274,7 @@ def cmd_ghidra_bridge(cmd: str) -> None:
 
     if args.stop:
         res = stop_active_bridge(port=args.port, auth_token=auth_token)
-        print(json.dumps(res, indent=2))
+        print(render(cmd, res, indent=2))
         return
 
     if args.daemon:
@@ -319,9 +321,9 @@ def cmd_ghidra_bridge(cmd: str) -> None:
         try:
             client = GhidraLiveBridgeClient(bridge_url=f"http://127.0.0.1:{args.port}", auth_token=auth_token)
             st = client.call_rpc("get_status")
-            print(json.dumps(st, indent=2, ensure_ascii=False))
+            print(render(cmd, st, indent=2, ensure_ascii=False))
         except Exception as e:
-            print(json.dumps({"is_running": False, "error": str(e)}, indent=2))
+            print(render(cmd, {"is_running": False, "error": str(e)}, indent=2))
         return
 
     def _bridge_rpc(client, method, payload):
@@ -345,7 +347,7 @@ def cmd_ghidra_bridge(cmd: str) -> None:
     def _dispatch_inject(method: str, key: str, report: Any) -> None:
         client = GhidraLiveBridgeClient(bridge_url=f"http://127.0.0.1:{args.port}", auth_token=auth_token)
         inj = _bridge_rpc(client, method, {key: report})
-        print(json.dumps(inj, indent=2, ensure_ascii=False))
+        print(render(cmd, inj, indent=2, ensure_ascii=False))
 
     if args.annotate_crash:
         from windows_intelligence import CrashRootCauseAnalyzer
@@ -364,7 +366,7 @@ def cmd_ghidra_bridge(cmd: str) -> None:
         else:
             target_pid = parse_int_arg(args.annotate_struct, "--annotate-struct")
             if not args.addr:
-                print(json.dumps({"status": "error", "message": "--addr is required when --annotate-struct is a PID"}, indent=2))
+                print(render(cmd, {"status": "error", "message": "--addr is required when --annotate-struct is a PID"}, indent=2))
                 return
             base_addr = parse_int_arg(args.addr, "--addr")
             from windows_intelligence import StructureDissector
@@ -380,7 +382,7 @@ def cmd_ghidra_bridge(cmd: str) -> None:
         else:
             target_pid = parse_int_arg(args.annotate_pointers, "--annotate-pointers")
             if not args.addr:
-                print(json.dumps({"status": "error", "message": "--addr is required when --annotate-pointers is a PID"}, indent=2))
+                print(render(cmd, {"status": "error", "message": "--addr is required when --annotate-pointers is a PID"}, indent=2))
                 return
             target_addr = parse_int_arg(args.addr, "--addr")
             from windows_intelligence import PointerScanner
@@ -435,7 +437,7 @@ def cmd_ghidra_similar(cmd: str) -> None:
         elif isinstance(pcode_payload, list):
             ref_pcode = pcode_payload
         if not isinstance(ref_pcode, list) or not ref_pcode:
-            print(json.dumps({"status": "error", "message": "P-code reference file must contain a non-empty list of operations."}, indent=2))
+            print(render(cmd, {"status": "error", "message": "P-code reference file must contain a non-empty list of operations."}, indent=2))
             sys.exit(1)
     with GhidraExportStore.from_path(ns.input) as store:
         sim_res = store.search_similar_functions(
@@ -446,6 +448,7 @@ def cmd_ghidra_similar(cmd: str) -> None:
             min_pcode_ops=ns.min_pcode_ops,
         )
     if ns.format == "md":
+        print_intro(cmd, sim_res)
         md_lines = ["# Bintra P-Code Similar Function Search", ""]
         md_lines.append(f"- **Export:** `{ns.input}`")
         md_lines.append(f"- **Reference:** `{ns.function or 'external P-code stream'}`")
@@ -464,7 +467,7 @@ def cmd_ghidra_similar(cmd: str) -> None:
             md_lines.append("_No functions met the similarity threshold._")
         print("\n".join(md_lines))
     else:
-        print(json.dumps(sim_res, indent=2))
+        print(render(cmd, sim_res, indent=2))
 
 
 def cmd_ghidra_callgraph(cmd: str) -> None:
@@ -477,7 +480,7 @@ def cmd_ghidra_callgraph(cmd: str) -> None:
     from ghidra_pcode_vectorizer import GhidraDeepAnalyzer
     from ghidra_export_store import GhidraExportStore
     with GhidraExportStore.from_path(ns.input) as store:
-        print(json.dumps(GhidraDeepAnalyzer().build_call_graph_and_xrefs(store, target_function=ns.function, max_depth=ns.max_depth), indent=2))
+        print(render(cmd, GhidraDeepAnalyzer().build_call_graph_and_xrefs(store, target_function=ns.function, max_depth=ns.max_depth), indent=2))
 
 
 def cmd_ghidra_dataflow(cmd: str) -> None:
@@ -492,7 +495,7 @@ def cmd_ghidra_dataflow(cmd: str) -> None:
     with GhidraExportStore.from_path(ns.input) as store:
         fn_obj = store.get_function(ns.function)
         if not fn_obj:
-            print(json.dumps({"status": "not_found", "function": ns.function}, indent=2))
+            print(render(cmd, {"status": "not_found", "function": ns.function}, indent=2))
             sys.exit(1)
-        print(json.dumps(GhidraDeepAnalyzer().slice_data_flow(fn_obj, target_var=ns.var), indent=2))
+        print(render(cmd, GhidraDeepAnalyzer().slice_data_flow(fn_obj, target_var=ns.var), indent=2))
 

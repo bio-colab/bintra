@@ -52,6 +52,8 @@ class ForensicsToolsMixin:
         b_path = args["baseline_path"]
         t_path = args["target_path"]
         if mode_val == "ghidra_export":
+            if "integer_inputs" in args:
+                raise ValueError("integer_inputs requires PE mode")
             from ghidra_export_store import GhidraExportStore
             ExecutionGuard.request_access(component="binary_diff", operation="diff_ghidra_baseline", target=b_path, capability=Capability.FILE_READ, access_mode="READ")
             ExecutionGuard.request_access(component="binary_diff", operation="diff_ghidra_target", target=t_path, capability=Capability.FILE_READ, access_mode="READ")
@@ -59,7 +61,9 @@ class ForensicsToolsMixin:
                 b_funcs = list(b_store.iter_functions()) if b_store.is_sqlite else b_store.to_dict().get("functions", [])
                 t_funcs = list(t_store.iter_functions()) if t_store.is_sqlite else t_store.to_dict().get("functions", [])
                 return SemanticBinaryDiffer().diff_function_exports(b_funcs, t_funcs)
-        return SemanticBinaryDiffer().diff_pe_binaries(b_path, t_path)
+        if "integer_inputs" in args and args["integer_inputs"] is None:
+            raise ValueError("integer_inputs must be an array")
+        return SemanticBinaryDiffer().diff_pe_binaries(b_path, t_path, integer_inputs=args.get("integer_inputs"))
 
     def _tool_fuse_evidence(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_fuse_evidence"""

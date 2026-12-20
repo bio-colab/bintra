@@ -1,4 +1,6 @@
 """Bintra CLI commands: Deep PE forensics, diffing, triage, evidence fusion, signatures and Python bytecode."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
 import json
 import os
@@ -28,7 +30,7 @@ def cmd_evidence_graph(cmd: str) -> None:
     if args.format == "mermaid":
         print(dossier.get("mermaid_diagram") or "flowchart TD")
     else:
-        print(json.dumps(dossier, indent=2, default=str))
+        print(render(cmd, dossier, indent=2, default=str))
     return
 
 
@@ -74,7 +76,7 @@ def cmd_sig_verify(cmd: str) -> None:
                 lines.append(f"- ⚠️ `{rf}`")
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -115,7 +117,7 @@ def cmd_sig_audit(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -144,6 +146,7 @@ def cmd_slack_audit(cmd: str) -> None:
     from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
     report = BinarySlackInspector.inspect_file(target_f)
     if args.format == "md":
+        print_intro(cmd, report)
         lines = [
             f"# Slack Space & Overlay Audit: `{target_f}`",
             f"- **Format:** `{report.get('format')}`",
@@ -156,7 +159,7 @@ def cmd_slack_audit(cmd: str) -> None:
         ]
         print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -170,11 +173,11 @@ def cmd_py_bytecode(cmd: str) -> None:
     ns = ap.parse_args(sys.argv[2:])
     from python_intelligence import PythonBytecodeAnalyzer, PythonPackageArchitect
     if os.path.isdir(ns.file):
-        print(json.dumps(PythonPackageArchitect.analyze_package(ns.file, complexity_threshold=ns.threshold), indent=2))
+        print(render(cmd, PythonPackageArchitect.analyze_package(ns.file, complexity_threshold=ns.threshold), indent=2))
     elif ns.compare_with:
-        print(json.dumps(PythonBytecodeAnalyzer.compare_bytecode(ns.file, ns.compare_with), indent=2))
+        print(render(cmd, PythonBytecodeAnalyzer.compare_bytecode(ns.file, ns.compare_with), indent=2))
     else:
-        print(json.dumps(PythonBytecodeAnalyzer.analyze_file(ns.file, limit=ns.limit), indent=2))
+        print(render(cmd, PythonBytecodeAnalyzer.analyze_file(ns.file, limit=ns.limit), indent=2))
 
 
 def cmd_py_mem_inspect(cmd: str) -> None:
@@ -186,7 +189,7 @@ def cmd_py_mem_inspect(cmd: str) -> None:
     ns = ap.parse_args(sys.argv[2:])
     from windows_intelligence.runtime_telemetry.cpython_memory_forensics import CPythonMemoryForensics
     addr = int(ns.address, 16) if str(ns.address).startswith("0x") else int(ns.address)
-    print(json.dumps(CPythonMemoryForensics.inspect_live_process(ns.pid, addr, ns.type), indent=2))
+    print(render(cmd, CPythonMemoryForensics.inspect_live_process(ns.pid, addr, ns.type), indent=2))
 
 
 def cmd_pe_forensics(cmd: str) -> None:
@@ -197,7 +200,7 @@ def cmd_pe_forensics(cmd: str) -> None:
     ap.add_argument("--limit", type=int, default=500)
     ns = ap.parse_args(sys.argv[2:])
     from pe_deep_forensics import PeDeepForensicsInspector
-    print(json.dumps(PeDeepForensicsInspector().inspect(ns.file, pdb_path=ns.pdb, limit=ns.limit), indent=2))
+    print(render(cmd, PeDeepForensicsInspector().inspect(ns.file, pdb_path=ns.pdb, limit=ns.limit), indent=2))
 
 
 def cmd_diff_binaries(cmd: str) -> None:
@@ -206,7 +209,10 @@ def cmd_diff_binaries(cmd: str) -> None:
     ap.add_argument("--baseline", required=True)
     ap.add_argument("--target", required=True)
     ap.add_argument("--mode", choices=["pe", "ghidra_export"], default="pe")
+    ap.add_argument("--integer-inputs", type=int, nargs="+", help="Predict supported Int32 console expressions statically")
     ns = ap.parse_args(sys.argv[2:])
+    if ns.integer_inputs is not None and ns.mode != "pe":
+        ap.error("--integer-inputs requires PE mode")
     from pe_deep_forensics import SemanticBinaryDiffer
     if ns.mode == "ghidra_export":
         from security import SafeFileAccess
@@ -214,8 +220,8 @@ def cmd_diff_binaries(cmd: str) -> None:
         t_d = json.loads(SafeFileAccess.read_bytes(ns.target).decode("utf-8"))
         res = SemanticBinaryDiffer().diff_function_exports(b_d.get("functions", []), t_d.get("functions", []))
     else:
-        res = SemanticBinaryDiffer().diff_pe_binaries(ns.baseline, ns.target)
-    print(json.dumps(res, indent=2))
+        res = SemanticBinaryDiffer().diff_pe_binaries(ns.baseline, ns.target, integer_inputs=ns.integer_inputs)
+    print(render(cmd, res, indent=2))
 
 
 def cmd_fuse_evidence(cmd: str) -> None:
@@ -317,10 +323,15 @@ def cmd_triage(cmd: str) -> None:
         else:
             out_content = BinaryTriageOrchestrator.generate_markdown_report(res)
     else:
-        if ns.summary_only and not ns.dry_run:
-            from analysis_orchestrator import summarize_triage
-            res = summarize_triage(res)
-        out_content = json.dumps(res, indent=2, ensure_ascii=False)
+        from analysis_orchestrator import summarize_triage
+        shown = summarize_triage(res) if ns.summary_only and not ns.dry_run else None
+        out_content = render(cmd, res, shown=shown, indent=2, ensure_ascii=False)
+
+    if ns.format == "md":
+        from bintra_cli.delivery import markdown_intro
+        from analysis_orchestrator import summarize_triage
+        shown = summarize_triage(res) if ns.summary_only and not ns.dry_run else None
+        out_content = markdown_intro(cmd, res, shown) + out_content
 
     if ns.output and not ns.dry_run:
         from security import SafeFileAccess

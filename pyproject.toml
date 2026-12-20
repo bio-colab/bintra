@@ -34,7 +34,7 @@ py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "bintra_en
 
 [tool.setuptools.packages.find]
 where = ["src", "."]
-include = ["bintra_cli*", "bintra_mcp*", "orchestration*", "security*", "windows_intelligence*", "ghidra_scripts"]
+include = ["bintra_reporting*", "bintra_cli*", "bintra_mcp*", "orchestration*", "security*", "windows_intelligence*", "ghidra_scripts"]
 
 [tool.setuptools.package-data]
 ghidra_scripts = ["*.java"]

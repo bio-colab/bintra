@@ -68,3 +68,28 @@ class BridgeContracts(unittest.TestCase):
                 if not fail:
                     self.assertTrue(d['analysis_warnings'])
                     self.assertEqual(d['status'], 'partial_success')
+
+    def test_extraction_coverage_survives_successful_exit(self):
+        from ghidra_headless_runner import GhidraHeadlessRunner as Runner
+        from subprocess import CompletedProcess
+        for counts, total, expected in (("1 / 3", 3, "partial_success"), ("1/1", 1, "ok"),
+                                        ("0/0", 0, "partial_success"), ("4/1", None, "partial_success"),
+                                        ("unknown", None, "partial_success")):
+            log = (f"INFO Extracted High P-Code & Full CFG for {counts} functions.\n"
+                   "INFO [Bintra] Analysis Complete:")
+            with self.subTest(counts=counts), ExecutionGuard.scoped_session(target_binary_path=sys.executable), \
+                    patch.object(Runner, "discover_headless_binary", return_value=Path(sys.executable)), \
+                    patch("subprocess.run", return_value=CompletedProcess([], 0, log, "")):
+                result = Runner.run(sys.executable)
+                self.assertEqual(result["enumerated_functions_count"], total)
+                self.assertEqual(result["status"], expected)
+                self.assertEqual(result["exit_code"], 0)
+
+    def test_loader_diagnostics_are_deduplicated(self):
+        from ghidra_headless_runner import GhidraHeadlessRunner as Runner
+        log = ("ERROR Invalid symbol count: bad\n" * 3
+               + "Error laying down NT header: failed\n"
+               + "WARN  Decompiling fixture, pcode error at 0\n")
+        _, total, diagnostics = Runner._bridge_summary(log)
+        self.assertIsNone(total)
+        self.assertEqual(diagnostics, ["invalid_symbol_count", "nt_header_mapping_failed", "pcode_warning"])

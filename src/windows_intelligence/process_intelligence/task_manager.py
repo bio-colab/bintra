@@ -420,6 +420,14 @@ class TaskManagerInspector:
         enriched: List[Dict[str, Any]] = []
         for p in procs:
             pid = p["process_id"]
+            # Query filtering
+            if q_lower:
+                exe_match = q_lower in p.get("executable_name", "").lower()
+                pid_match = q_lower in str(pid)
+                img_match = q_lower in (p.get("image_path") or "").lower()
+                if not (exe_match or pid_match or img_match):
+                    continue
+
             p["working_set_mb"] = 0.0
             p["commit_mb"] = 0.0
             p["handle_count"] = 0
@@ -456,14 +464,6 @@ class TaskManagerInspector:
                     finally:
                         k32.CloseHandle(h)
 
-            # Query filtering
-            if q_lower:
-                exe_match = q_lower in p.get("executable_name", "").lower()
-                pid_match = q_lower in str(pid)
-                img_match = q_lower in (p.get("image_path") or "").lower()
-                if not (exe_match or pid_match or img_match):
-                    continue
-
             enriched.append(p)
 
         # Sorting
@@ -498,8 +498,42 @@ class TaskManagerInspector:
             query=query
         )
 
+    @staticmethod
+    def _window_classes(pid: int) -> Dict[str, Any]:
+        """Class names only, from windows owned by pid on the current desktop."""
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        api.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+        api.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
+        api.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        api.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        classes = set()
+        incomplete = False
+
+        @callback
+        def visit(hwnd, child):
+            nonlocal incomplete
+            owner = wintypes.DWORD()
+            api.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid:
+                buf = ctypes.create_unicode_buffer(257)
+                if api.GetClassNameW(hwnd, buf, len(buf)):
+                    classes.add(buf.value)
+                else:
+                    incomplete = True
+                if not child:
+                    api.EnumChildWindows(hwnd, visit, 1)
+            return True
+
+        if not api.EnumWindows(visit, 0):
+            incomplete = True
+        return {"window_classes": sorted(classes), "window_scope": "current_desktop",
+                "window_enumeration_partial": incomplete}
+
+    SNAPSHOT_FIELDS = ("process_id", "parent_process_id", "executable_name", "thread_count", "window_classes", "image_path")
+
     @classmethod
-    def get_process_details(cls, pid: Optional[int] = None) -> Dict[str, Any]:
+    def get_process_details(cls, pid: Optional[int] = None, fields: Optional[List[str]] = None) -> Dict[str, Any]:
         """
         Deep-dive forensic inspection of a process matching all Windows Task Manager tabs:
         - Processes / Details: Identity, Command Line, Security, Elevation, Mitigations, Architecture, Session
@@ -510,6 +544,10 @@ class TaskManagerInspector:
         - Network: Active TCP network sockets owned by this process
         - Modules: Loaded DLL inventory
         """
+        if fields is not None and (
+            not isinstance(fields, list) or not fields or any(key not in cls.SNAPSHOT_FIELDS for key in fields)
+        ):
+            raise ValueError(f"fields must be a non-empty list drawn from {cls.SNAPSHOT_FIELDS}")
         target_pid = pid or os.getpid()
 
         if os.name != "nt":
@@ -544,6 +582,13 @@ class TaskManagerInspector:
                 "process_id": target_pid,
                 "error": f"Process PID {target_pid} is not running (not present in the Toolhelp32 process snapshot).",
             }
+        if fields is not None:
+            selected = {key: base_info[key] for key in fields if key != "window_classes"}
+            if "image_path" in fields and not selected.get("image_path"):
+                selected["image_path"] = ProcessInventory.get_process_image_path(target_pid)
+            if "window_classes" in fields:
+                selected.update(cls._window_classes(target_pid))
+            return {"status": "success", **selected}
         exe_name = base_info.get("executable_name") or "Unknown"
         ppid = base_info.get("parent_process_id") or 0
         img_path = base_info.get("image_path") or ProcessInventory.get_process_image_path(target_pid)

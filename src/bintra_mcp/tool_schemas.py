@@ -12,6 +12,15 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Absolute filesystem path to the target executable (.exe or .dll)"
                 },
+                "fields": {
+                    "type": "array", "minItems": 1,
+                    "items": {"type": "string", "enum": ["file_size", "modified_utc", "created_utc", "sha256"]},
+                    "description": "Metadata only. Skip deep parsing and signature verification. Creation time may be null."
+                },
+                "imports_only": {
+                    "type": "boolean",
+                    "description": "Only static and delay PE import names. Excludes CLR references. Cannot combine with fields."
+                },
                 "max_exports": {
                     "type": "integer",
                     "description": "Maximum exported functions to return in sample (default 64, pass 0 for all). Prevents token bloat on system DLLs."
@@ -525,6 +534,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "local_port": {
+                    "type": "integer", "minimum": 1, "maximum": 65535,
+                    "description": "Filter TCP rows by local port before counting and serialization."
+                },
                 "pid": {
                     "type": "integer",
                     "description": "Optional owning process PID filter (e.g. 10324)"
@@ -547,7 +560,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
     },
     {
         "name": "bintra_service_audit",
-        "description": "Interrogates the Windows Service Control Manager (SCM) via Advapi32 to audit active, stopped, or win32 services, their binary paths, and startup configurations.",
+        "description": "Interrogates the Windows Service Control Manager (SCM) via Advapi32 to audit active, stopped, or win32 services, and startup types for name-filtered matches (null when unavailable).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -990,6 +1003,11 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "DLL name or keyword to search across loaded process modules"
                 },
+                "fields": {
+                    "type": "array", "minItems": 1,
+                    "items": {"type": "string", "enum": ["process_id", "parent_process_id", "executable_name", "thread_count", "window_classes", "image_path"]},
+                    "description": "For audit_process only. Request process fields or current desktop window classes without titles or text."
+                },
                 "pid": {
                     "type": "integer",
                     "description": "Process ID for detailed inspection"
@@ -1059,6 +1077,11 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
             "properties": {
                 "baseline_path": {"type": "string", "description": "Path to baseline PE binary or Ghidra export JSON"},
                 "target_path": {"type": "string", "description": "Path to target PE binary or Ghidra export JSON"},
+                "integer_inputs": {
+                    "type": "array", "minItems": 1, "maxItems": 64,
+                    "items": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+                    "description": "PE only. Predict outputs for supported .NET Int32 console expressions without execution."
+                },
                 "mode": {"type": "string", "enum": ["pe", "ghidra_export"], "description": "Diff mode: pe (default) or ghidra_export"}
             },
             "required": ["baseline_path", "target_path"]

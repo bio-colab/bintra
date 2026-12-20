@@ -332,7 +332,7 @@ class NetworkHardwareInspector:
         }
 
     @classmethod
-    def audit_tcp_connections(cls, pid: Optional[int] = None) -> Dict[str, Any]:
+    def audit_tcp_connections(cls, pid: Optional[int] = None, local_port_filter: Optional[int] = None) -> Dict[str, Any]:
         """
         Authoritative read-only inspection of active TCP connections via Win32 iphlpapi.GetExtendedTcpTable.
         Extracts local/remote endpoints, port numbers, connection state, and owning process PID.
@@ -395,6 +395,8 @@ class NetworkHardwareInspector:
                             local_ip = socket.inet_ntoa(struct.pack('<I', row.dwLocalAddr))
                             remote_ip = socket.inet_ntoa(struct.pack('<I', row.dwRemoteAddr))
                             local_port = socket.ntohs(row.dwLocalPort & 0xffff)
+                            if local_port_filter is not None and local_port != local_port_filter:
+                                continue
                             remote_port = socket.ntohs(row.dwRemotePort & 0xffff)
                             state_code = int(row.dwState)
                             state_str = cls.TCP_STATE_NAMES.get(state_code, f"UNKNOWN_{state_code}")
@@ -445,6 +447,8 @@ class NetworkHardwareInspector:
                             except Exception:
                                 remote_ip6 = "::"
                             local_port6 = socket.ntohs(row6.dwLocalPort & 0xffff)
+                            if local_port_filter is not None and local_port6 != local_port_filter:
+                                continue
                             remote_port6 = socket.ntohs(row6.dwRemotePort & 0xffff)
                             state_code6 = int(row6.dwState)
                             state_str6 = cls.TCP_STATE_NAMES.get(state_code6, f"UNKNOWN_{state_code6}")
@@ -468,6 +472,7 @@ class NetworkHardwareInspector:
         return {
             "status": "success",
             "filter_pid": pid,
+            "filter_local_port": local_port_filter,
             "total_connections": len(connections),
             "ipv4_count": ipv4_count,
             "ipv6_count": ipv6_count,

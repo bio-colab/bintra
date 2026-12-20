@@ -113,7 +113,9 @@ class TestGhidraLiveBridge(unittest.TestCase):
                 "program_name": "target_fault.exe",
                 "image_base": "0x140000000",
                 "architecture": "x86_64",
-                "ghidra_version": "12.0"
+                "ghidra_version": "12.2",
+                "program_sha256": "a" * 64,
+                "language_id": "x86:LE:64:default"
             }
             reg_res = client.call_rpc("ghidra.register_client", reg_info)
             self.assertEqual(reg_res["status"], "registered")
@@ -121,10 +123,29 @@ class TestGhidraLiveBridge(unittest.TestCase):
             # Check status after registration
             status_after = client.call_rpc("get_status")
             self.assertTrue(status_after["client_connected"])
+            for key in ("program_sha256", "language_id", "ghidra_version"):
+                self.assertEqual(status_after["client_metadata"][key], reg_info[key])
             self.assertEqual(status_after["client_metadata"]["program_name"], "target_fault.exe")
             self.assertEqual(status_after["client_metadata"]["image_base"], "0x140000000")
         finally:
             server.stop()
+
+    def test_lazy_pyghidra_bindings(self):
+        from pathlib import Path
+
+        class ScriptGlobals(dict):
+            def __missing__(self, name):
+                if name in ("currentProgram", "monitor"):
+                    return name
+                raise KeyError(name)
+
+        namespace = ScriptGlobals(__name__="bridge_test")
+        script = Path(SRC_DIR).parent / "ghidra_scripts" / "BintraLiveBridgeService.py"
+        exec(compile(script.read_bytes(), str(script), "exec"), namespace)
+        self.assertNotIn("currentProgram", namespace)
+        self.assertEqual(namespace["_binding"]("currentProgram"), "currentProgram")
+        self.assertEqual(namespace["_binding"]("monitor"), "monitor")
+        self.assertIsNone(namespace["_binding"]("missing"))
 
     def test_diagnostic_injections_and_queue_drainage(self):
         """Verifies Crash RCA, VAD map, and ETW timeline queueing and drainage by Ghidra."""

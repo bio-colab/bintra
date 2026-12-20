@@ -656,13 +656,27 @@ class SemanticBinaryDiffer:
     def __init__(self, component_name: str = "pe_deep_forensics"):
         self.component_name = component_name
 
-    def diff_pe_binaries(self, baseline_path: str, target_path: str) -> Dict[str, Any]:
+    def diff_pe_binaries(self, baseline_path: str, target_path: str, *, integer_inputs=None) -> Dict[str, Any]:
         """Compares two PE binaries deterministically using sections, imports, exports, .pdata/prologue functions, and RTTI."""
         from binary_neural_engine import BinaryFormatInspector, SemanticFunctionMatcher
 
+        if integer_inputs is not None:
+            from windows_intelligence.managed_arithmetic import validate_inputs
+            validate_inputs(integer_inputs)
+            if baseline_path.lower().endswith(".py") or target_path.lower().endswith(".py"):
+                raise ValueError("integer_inputs requires PE files")
         if baseline_path.lower().endswith(".py") and target_path.lower().endswith(".py"):
             base_py = BinaryFormatInspector.inspect(baseline_path)
             targ_py = BinaryFormatInspector.inspect(target_path)
+            missing = [side for side, result in (("baseline", base_py), ("target", targ_py))
+                       if not result.get("sha256") or result.get("status") == "error"]
+            if missing:
+                return {
+                    "status": "error", "diff_mode": "PYTHON_AST_DIFF",
+                    "error_code": "comparison_input_unavailable",
+                    "error": "Cannot verify comparison inputs: " + ", ".join(missing),
+                    "unavailable_inputs": missing, "identical_bytes": None,
+                }
             base_syms = set(base_py.get("top_level_symbols", []))
             targ_syms = set(targ_py.get("top_level_symbols", []))
             base_imps = set(base_py.get("imports", []))
@@ -800,7 +814,10 @@ class SemanticBinaryDiffer:
         removed_funcs = 0
         cos_sum = 0.0
 
-        if base_pdata and targ_pdata:
+        managed = any((pe.get("clr_metadata") or {}).get("is_dotnet") for pe in (base_pe, targ_pe))
+        if managed:
+            func_mode = "managed_il_not_analyzed"
+        elif base_pdata and targ_pdata:
             func_mode = "x64_pdata"
             base_fn_map = {f["begin_rva"]: f for f in base_pdata}
             targ_fn_map = {f["begin_rva"]: f for f in targ_pdata}
@@ -885,25 +902,47 @@ class SemanticBinaryDiffer:
                     cos_sum += max(0.0, min(1.0, cos))
 
         total_compared = identical_funcs + modified_funcs
-        mean_cos = round(cos_sum / total_compared, 4) if total_compared > 0 else 1.0
-        func_sim = mean_cos if total_compared > 0 else 1.0
+        mean_cos = round(cos_sum / total_compared, 4) if total_compared else None
+        structural = round((0.25 * sec_sim + 0.35 * import_jaccard) / 0.60, 4)
 
         if base_res["sha256"] == targ_res["sha256"]:
             pe_similarity = 1.0000
+        elif managed:
+            pe_similarity = None
+        elif not total_compared:
+            pe_similarity = structural
         else:
             pe_similarity = round(
-                0.25 * sec_sim + 0.35 * import_jaccard + 0.40 * func_sim,
+                0.25 * sec_sim + 0.35 * import_jaccard + 0.40 * mean_cos,
                 4
             )
 
+        prediction = None
+        if integer_inputs is not None:
+            from windows_intelligence.managed_arithmetic import compare_expressions
+            prediction = compare_expressions((
+                (data_base, layout_base, base_res["sha256"]),
+                (data_targ, layout_targ, targ_res["sha256"]),
+            ), integer_inputs)
+            if prediction["status"] == "input_changed":
+                return {"status": "error", "error_code": "comparison_input_unavailable", "behavior": prediction}
+        analyzed = prediction is not None and prediction["status"] == "predicted"
+        if analyzed:
+            func_mode = "managed_int32_entry_expression"
         return {
-            "status": "ok",
+            "status": "partial_success" if prediction and not analyzed else "ok",
             "baseline_file": base_res["file"],
             "target_file": targ_res["file"],
             "identical_sha256": base_res["sha256"] == targ_res["sha256"],
             "baseline_sha256": base_res["sha256"],
             "target_sha256": targ_res["sha256"],
             "pe_semantic_similarity": pe_similarity,
+            "structural_similarity": structural,
+            "similarity_scope": "PE_STRUCTURE_ONLY" if managed or not total_compared else "PE_AND_NATIVE_FUNCTIONS",
+            "managed_il_analyzed": analyzed,
+            **({"behavior": prediction} if prediction is not None else {}),
+            "behavioral_equivalence_established": False,
+            "compared_native_functions": total_compared,
             "sections_diff": {
                 "sections_added": sec_added,
                 "sections_removed": sec_removed,

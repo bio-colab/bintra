@@ -64,7 +64,12 @@ class DevicesToolsMixin:
         """bintra_network_connections"""
         from windows_intelligence import NetworkHardwareInspector
         pid = args.get("pid")
-        return NetworkHardwareInspector.audit_tcp_connections(pid=pid)
+        port = args.get("local_port")
+        if port is None:
+            return NetworkHardwareInspector.audit_tcp_connections(pid=pid)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("local_port must be an integer from 1 to 65535")
+        return NetworkHardwareInspector.audit_tcp_connections(pid=pid, local_port_filter=port)
 
     def _tool_driver_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_driver_audit"""
@@ -92,6 +97,11 @@ class DevicesToolsMixin:
             if flt:
                 flt_lower = flt.lower()
                 all_svcs = [s for s in all_svcs if flt_lower in s.get("service_name", "").lower() or flt_lower in s.get("display_name", "").lower()]
+                # Query configuration only for the filtered rows, never the whole inventory by default.
+                for service in all_svcs:
+                    config = ServiceManagerInspector.get_service_config(service["service_name"]) or {}
+                    service["start_type"] = config.get("start_type")
+                    service["start_type_code"] = config.get("start_type_code")
             return {
                 "status": "success",
                 "total_matching_services": len(all_svcs),
@@ -116,7 +126,7 @@ class DevicesToolsMixin:
             pkgs = DriverPackageInventory.find_driver_package_by_name(query or "")
             return {"status": "success", "query": query, "packages_count": len(pkgs), "packages": pkgs}
         elif action == "device_classes":
-            return DeviceManagerInspector.get_device_classes()
+            return DeviceManagerInspector.get_device_classes(class_filter=c_filter, problems_only=prob_only)
         elif action == "list_devices":
             return DeviceManagerInspector.list_devices(class_filter=c_filter, problems_only=prob_only, limit=limit)
         elif action == "search_devices":

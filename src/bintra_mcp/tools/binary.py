@@ -16,6 +16,21 @@ class BinaryToolsMixin:
     def _tool_inspect_binary(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_inspect_binary"""
         path = args["file_path"]
+        if args.get("imports_only"):
+            if args.get("fields") is not None:
+                raise ValueError("Choose either imports_only or fields")
+            report = BinaryFormatInspector.inspect(path)
+            if report.get("format") != "PE" or "imports" not in report:
+                return {"status": "error", "error": report.get("error") or "PE imports unavailable"}
+            return {
+                "status": "success",
+                "scope": "STATIC_PE_IMPORT_NAMES",
+                "import_names": list(report["imports"].get("modules", {})),
+                "delay_import_names": list(report.get("delay_imports", {}).get("modules", {})),
+                "sections_truncated": report.get("sections_truncated", False),
+            }
+        if args.get("fields") is not None:
+            return BinaryFormatInspector.inspect(path, fields=args["fields"])
         res = BinaryFormatInspector.inspect(path)
         # Enrich with Windows Signature Intelligence (Dual Authenticode & Catalog)
         try:

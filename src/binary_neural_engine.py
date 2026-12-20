@@ -12,13 +12,16 @@ import sys
 import ast
 import os
 import struct
-import hashlib
 import zipfile
 import mmap
 import tempfile
 import io
 from typing import Dict, Any, List, Tuple, Optional, Union
 import numpy as np
+
+from security._win32 import open_read, streaming_file_sha256
+from security.file_metadata import file_metadata
+
 try:
     from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32, CS_ARCH_ARM64, CS_MODE_ARM
     HAS_CAPSTONE = True
@@ -80,22 +83,43 @@ class BinaryFormatInspector:
         probs = counts[counts > 0] / float(len(data))
         return float(-np.sum(probs * np.log2(probs)))
 
+    METADATA_FIELDS = ("file_size", "modified_utc", "created_utc", "sha256")
+
     @staticmethod
-    def inspect(file_path: str) -> Dict[str, Any]:
-        if not os.path.exists(file_path):
+    def inspect(file_path: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Select metadata without parsing the file or verifying signatures."""
+        if fields is not None and (
+            not isinstance(fields, list) or not fields
+            or any(key not in BinaryFormatInspector.METADATA_FIELDS for key in fields)
+        ):
+            raise ValueError(f"fields must be a non-empty list drawn from {BinaryFormatInspector.METADATA_FIELDS}")
+        try:
+            info = os.stat(file_path)
+        except FileNotFoundError:
+            if fields is not None:
+                raise
             return {
                 "format": "FILE_NOT_FOUND",
                 "error": f"Target file does not exist: {file_path}",
                 "file_path": file_path
             }
-        if os.path.getsize(file_path) == 0:
+        metadata = file_metadata(info)
+        if fields is not None:
+            if "sha256" in fields:
+                metadata["sha256"] = BinaryFormatInspector.compute_sha256(file_path)
+            return {key: metadata[key] for key in fields}
+        return {**BinaryFormatInspector._inspect_contents(file_path, info.st_size), **metadata}
+
+    @staticmethod
+    def _inspect_contents(file_path: str, size: int) -> Dict[str, Any]:
+        if size == 0:
             return {
                 "format": "EMPTY_FILE",
                 "size": 0,
                 "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
                 "error": "File is empty (0 bytes)."
             }
-        with open(file_path, "rb") as f:
+        with open_read(file_path) as f:
             magic = f.read(4)
 
         if magic.startswith(b"MZ"):
@@ -107,7 +131,7 @@ class BinaryFormatInspector:
         else:
             return {
                 "format": "RAW_BINARY",
-                "size": os.path.getsize(file_path),
+                "size": size,
                 "sha256": BinaryFormatInspector.compute_sha256(file_path)
             }
 
@@ -187,11 +211,7 @@ class BinaryFormatInspector:
 
     @staticmethod
     def compute_sha256(file_path: str) -> str:
-        sha = hashlib.sha256()
-        with open(file_path, "rb") as f:
-            while chunk := f.read(65536):
-                sha.update(chunk)
-        return sha.hexdigest()
+        return streaming_file_sha256(file_path)
 
     @staticmethod
     def calculate_pe_checksum(file_bytes: Union[bytearray, bytes], pe_offset: int) -> int:
@@ -217,6 +237,8 @@ class BinaryFormatInspector:
     @staticmethod
     def rva_to_offset(pe_info: Dict[str, Any], rva: int) -> Optional[int]:
         """Spatial Sense: Converts a Relative Virtual Address (RVA) to a raw file offset."""
+        if 0 <= rva < pe_info.get("flat_file_span", 0):
+            return rva
         for sec in pe_info.get("sections", []):
             vaddr = int(sec["virtual_address"], 16) if isinstance(sec["virtual_address"], str) else int(sec["virtual_address"])
             vsize = max(int(sec["virtual_size"]), int(sec["raw_size"]))
@@ -229,6 +251,8 @@ class BinaryFormatInspector:
     @staticmethod
     def offset_to_rva(pe_info: Dict[str, Any], file_offset: int) -> Optional[int]:
         """Spatial Sense: Converts a raw file offset to a Relative Virtual Address (RVA)."""
+        if 0 <= file_offset < pe_info.get("flat_file_span", 0):
+            return file_offset
         for sec in pe_info.get("sections", []):
             raw_off = int(sec["raw_offset"])
             raw_sz = int(sec["raw_size"])
@@ -389,7 +413,19 @@ class BinaryFormatInspector:
                 "sections": sections,
                 "sha256": BinaryFormatInspector.compute_sha256(file_path)
             }
-            ep_file_off = BinaryFormatInspector.rva_to_offset(result, entry_point_rva)
+            # A sectionless, low-alignment image can map file bytes directly.
+            # Bound the inference to file-backed bytes, never the zero-filled tail.
+            if (num_sections == 0 and machine == 0x14C and opt_hdr_size >= 2
+                    and len(opt_bytes) >= max(96, opt_hdr_size) and opt_magic == 0x10B):
+                alignment, file_alignment = struct.unpack_from("<II", opt_bytes, 32)
+                image_size, headers_size = struct.unpack_from("<II", opt_bytes, 56)
+                if (0 < alignment < 4096 and alignment == file_alignment
+                        and alignment & (alignment - 1) == 0
+                        and opt_start + opt_hdr_size <= headers_size <= file_size <= image_size
+                        and headers_size % alignment == 0):
+                    result["flat_file_span"] = file_size
+                    result["address_mapping"] = "INFERRED_FLAT_PE32"
+            ep_file_off = BinaryFormatInspector.rva_to_offset(result, entry_point_rva) if entry_point_rva else None
             result["entry_point_file_offset"] = hex(ep_file_off) if ep_file_off is not None else None
 
             # High-Fidelity Read-Only PE/COFF Directory Analysis
@@ -406,8 +442,54 @@ class BinaryFormatInspector:
             result["security_authenticode"] = BinaryFormatInspector._parse_pe_security(f, file_size, result)
             result["clr_metadata"] = BinaryFormatInspector._parse_pe_clr(f, file_size, result)
             result["version_info"] = BinaryFormatInspector._parse_pe_version_info(file_path)
+            if subsystem == 2 and not characteristics & BinaryFormatInspector.IMAGE_FILE_DLL:
+                f.seek(0)
+                result["text_editor_evidence"] = BinaryFormatInspector._text_editor_evidence(
+                    result, f.read(min(file_size, 4 * 1024 * 1024)), file_size)
+
 
             return result
+
+    @staticmethod
+    def _text_editor_evidence(pe, prefix, file_size):
+        """A positive hypothesis needs independent UI, file I/O and format signals."""
+        signals = {}
+        for table in ("imports", "delay_imports"):
+            for module, functions in pe[table]["modules"].items():
+                dll = module.lower()
+                if dll == "comdlg32.dll":
+                    names = {"GetOpenFileName": "open_dialog", "GetSaveFileName": "save_dialog",
+                             "ReplaceText": "replace_dialog", "FindText": "find_dialog"}
+                elif dll in ("kernel32.dll", "kernelbase.dll") or dll.startswith("api-ms-win-core-file-"):
+                    names = {"ReadFile": "read_file", "WriteFile": "write_file"}
+                else:
+                    continue
+                for fn in functions:
+                    if not isinstance(fn, str):
+                        continue
+                    key = fn[:-1] if dll == "comdlg32.dll" and fn.endswith(("A", "W")) else fn
+                    if key in names:
+                        signals.setdefault(names[key], {"source": table, "module": module, "symbol": fn})
+
+        data = prefix.lower()
+        for kind, literals in (
+            ("rich_edit", ("richedit50w\0", "richedit20w\0", "richedit20a\0")),
+            ("text_format", ("*.txt", ".txt\0", ".rtf\0")),
+        ):
+            for literal in literals:
+                for encoding in ("ascii", "utf-16le"):
+                    offset = data.find(literal.encode(encoding))
+                    if offset >= 0:
+                        signals[kind] = {"source": "literal", "offset": offset, "encoding": encoding,
+                                         "value": literal.rstrip("\0")}
+                        break
+                if kind in signals:
+                    break
+        text_ui = "rich_edit" in signals or {"find_dialog", "replace_dialog"} <= signals.keys()
+        candidate = text_ui and {"text_format", "read_file", "write_file"} <= signals.keys()
+        return {"hypothesis": "text_editor", "state": "candidate" if candidate else "unknown",
+                "signals": signals, "literal_bytes_scanned": len(prefix),
+                "literal_scan_truncated": len(prefix) < file_size, "runtime_behavior": "unverified"}
 
     @staticmethod
     def _parse_pe_rich_header(f, pe_offset: int) -> Dict[str, Any]:
@@ -2359,14 +2441,12 @@ class SurgicalBinaryPatcher:
     @staticmethod
     def read_bytes(file_path: str, offset: int, length: int = 64) -> Dict[str, Any]:
         """Reads raw bytes and hexadecimal preview from a binary file at a given byte offset."""
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}")
         if length <= 0:
             raise ValueError(f"Length must be positive, got {length}")
-        file_sz = os.path.getsize(file_path)
-        if offset < 0 or offset >= file_sz:
-            raise ValueError(f"Offset 0x{offset:X} out of range [0, 0x{file_sz:X})")
-        with open(file_path, "rb") as f:
+        with open_read(file_path) as f:
+            file_sz = os.fstat(f.fileno()).st_size
+            if offset < 0 or offset >= file_sz:
+                raise ValueError(f"Offset 0x{offset:X} out of range [0, 0x{file_sz:X})")
             f.seek(offset)
             data = f.read(min(length, 65536))
         return {
@@ -3005,7 +3085,7 @@ class SensoryCortex:
         spatial_telemetry: Dict[str, Any] = {"coordinate_slicing_enabled": True}
         if pe_info and pe_info.get("format") == "PE":
             ep_rva = int(pe_info.get("entry_point_rva", "0x0"), 16)
-            ep_off = BinaryFormatInspector.rva_to_offset(pe_info, ep_rva)
+            ep_off = BinaryFormatInspector.rva_to_offset(pe_info, ep_rva) if ep_rva else None
             roundtrip_rva = BinaryFormatInspector.offset_to_rva(pe_info, ep_off) if ep_off is not None else None
             spatial_telemetry.update({
                 "entry_point_rva": hex(ep_rva),

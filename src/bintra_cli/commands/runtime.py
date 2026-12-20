@@ -1,4 +1,6 @@
 """Bintra CLI commands: Runtime telemetry: MiniDumps, crash RCA, VAD, memory/pointer scans, ETW."""
+from bintra_cli import print_intro
+from bintra_reporting.contract import render
 import argparse
 import json
 import os
@@ -38,6 +40,7 @@ def cmd_dmp_inspect(cmd: str) -> None:
         report = MiniDumpParser.audit_dumps()
 
     if args.format == "md":
+        print_intro(cmd, report)
         if "crash_reports" in report:
             lines = [
                 "# System Crash Dump Audit Summary",
@@ -81,7 +84,7 @@ def cmd_dmp_inspect(cmd: str) -> None:
                 lines.append(f"- **Diagnostic Explanation:** {av.get('probable_cause')}")
             print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -102,6 +105,7 @@ def cmd_vad_inspect(cmd: str) -> None:
         res = snapshot.to_dict(include_regions=args.regions)
 
     if args.format == "md":
+        print_intro(cmd, res)
         if args.address is not None:
             lines = [
                 f"# Address Classification: `{res['address']}`",
@@ -127,7 +131,7 @@ def cmd_vad_inspect(cmd: str) -> None:
             ]
             print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -227,6 +231,7 @@ def cmd_mem_scan(cmd: str) -> None:
         SafeFileAccess.write_workspace_file(args.session_file, json.dumps(persisted))
 
     if args.format == "md":
+        print_intro(cmd, res)
         is_next = "surviving_count" in res
         total = res.get("surviving_count") if is_next else res.get("total_candidates", 0)
         sample = res.get("surviving_sample") if is_next else res.get("candidates_sample", [])
@@ -246,7 +251,7 @@ def cmd_mem_scan(cmd: str) -> None:
             lines.append(f"| `{addr_hex}` | `{cur_val}` | `{cat}` |")
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+        print(render(cmd, res, indent=2, ensure_ascii=False, default=str))
     return
 
 
@@ -280,6 +285,7 @@ def cmd_pointer_scan(cmd: str) -> None:
     )
 
     if args.format == "md":
+        print_intro(cmd, res)
         paths = res.get("paths", [])
         lines = [
             f"# Pointer Chain Discovery for `0x{target_addr:016X}` (PID: {args.pid})",
@@ -295,7 +301,7 @@ def cmd_pointer_scan(cmd: str) -> None:
             lines.append(f"| {idx} | `{mod_name}` | `{expr}` | `{offsets_str}` |")
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -324,6 +330,7 @@ def cmd_dissect_struct(cmd: str) -> None:
     if args.format == "c":
         print(res.get("c_struct_definition", "// No structure definition generated"))
     elif args.format == "md":
+        print_intro(cmd, res)
         c_code = res.get("c_struct_definition", "")
         fields = res.get("fields", [])
         lines = [
@@ -344,7 +351,7 @@ def cmd_dissect_struct(cmd: str) -> None:
             lines.append(f"| `{off_hex}` | `{f_type}` | {desc} |")
         print("\n".join(lines))
     else:
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+        print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 
@@ -358,9 +365,10 @@ def cmd_crash_rca(cmd: str) -> None:
 
     report = CrashRootCauseAnalyzer.analyze_crash(dump_target=args.dmp_path, binary_path=args.binary)
     if args.format == "md":
+        print_intro(cmd, report)
         print(CrashRootCauseAnalyzer.format_markdown(report))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -396,9 +404,13 @@ def cmd_etw_capture(cmd: str) -> None:
     correlation["stop_info"] = stop_res
 
     if args.format == "md":
+        print_intro(cmd, correlation)
         print(EtwTimelineCorrelator.format_markdown(correlation))
     else:
-        print(json.dumps(correlation, indent=2, ensure_ascii=False))
+        from bintra_reporting.contract import active, etw_observation
+        if active(cmd):
+            correlation["observation"] = etw_observation(correlation, start_res)
+        print(render(cmd, correlation, indent=2, ensure_ascii=False))
     return
 
 
@@ -427,6 +439,7 @@ def cmd_etw_audit(cmd: str) -> None:
         report = EtwController.audit_telemetry_system()
 
     if args.format == "md":
+        print_intro(cmd, report)
         if "providers" in report and isinstance(report["providers"], list):
             lines = [
                 "# ETW Registered Providers Enumeration",
@@ -484,6 +497,6 @@ def cmd_etw_audit(cmd: str) -> None:
             ]
             print("\n".join(lines))
     else:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 

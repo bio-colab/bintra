@@ -290,7 +290,9 @@ class NativeDeviceInspector:
         cls,
         filter_problems_only: bool = False,
         class_filter: Optional[str] = None,
-        max_devices: int = 1024
+        max_devices: int = 1024,
+        *,
+        class_summary: bool = False
     ) -> List[Dict[str, Any]]:
         """
         Enumerates live PnP device instances from the Windows kernel.
@@ -317,6 +319,10 @@ class NativeDeviceInspector:
                 if not setupapi.SetupDiEnumDeviceInfo(dev_info, idx, ctypes.byref(dev_data)):
                     break
                 idx += 1
+
+                cls_name = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_CLASS)
+                if class_filter and (not cls_name or class_filter.lower() not in cls_name.lower()):
+                    continue
 
                 # Read Device Instance ID (the true canonical string ID, e.g. PCI\VEN_... or USB\VID_...)
                 id_buf = (ctypes.c_wchar * 512)()
@@ -347,9 +353,21 @@ class NativeDeviceInspector:
                 # Read device properties
                 dev_desc = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_DEVICEDESC)
                 friendly_name = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_FRIENDLYNAME)
+                # The class tree only consumes identity, name and live status.
+                if class_summary:
+                    devices.append({
+                        "device_instance_id": inst_id_str,
+                        "name": friendly_name or dev_desc or "Unknown PnP Device",
+                        "class": cls_name,
+                        "is_started": status_available and bool(dev_status.value & cls.DN_STARTED),
+                        "has_problem": has_problem,
+                        "problem_code": prob_num,
+                        "status_available": status_available,
+                    })
+                    continue
+
                 hw_ids = cls._read_multi_sz_property(setupapi, dev_info, dev_data, cls.SPDRP_HARDWAREID)
                 compat_ids = cls._read_multi_sz_property(setupapi, dev_info, dev_data, cls.SPDRP_COMPATIBLEIDS)
-                cls_name = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_CLASS)
                 cls_guid = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_CLASSGUID)
                 service = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_SERVICE)
                 driver = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_DRIVER)
@@ -357,10 +375,6 @@ class NativeDeviceInspector:
                 location_info = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_LOCATION_INFORMATION)
                 pdo_name = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_PHYSICAL_DEVICE_OBJECT_NAME)
                 bus_enum = cls._read_device_property(setupapi, dev_info, dev_data, cls.SPDRP_ENUMERATOR_NAME)
-
-                if class_filter:
-                    if not cls_name or class_filter.lower() not in cls_name.lower():
-                        continue
 
                 # Query parent DevNode and canonical parent instance ID
                 parent_devnode_val = None

@@ -5,6 +5,7 @@
 # and P-Code deobfuscation plans and commits them directly into the Ghidra Database.
 #
 # @category Bintra
+# @runtime PyGhidra
 # @menupath Tools.Bintra.Start Live Bridge Service
 # @keybinding
 # @toolbar
@@ -26,15 +27,23 @@ except ImportError:
 DEFAULT_BRIDGE_PORT = 41718
 
 
+def _binding(name):
+    # PyGhidra resolves script state through dict.__missing__, not membership tests.
+    try:
+        return globals()[name]
+    except KeyError:
+        return None
+
+
 def log_msg(msg):
-    if "println" in globals():
+    if _binding("println") is not None:
         println("[Bintra-Bridge] " + str(msg))
     else:
         print("[Bintra-Bridge] " + str(msg))
 
 
 def log_err(msg):
-    if "printerr" in globals():
+    if _binding("printerr") is not None:
         printerr("[Bintra-Bridge ERROR] " + str(msg))
     else:
         sys.stderr.write("[Bintra-Bridge ERROR] " + str(msg) + "\n")
@@ -281,7 +290,7 @@ def run():
     log_msg(" [Bintra] Ghidra Live Bridge Service v1.0.0 (Python)")
     log_msg("=================================================================")
 
-    if "currentProgram" not in globals() or currentProgram is None:
+    if _binding("currentProgram") is None:
         log_err("No program loaded. Please open a binary in Ghidra before running this service.")
         return
 
@@ -296,12 +305,16 @@ def run():
         log_err("Ensure Bintra bridge daemon is running ('python src/cli.py ghidra-bridge --start')")
         return
 
+    from ghidra.framework import Application
+
     # Register client metadata
     reg_params = {
-        "program_name": currentProgram.getName(),
+        "program_name": str(currentProgram.getName()),
         "image_base": "0x%x" % currentProgram.getImageBase().getOffset(),
-        "architecture": currentProgram.getLanguage().getProcessor().toString(),
-        "ghidra_version": "Ghidra"
+        "architecture": str(currentProgram.getLanguage().getProcessor()),
+        "ghidra_version": str(Application.getApplicationVersion()),
+        "program_sha256": str(currentProgram.getExecutableSHA256() or ""),
+        "language_id": str(currentProgram.getLanguageID())
     }
     try:
         rpc_call(bridge_url, auth_token, "ghidra.register_client", reg_params)
@@ -315,7 +328,7 @@ def run():
 
     loop_count = 0
     while True:
-        if "monitor" in globals() and monitor.isCancelled():
+        if _binding("monitor") is not None and monitor.isCancelled():
             log_msg("Live bridge listener cancelled by user.")
             break
 
@@ -342,7 +355,7 @@ def run():
 
 
 if __name__ == "__main__":
-    if "currentProgram" in globals():
+    if _binding("currentProgram") is not None:
         run()
     else:
         print("[Bintra] Ghidra Live Bridge Service Script loaded.")

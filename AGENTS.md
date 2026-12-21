@@ -114,7 +114,7 @@ Check stage results even on exit 0. MCP `summary_only` reduces output. Use `incl
 | Command | Purpose | Input Flags | Expected Output JSON Keys |
 |:---|:---|:---|:---|
 | `inspect` | PE32/PE32+ deep inspection (headers, imports, exports) | `--file <path>` | `format`, `windows_security_mitigations`, `imports`, `exports`, `sections` |
-| `dump` | Extract raw bytes & hex preview at offset/RVA | `--file <path> --offset <N> [--length <L>]` | `file`, `offset`, `length`, `hex`, `ascii_preview` |
+| `dump` | Extract raw bytes & hex preview at offset/RVA; `--disassemble` adds linear-sweep assembly text | `--file <path> --offset <N> [--length <L>] [--disassemble]` | `file`, `offset`, `length`, `hex`, `ascii_preview`, `disassembly` (opt-in) |
 | `deobfuscate` | Prune opaque predicates & CFF | `--file <path> [--offset <N>]` or `--hex "<bytes>"` | `opaque_predicates_detected`, `predicates`, `control_flow_flattening`, `complexity_reduction_percentage` |
 | `match` | Cross-architecture matching | `--func1 "<hex>" --func2 "<hex>"` | `cosine_similarity`, `is_semantic_match`, `confidence` |
 | `patch-binary` | Surgical byte patch with RSP balance | `--file <path> --output <dst> --offset <N> --patch-hex "<hex>"` | `is_safe`, `file_offset`, `patch_length`, `pe_checksum_recalculated` |

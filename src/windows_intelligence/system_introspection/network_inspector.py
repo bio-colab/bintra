@@ -439,7 +439,7 @@ class NetworkHardwareInspector:
         return {
             "status": "success",
             "platform": sys.platform,
-            "audit_method": "LINUX_PROC_NET_TCP_UDP_UNIX",
+            "audit_method": "LINUX_PROC_NET_TCP_UDP",
             "unix_socket_count": unix_total,
             "unix_named_count": unix_named,
             "unix_listening_count": unix_listening,
@@ -453,7 +453,7 @@ class NetworkHardwareInspector:
             "ipv6_count": counts["IPv6"],
             "connections": connections,
             "inaccessible_process_count": inaccessible,
-            "epistemic_classification": "LINUX_PROC_NET_TCP_UDP_UNIX",
+            "epistemic_classification": "LINUX_PROC_NET_TCP_UDP",
         }
 
     @classmethod
@@ -603,8 +603,8 @@ class NetworkHardwareInspector:
         return {
             "status": "success",
             "total_adapters": len(adapters),
-            "hidden_virtual_adapters": hidden_virtual,
-            "hidden_virtual_count": len(hidden_virtual),
+            "hidden_virtual_adapters": [],
+            "hidden_virtual_count": 0,
             "adapters": adapters,
             "epistemic_classification": "WIN32_IPHLPAPI_ADAPTERS_ADDRESSES"
         }

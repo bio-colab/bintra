@@ -670,8 +670,7 @@ class CausalitySynthesizer:
         # Memory pressure gate (parity round 2026-12-22): diagnose said
         # HEALTHY while balloon left 18% of effective RAM available.
         try:
-            from windows_intelligence.os_profiler import WindowsOSProfiler as _Profiler
-            _mem = _Profiler.get_resources().get("memory", {})
+            _mem = WindowsOSProfiler.get_resources().get("memory", {})
             if _mem.get("pressure") in ("high", "critical"):
                 verdict = "MEMORY_PRESSURE_" + _mem["pressure"].upper()
                 severity = "WARNING" if _mem["pressure"] == "high" else "CRITICAL"

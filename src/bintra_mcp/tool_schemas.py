@@ -56,7 +56,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
     },
     {
         "name": "bintra_dump_bytes",
-        "description": "Extracts and displays raw bytes/machine code hex and ASCII preview from a binary executable at a given offset.",
+        "description": "Extracts raw bytes/machine code hex and ASCII preview at a given offset. Set disassemble=true to also return linear-sweep assembly text (instruction bodies) for the window, with ret_offsets; use it to read function logic instead of guessing from hex.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,6 +71,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                 "length": {
                     "type": "integer",
                     "description": "Number of bytes to read (default 64, max 65536)"
+                },
+                "disassemble": {
+                    "type": "boolean",
+                    "description": "Also return disassembly lines for the window (default false). Offset must be an instruction boundary."
                 }
             },
             "required": ["file_path", "offset"]

@@ -1681,23 +1681,93 @@ class SurgicalBinaryPatcher:
         return True, "Replaced instructions have zero stack-pointer effects. Stack alignment invariant holds."
 
     @staticmethod
-    def read_bytes(file_path: str, offset: int, length: int = 64) -> Dict[str, Any]:
-        """Reads raw bytes and hexadecimal preview from a binary file at a given byte offset."""
+    def _disassemble(data: bytes, offset: int, header: bytes) -> Dict[str, Any]:
+        """Linear-sweep disassembly of a byte window (Capstone).
+
+        Measured gap (algo/arith benches 2026-12-22): without returned
+        instruction text the agent must guess loop-structure algorithms
+        (RC4/RLE/Fibonacci, shift gates) from hex; constants alone do
+        not identify them. Architecture is read from the file header
+        (ELF e_machine / PE machine); unknown headers default to x86-64
+        and say so. This is a linear sweep from ``offset``: if the
+        offset is not an instruction boundary the decode is garbage
+        until it resynchronises, and embedded data decodes as code.
+        Both limits are declared in the result, never hidden.
+        """
+        if not HAS_CAPSTONE:
+            return {"status": "unavailable", "reason": "capstone_not_installed",
+                    "lines": [], "instruction_count": 0}
+        arch, mode, basis = CS_ARCH_X86, CS_MODE_64, "default_x86_64_header_unrecognised"
+        if header[:4] == b"\x7fELF" and len(header) >= 20:
+            machine = int.from_bytes(header[18:20], "little" if header[5] == 1 else "big")
+            if machine == 0x3E:
+                arch, mode, basis = CS_ARCH_X86, CS_MODE_64, "elf_e_machine_x86_64"
+            elif machine == 0x03:
+                arch, mode, basis = CS_ARCH_X86, CS_MODE_32, "elf_e_machine_i386"
+            elif machine == 0xB7:
+                arch, mode, basis = CS_ARCH_ARM64, CS_MODE_ARM, "elf_e_machine_aarch64"
+            else:
+                return {"status": "unsupported", "reason": f"elf_e_machine_0x{machine:x}",
+                        "lines": [], "instruction_count": 0}
+        elif header[:2] == b"MZ" and len(header) >= 0x40:
+            pe_off = int.from_bytes(header[0x3C:0x40], "little")
+            if 0 < pe_off + 6 <= len(header) and header[pe_off:pe_off + 4] == b"PE\0\0":
+                machine = int.from_bytes(header[pe_off + 4:pe_off + 6], "little")
+                if machine == 0x8664:
+                    arch, mode, basis = CS_ARCH_X86, CS_MODE_64, "pe_machine_amd64"
+                elif machine == 0x14C:
+                    arch, mode, basis = CS_ARCH_X86, CS_MODE_32, "pe_machine_i386"
+                elif machine == 0xAA64:
+                    arch, mode, basis = CS_ARCH_ARM64, CS_MODE_ARM, "pe_machine_arm64"
+                else:
+                    return {"status": "unsupported", "reason": f"pe_machine_0x{machine:x}",
+                            "lines": [], "instruction_count": 0}
+        md = Cs(arch, mode)
+        lines, decoded, rets = [], 0, []
+        for insn in md.disasm(data, offset):
+            text = f"{insn.mnemonic} {insn.op_str}".rstrip()
+            lines.append(f"0x{insn.address:x}: {text}")
+            decoded += insn.size
+            if insn.mnemonic.startswith("ret"):
+                rets.append(hex(insn.address))
+        return {
+            "status": "ok",
+            "method": "linear_sweep_from_offset",
+            "architecture_basis": basis,
+            "instruction_count": len(lines),
+            "bytes_decoded": decoded,
+            "bytes_requested": len(data),
+            "complete": decoded == len(data),
+            "ret_offsets": rets,
+            "lines": lines,
+            "limits": ("offset must be an instruction boundary; embedded "
+                       "data decodes as code; no function boundaries or "
+                       "symbols are inferred beyond ret_offsets"),
+        }
+
+    @staticmethod
+    def read_bytes(file_path: str, offset: int, length: int = 64,
+                   disassemble: bool = False) -> Dict[str, Any]:
+        """Reads raw bytes and hex preview; optionally disassembles the window."""
         if length <= 0:
             raise ValueError(f"Length must be positive, got {length}")
         with open_read(file_path) as f:
             file_sz = os.fstat(f.fileno()).st_size
             if offset < 0 or offset >= file_sz:
                 raise ValueError(f"Offset 0x{offset:X} out of range [0, 0x{file_sz:X})")
+            header = f.read(4096)
             f.seek(offset)
             data = f.read(min(length, 65536))
-        return {
+        result = {
             "file": file_path,
             "offset": hex(offset),
             "length": len(data),
             "hex": data.hex(),
             "ascii_preview": "".join(chr(b) if 32 <= b <= 126 else "." for b in data[:128])
         }
+        if disassemble:
+            result["disassembly"] = SurgicalBinaryPatcher._disassemble(data, offset, header)
+        return result
 
     @staticmethod
     def patch_file(

@@ -30,7 +30,7 @@ bintra-mcp = "mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src", ghidra_scripts = "ghidra_scripts"}
-py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "binary_inspector", "bintra_engine", "sensory_cortex", "ghidra_export_store", "ghidra_pcode_vectorizer", "ghidra_headless_runner", "ghidra_live_bridge", "mcp_server", "pe_deep_forensics", "python_intelligence", "python_package_intelligence", "token_telemetry", "gguf_deep_validation", "embedded_data_audit", "binary_patterns"]
+py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "binary_inspector", "bintra_engine", "sensory_cortex", "ghidra_export_store", "ghidra_pcode_vectorizer", "ghidra_headless_runner", "ghidra_live_bridge", "mcp_server", "pe_deep_forensics", "python_intelligence", "python_package_intelligence", "token_telemetry", "gguf_deep_validation", "embedded_data_audit", "binary_patterns", "model_ir"]
 
 [tool.setuptools.packages.find]
 where = ["src", "."]

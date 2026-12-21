@@ -52,6 +52,7 @@ def run_binary_engine(argv: List[str]) -> None:
                         required=True, help="Path to executable binary (canonical: --file)")
     dump_p.add_argument("--offset", required=True, type=lambda x: int(x, 0), help="File offset (e.g. 0x4e0778)")
     dump_p.add_argument("--length", default=64, type=int, help="Length in bytes (default 64)")
+    dump_p.add_argument("--disassemble", action="store_true", help="Also return linear-sweep assembly text for the window")
 
     match_p = subparsers.add_parser("match", help="Match functions across architectures semantically")
     match_p.add_argument("--func1", required=True, help="First function bytecode hex")
@@ -83,7 +84,7 @@ def run_binary_engine(argv: List[str]) -> None:
             print(render(("patch-binary" if args.command == "patch" else args.command), {"error": "Must provide either --hex or --file for deobfuscation."}))
             sys.exit(1)
     elif args.command == "dump":
-        res = SurgicalBinaryPatcher.read_bytes(args.file, args.offset, args.length)
+        res = SurgicalBinaryPatcher.read_bytes(args.file, args.offset, args.length, disassemble=args.disassemble)
     elif args.command == "match":
         res = SemanticFunctionMatcher.match_functions(args.func1, args.func2)
     elif args.command == "patch":

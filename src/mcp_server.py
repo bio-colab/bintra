@@ -932,6 +932,11 @@ class BintraMcpServer(
             elif args.get("compact") or args.get("max_list_items") or os.getenv("BINTRA_COMPACT_OUTPUT") == "1":
                 mode = "compact"
             result_data = contract.report(tool_name, raw_result_data, result_data, mode)
+        if os.environ.get("BINTRA_MODEL_IR") == "1" and isinstance(result_data, dict):
+            # Model-facing internal language: numeric status codes, no
+            # human prose. Evidence values survive; narration does not.
+            from model_ir import envelope as _ir_envelope
+            result_data = _ir_envelope(result_data)
         serialized_text = contract.serialize(result_data, pretty_print)
         if (tool_name in {"bintra_deobfuscate_binary", "bintra_inspect_binary", "bintra_scan_hybrid",
                           "bintra_binary_diff", "bintra_sensory_audit", "bintra_triage_binary"}

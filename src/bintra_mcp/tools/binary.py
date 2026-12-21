@@ -71,7 +71,7 @@ class BinaryToolsMixin:
         path = args["file_path"]
         offset = int(str(args["offset"]), 0)
         length = int(args.get("length", 64))
-        return SurgicalBinaryPatcher.read_bytes(path, offset, length)
+        return SurgicalBinaryPatcher.read_bytes(path, offset, length, disassemble=bool(args.get("disassemble", False)))
 
     def _tool_match_functions(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_match_functions"""

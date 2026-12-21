@@ -19,6 +19,7 @@ class TestDiagnosticContracts(unittest.TestCase):
             ctx.enter_context(ExecutionGuard.scoped_session(target_binary_path=sys.executable))
             for obj, key, result in [
                 (cs.WindowsOSProfiler, 'profile', {'kernel': {'build_number': 123}, 'process_wow64': wow}),
+                (cs.WindowsOSProfiler, 'get_resources', {'memory': {'pressure': 'low'}}),
                 (cs.WindowsDependencyResolver, 'audit_dependencies', {'missing_dlls_count': 0}),
                 (cs.WindowsDeviceInspector, 'audit', {}),
                 (cs.WindowsSecurityInspector, 'audit', {}),

@@ -15,6 +15,8 @@ Capabilities:
 """
 
 import math
+import hashlib
+from collections import Counter
 import os
 import json
 from typing import Dict, Any, List, Tuple, Optional, Set, Union
@@ -46,7 +48,7 @@ OPCODE_MAP: Dict[str, str] = {
     # Integer Arithmetic
     "INT_ADD": "ALU_ARITH", "INT_SUB": "ALU_ARITH", "INT_CARRY": "ALU_ARITH",
     "INT_SCARRY": "ALU_ARITH", "INT_SBORROW": "ALU_ARITH", "INT_2COMP": "ALU_ARITH",
-    "INT_NEGATE": "ALU_ARITH", "INT_MULT": "ALU_ARITH", "INT_DIV": "ALU_ARITH",
+    "INT_NEGATE": "ALU_LOGIC", "INT_MULT": "ALU_ARITH", "INT_DIV": "ALU_ARITH",
     "INT_SDIV": "ALU_ARITH", "INT_REM": "ALU_ARITH", "INT_SREM": "ALU_ARITH",
     # Floating Point Arithmetic
     "FLOAT_ADD": "ALU_ARITH", "FLOAT_SUB": "ALU_ARITH", "FLOAT_MULT": "ALU_ARITH",
@@ -254,7 +256,7 @@ class PcodeVectorizer:
 
 class PcodeFunctionMatcher:
     """
-    Evaluates semantic behavioral equivalence between two P-code routines.
+    Scores P-code distributions and identifies structural match candidates.
     Achieves architecture-invariant matching across x86, x64, ARM, and ARM64.
     """
 
@@ -268,33 +270,38 @@ class PcodeFunctionMatcher:
         v2: Any
     ) -> Dict[str, Any]:
         """Matches either vector dictionaries, numeric arrays, or pcode op sequences."""
-        if isinstance(v1, dict) and "vector" in v1:
-            arr1 = np.array(v1["vector"], dtype=np.float32)
-            arr2 = np.array(v2["vector"], dtype=np.float32) if (isinstance(v2, dict) and "vector" in v2) else np.array(v2, dtype=np.float32)
-            n1 = float(np.linalg.norm(arr1))
-            n2 = float(np.linalg.norm(arr2))
-            cos = float(np.dot(arr1, arr2) / (n1 * n2)) if (n1 > 1e-12 and n2 > 1e-12) else 0.0
-            cos = max(-1.0, min(1.0, cos))
-            return {
-                "similarity": round(cos, 4),
-                "is_match": cos >= cls.MATCH_THRESHOLD,
-                "confidence": "HIGH" if cos >= cls.HIGH_CONFIDENCE_THRESHOLD else ("MEDIUM" if cos >= cls.MATCH_THRESHOLD else "NO_MATCH")
-            }
-        elif isinstance(v1, list) and v1 and isinstance(v1[0], dict) and "opcode" in v1[0]:
+        if isinstance(v1, list) and v1 and isinstance(v1[0], dict):
             return cls.match(v1, v2)
-        elif isinstance(v1, (list, np.ndarray)):
-            arr1 = np.array(v1, dtype=np.float32)
-            arr2 = np.array(v2, dtype=np.float32)
-            n1 = float(np.linalg.norm(arr1))
-            n2 = float(np.linalg.norm(arr2))
-            cos = float(np.dot(arr1, arr2) / (n1 * n2)) if (n1 > 1e-12 and n2 > 1e-12) else 0.0
-            cos = max(-1.0, min(1.0, cos))
-            return {
-                "similarity": round(cos, 4),
-                "is_match": cos >= cls.MATCH_THRESHOLD,
-                "confidence": "HIGH" if cos >= cls.HIGH_CONFIDENCE_THRESHOLD else ("MEDIUM" if cos >= cls.MATCH_THRESHOLD else "NO_MATCH")
-            }
-        return cls.match(v1, v2)
+        a, b = (np.asarray(v["vector"] if isinstance(v, dict) else v).reshape(1, -1)
+                for v in (v1, v2))
+        cos = float(cls.match_batch(a, b)[0, 0])
+        return {"similarity": round(cos, 4), "is_match": cos >= cls.MATCH_THRESHOLD,
+                "confidence": "HIGH" if cos >= cls.HIGH_CONFIDENCE_THRESHOLD else
+                              ("MEDIUM" if cos >= cls.MATCH_THRESHOLD else "NO_MATCH")}
+
+    @staticmethod
+    def _signature(ops):
+        # Preserve exact opcodes, operand order, constants and local def-use links.
+        # External register names may differ across architectures.
+        names = {}
+
+        def operand(x):
+            if isinstance(x, dict):
+                return json.dumps(x, sort_keys=True)
+            if isinstance(x, str) and x.isidentifier():
+                return names.setdefault(x, len(names))
+            return (type(x).__name__, str(x))
+
+        signature = []
+        for op in ops:
+            code = op.get("opcode", "").upper()
+            inputs = op.get("inputs", [])
+            args = tuple("relocated" if code == "CBRANCH" and i == 0 and
+                         isinstance(x, str) and x.startswith("0x") else operand(x)
+                         for i, x in enumerate(inputs))
+            signature.append((code, args, operand(op.get("output"))))
+        # Keep the search index bounded per function, including long streams.
+        return hashlib.sha256(json.dumps(signature, separators=(",", ":")).encode()).digest()
 
     @classmethod
     def match(
@@ -308,14 +315,8 @@ class PcodeFunctionMatcher:
         v_a = np.array(res_a["vector"], dtype=np.float32)
         v_b = np.array(res_b["vector"], dtype=np.float32)
 
-        norm_a = float(np.linalg.norm(v_a))
-        norm_b = float(np.linalg.norm(v_b))
-
-        if norm_a < 1e-12 or norm_b < 1e-12:
-            cosine = 0.0
-        else:
-            cosine = float(np.dot(v_a, v_b) / (norm_a * norm_b))
-        cosine = max(-1.0, min(1.0, cosine))
+        cosine = float(cls.match_batch(v_a[None, :], v_b[None, :])[0, 0])
+        same_structure = cls._signature(pcode_a) == cls._signature(pcode_b)
 
         ops_a = res_a["op_count"]
         ops_b = res_b["op_count"]
@@ -336,8 +337,11 @@ class PcodeFunctionMatcher:
                 "functions represent different structural scales and cannot be considered equivalent."
             )
         else:
-            is_match = cosine >= cls.MATCH_THRESHOLD
-            if is_match:
+            is_match = cosine >= cls.MATCH_THRESHOLD and same_structure
+            if cosine >= cls.MATCH_THRESHOLD and not same_structure:
+                confidence = "STRUCTURAL_MISMATCH"
+                interpretation = "Similar feature distributions with different instructions or operands."
+            elif is_match:
                 confidence = "HIGH" if cosine >= cls.HIGH_CONFIDENCE_THRESHOLD else "MODERATE"
                 interpretation = "High statistical correlation in P-code operation distribution and transition topology."
             elif cosine >= 0.80:
@@ -350,6 +354,8 @@ class PcodeFunctionMatcher:
         return {
             "pcode_cosine_similarity": round(cosine, 5),
             "is_semantic_match": is_match,
+            "match_basis": "pcode_structural_candidate",
+            "behavioral_equivalence_established": False,
             "confidence": confidence,
             "function_a_telemetry": {
                 "ops": res_a["op_count"],
@@ -372,9 +378,16 @@ class PcodeFunctionMatcher:
     @classmethod
     def match_batch(cls, vecs_a: np.ndarray, vecs_b: np.ndarray) -> np.ndarray:
         """Vectorized N x M cosine similarity matrix for P-code embeddings."""
-        if vecs_a.size == 0 or vecs_b.size == 0:
-            return np.zeros((vecs_a.shape[0], vecs_b.shape[0]), dtype=np.float32)
-        return np.clip(vecs_a @ vecs_b.T, -1.0, 1.0)
+        def unit(rows):
+            rows = np.asarray(rows, dtype=np.float64)
+            if rows.ndim != 2 or not np.isfinite(rows).all():
+                raise ValueError("Expected finite matrix")
+            scale = np.abs(rows).max(axis=1, keepdims=True, initial=0)
+            scaled = rows / np.where(scale == 0, 1, scale)
+            norm = np.linalg.norm(scaled, axis=1, keepdims=True)
+            return scaled / np.where(norm == 0, 1, norm)
+
+        return np.clip(unit(vecs_a) @ unit(vecs_b).T, -1.0, 1.0)
 
 
 class PcodeSimilarityIndex:
@@ -403,6 +416,7 @@ class PcodeSimilarityIndex:
         self._entry_points: List[str] = []
         self._op_counts: List[int] = []
         self._vectors: List[np.ndarray] = []
+        self._signatures = []
         self.skipped_functions = 0
 
     @staticmethod
@@ -430,6 +444,7 @@ class PcodeSimilarityIndex:
         self._names.append(str(fn.get("name") or f"sub_{fn.get('entry_point', len(self._names))}"))
         self._entry_points.append(str(fn.get("entry_point") or ""))
         self._op_counts.append(int(vec_res.get("op_count", len(ops))))
+        self._signatures.append(PcodeFunctionMatcher._signature(ops))
         self._vectors.append(vec)
         return True
 
@@ -475,16 +490,20 @@ class PcodeSimilarityIndex:
 
         threshold = float(max(-1.0, min(1.0, threshold)))
         matches: List[Dict[str, Any]] = []
+        signature = PcodeFunctionMatcher._signature(reference_ops)
         for idx in order[: max(0, int(limit))]:
             sim = float(sims[int(idx)])
             if sim < threshold:
                 break
+            compatible = signature == self._signatures[int(idx)]
             matches.append({
                 "function_name": self._names[int(idx)],
                 "entry_point": self._entry_points[int(idx)],
                 "pcode_cosine_similarity": round(sim, 4),
-                "is_semantic_match": sim >= PcodeFunctionMatcher.MATCH_THRESHOLD,
-                "confidence": (
+                "is_semantic_match": compatible and sim >= PcodeFunctionMatcher.MATCH_THRESHOLD,
+                "match_basis": "pcode_structural_candidate",
+                "behavioral_equivalence_established": False,
+                "confidence": "STRUCTURAL_MISMATCH" if not compatible else (
                     "HIGH" if sim >= PcodeFunctionMatcher.HIGH_CONFIDENCE_THRESHOLD
                     else ("MEDIUM" if sim >= PcodeFunctionMatcher.MATCH_THRESHOLD else "LOW")
                 ),
@@ -555,33 +574,54 @@ class ControlFlowGraphAnalyzer:
         color: Dict[int, int] = {b_id: 0 for b_id in all_block_ids}
         back_edges: List[Tuple[int, int]] = []
 
-        def dfs(u: int):
-            color[u] = 1
-            for v in adj.get(u, []):
-                if v in color:
-                    if color[v] == 1:
-                        back_edges.append((u, v))
-                    elif color[v] == 0:
-                        dfs(v)
-            color[u] = 2
+        for root in [entry_id] + all_block_ids:
+            if root not in color or color[root]:
+                continue
+            color[root] = 1
+            stack = [(root, iter(adj[root]))]
+            while stack:
+                u, children = stack[-1]
+                v = next(children, None)
+                if v is None:
+                    color[u] = 2
+                    stack.pop()
+                elif color.get(v) == 1:
+                    back_edges.append((u, v))
+                elif color.get(v) == 0:
+                    color[v] = 1
+                    stack.append((v, iter(adj[v])))
 
-        if entry_id is not None and entry_id in color:
-            dfs(entry_id)
-        for b_id in all_block_ids:
-            if color[b_id] == 0:
-                dfs(b_id)
+        # Weak components must ignore direction, unlike DFS back edges.
+        neighbors = {u: set() for u in adj}
+        indegree = Counter()
+        for u, children in adj.items():
+            for v in children:
+                if v in adj:
+                    neighbors[u].add(v)
+                    neighbors[v].add(u)
+                    indegree[v] += 1
+        remaining = set(adj)
+        components = 0
+        while remaining:
+            components += 1
+            todo = [remaining.pop()]
+            while todo:
+                for v in neighbors[todo.pop()]:
+                    if v in remaining:
+                        remaining.remove(v)
+                        todo.append(v)
 
         # -------------------------------------------------------------
         # Dispatcher Identification with Evidence-Based Dynamic Confidence
         # -------------------------------------------------------------
-        back_edge_targets = [tgt for src, tgt in back_edges]
+        back_edge_targets = Counter(tgt for src, tgt in back_edges)
         dispatcher_blocks = []
 
         for b in basic_blocks:
             b_id = b.get("id", 0)
             in_deg = b.get("in_degree", len(b.get("predecessors", [])))
             out_deg = b.get("out_degree", len(b.get("successors", [])))
-            incoming_loops = back_edge_targets.count(b_id)
+            incoming_loops = back_edge_targets[b_id]
 
             if incoming_loops >= 2 and out_deg >= 2:
                 # Dynamic confidence based on loop convergence and fan-out
@@ -595,14 +635,17 @@ class ControlFlowGraphAnalyzer:
                     "confidence": round(conf, 2)
                 })
 
-        cyclomatic = max(1, edges - n + 2)
+        cyclomatic = sum(indegree.values()) - n + 2 * components
         has_cff = len(dispatcher_blocks) > 0
-        topology = "FLATTENED_DISPATCHER" if has_cff else ("CYCLIC_LOOP" if len(back_edges) > 0 else "ACYCLIC_TREE")
+        tree = components == 1 and max(indegree.values(), default=0) <= 1
+        topology = ("FLATTENED_DISPATCHER" if has_cff else "CYCLIC_LOOP" if back_edges
+                    else "ACYCLIC_TREE" if tree else "DAG")
 
         return {
             "block_count": n,
             "edge_count": edges,
             "cyclomatic_complexity": cyclomatic,
+            "weak_components": components,
             "has_cff_backbone": has_cff,
             "dispatcher_blocks": dispatcher_blocks,
             "back_edges_count": len(back_edges),
@@ -627,10 +670,10 @@ class PcodeSSAAnalyzer:
     def analyze_ssa_invariants(
         cls,
         pcode_ops: List[Dict[str, Any]],
-        basic_blocks: Optional[List[Dict[str, Any]]] = None
+        basic_blocks: Optional[List[Dict[str, Any]]] = None, *, allow_local=False
     ) -> Dict[str, Any]:
         # Mathematical invariance proof requires CFG topology to verify dead branch reachability.
-        if not basic_blocks:
+        if not basic_blocks and not allow_local:
             return {
                 "total_pcode_ops": len(pcode_ops),
                 "evidence_dossiers_count": 0,
@@ -641,60 +684,41 @@ class PcodeSSAAnalyzer:
 
         evidence_dossiers = []
         dead_op_indices = set()
-        block_map = {b.get("id", idx): b for idx, b in enumerate(basic_blocks)}
+        block_map = {b.get("id", idx): b for idx, b in enumerate(basic_blocks or [])}
 
-        def _get_varnode_key(vn: Any) -> str:
-            if isinstance(vn, dict):
-                k = vn.get("kind", "")
-                size = vn.get("size", 4)
-                if k == "register":
-                    # Full SSA Identity: Must account for address + seq (def_id)
-                    def_id = vn.get("def_id")
-                    def_seq = vn.get("def_seq")
-                    def_addr = vn.get("def_addr")
-                    is_input = vn.get("is_input", False)
-                    if def_id:
-                        ver = f"def_{def_id}"
-                    elif def_addr and def_seq is not None:
-                        ver = f"def_{def_addr}:{def_seq}"
-                    elif def_seq is not None:
-                        ver = f"def_{def_seq}"
-                    else:
-                        ver = "input" if is_input else "untracked"
-                    return f"reg:{vn.get('name', '').upper()}:{size}:{ver}"
-                elif k == "unique":
-                    def_id = vn.get("def_id")
-                    def_seq = vn.get("def_seq")
-                    uid = vn.get("unique_id", vn.get("offset", ""))
-                    ver = f"def_{def_id}" if def_id else (f"def_{def_seq}" if def_seq is not None else "uid")
-                    return f"u:{uid}:{size}:{ver}"
-                elif k == "constant":
-                    return f"const:{vn.get('const_val', 0)}:{size}"
-                elif k == "ram":
-                    return f"ram:{vn.get('offset', '')}:{size}"
-                return vn.get("repr", str(vn))
-            return str(vn)
+        def storage(v):
+            if isinstance(v, str) and v:
+                return ("text", v)
+            if not isinstance(v, dict):
+                return None
+            kind = v.get("kind")
+            if kind == "register":
+                name = str(v.get("name") or "").upper()
+            elif kind == "unique":
+                name = v.get("unique_id", v.get("offset"))
+            else:
+                return None
+            if name is None or name == "":
+                return None
+            return (kind, name, v.get("size", 4))
 
-        def _is_same_varnode(vn1: Any, vn2: Any) -> bool:
-            k1 = _get_varnode_key(vn1)
-            k2 = _get_varnode_key(vn2)
-            if not k1 or not k2 or k1.startswith("const:"):
-                return False
-            if isinstance(vn1, dict) and isinstance(vn2, dict):
-                d1 = vn1.get("def_id") or vn1.get("def_seq")
-                d2 = vn2.get("def_id") or vn2.get("def_seq")
-                if d1 is not None and d2 is not None and d1 != d2:
-                    return False
-            return k1 == k2
+        def _get_varnode_key(v):
+            version = tuple(v.get(k) for k in ("def_id", "def_addr", "def_seq", "is_input")) if isinstance(v, dict) else ()
+            return storage(v), version
+
+        def _is_same_varnode(a, b):
+            return storage(a) is not None and _get_varnode_key(a) == _get_varnode_key(b)
 
         for i, op in enumerate(pcode_ops):
             opcode = op.get("opcode", "").upper()
             inputs = op.get("inputs", [])
             output = op.get("output")
 
-            if opcode in ("INT_XOR", "BOOL_XOR", "INT_SUB") and len(inputs) >= 2:
+            if opcode in ("INT_XOR", "BOOL_XOR", "INT_SUB") and len(inputs) == 2:
                 if _is_same_varnode(inputs[0], inputs[1]):
-                    out_key = _get_varnode_key(output) if output else None
+                    out_key = storage(output)
+                    if out_key is None:
+                        continue
                     out_seq = op.get("seq", i)
                     out_addr = op.get("address", "")
                     out_id = op.get("op_id", f"{out_addr}:{out_seq}" if out_addr else str(out_seq))
@@ -704,64 +728,79 @@ class PcodeSSAAnalyzer:
                         u_opcode = user_op.get("opcode", "").upper()
                         u_inputs = user_op.get("inputs", [])
 
-                        if u_opcode == "CBRANCH" and len(u_inputs) >= 2:
-                            cond_vn = u_inputs[1]
-                            cond_key = _get_varnode_key(cond_vn)
-
-                            is_def_match = False
-                            if isinstance(cond_vn, dict):
-                                cond_def_id = cond_vn.get("def_id")
-                                cond_def_addr = cond_vn.get("def_addr")
-                                cond_def_seq = cond_vn.get("def_seq")
-
-                                if cond_def_id and out_id:
-                                    is_def_match = (cond_def_id == out_id)
-                                elif cond_def_addr and out_addr and cond_def_addr != out_addr:
-                                    # Different instruction address - strictly NOT a match!
+                        if op.get("block_id") is not None and op["block_id"] != user_op.get("block_id"):
+                            break
+                        if storage(user_op.get("output")) == out_key:
+                            break
+                        if u_opcode in {"BRANCH", "BRANCHIND", "CALL", "CALLIND", "RETURN"}:
+                            break
+                        if u_opcode == "CBRANCH" and len(u_inputs) != 2:
+                            break
+                        if u_opcode == "CBRANCH":
+                            cond = u_inputs[1]
+                            if storage(cond) != out_key:
+                                break
+                            is_def_match = True
+                            if isinstance(cond, dict):
+                                for field, expected in (("def_id", out_id), ("def_seq", out_seq),
+                                                        ("def_addr", out_addr)):
+                                    if cond.get(field) is not None and cond[field] != expected:
+                                        is_def_match = False
+                                if cond.get("is_input"):
                                     is_def_match = False
-                                elif cond_def_addr and out_addr:
-                                    is_def_match = (cond_def_addr == out_addr and cond_def_seq == out_seq)
-                                elif cond_def_seq is not None:
-                                    is_def_match = (cond_def_seq == out_seq)
-                                elif out_key and cond_key == out_key:
-                                    is_def_match = True
-                            elif out_key and cond_key == out_key:
-                                is_def_match = True
-
-                            if is_def_match:
-                                cbranch_block_id = user_op.get("block_id", -1)
-                                target_block_id = None
-                                target_addr = None
-
-                                if cbranch_block_id in block_map:
-                                    blk = block_map[cbranch_block_id]
-                                    target_block_id = blk.get("true_out")
-                                    if target_block_id in block_map:
-                                        target_addr = block_map[target_block_id].get("start")
-
-                                if target_block_id is None or target_addr is None:
-                                    continue
-
+                            if not is_def_match:
+                                break
+                            if not basic_blocks and allow_local:
+                                if op.get("block_id") != user_op.get("block_id"):
+                                    break
                                 evidence_dossiers.append({
-                                    "finding_type": "PROVEN_OPAQUE_PREDICATE",
                                     "predicate_type": "ALGEBRAIC_ZERO_CBRANCH_OPAQUE",
-                                    "generator_seq": out_seq,
-                                    "generator_address": out_addr,
-                                    "generator_opcode": opcode,
-                                    "cbranch_seq": user_op.get("seq", j),
-                                    "cbranch_address": user_op.get("address"),
-                                    "algebraic_proof": (
-                                        f"{opcode}({_get_varnode_key(inputs[0])}, {_get_varnode_key(inputs[1])}) "
-                                        f"determines condition=0 in SSA. CBRANCH is NEVER taken."
-                                    ),
-                                    "dead_block_id": target_block_id,
-                                    "dead_block_address": target_addr,
-                                    "confidence": 0.98,
-                                    "severity": "HIGH",
-                                    "remediation_proposal": "Replace CBRANCH with unconditional jump to fallthrough block."
+                                    "generator_index": i, "cbranch_index": j,
+                                    "guaranteed_condition": "ALWAYS_EVALUATES_TO_ZERO",
+                                    "scope": "local_condition_only"
                                 })
                                 dead_op_indices.add(j)
                                 break
+
+                            cbranch_block_id = user_op.get("block_id", -1)
+                            target_block_id = None
+                            target_addr = None
+
+                            if cbranch_block_id in block_map:
+                                blk = block_map[cbranch_block_id]
+                                target_block_id = blk.get("true_out")
+                                if target_block_id in block_map:
+                                    target_addr = block_map[target_block_id].get("start")
+
+                            if target_block_id is None or target_addr is None:
+                                break
+                            dest = u_inputs[0]
+                            if isinstance(dest, dict) and dest.get("kind") == "ram":
+                                if str(dest.get("offset")).lower() != str(target_addr).lower():
+                                    break
+
+                            evidence_dossiers.append({
+                                "finding_type": "PROVEN_OPAQUE_PREDICATE",
+                                "predicate_type": "ALGEBRAIC_ZERO_CBRANCH_OPAQUE",
+                                "generator_seq": out_seq,
+                                "generator_address": out_addr,
+                                "generator_opcode": opcode,
+                                "cbranch_seq": user_op.get("seq", j),
+                                "cbranch_address": user_op.get("address"),
+                                "algebraic_proof": (
+                                    f"{opcode}({_get_varnode_key(inputs[0])}, {_get_varnode_key(inputs[1])}) "
+                                    f"determines condition=0 in SSA. CBRANCH is NEVER taken."
+                                ),
+                                "scope": "untaken_edge_only",
+                                "block_unreachable_established": False,
+                                "dead_block_id": target_block_id,
+                                "dead_block_address": target_addr,
+                                "confidence": 0.98,
+                                "severity": "HIGH",
+                                "remediation_proposal": "Replace CBRANCH with unconditional jump to fallthrough block."
+                            })
+                            dead_op_indices.add(j)
+                            break
 
         return {
             "total_pcode_ops": len(pcode_ops),
@@ -788,50 +827,12 @@ class PcodeDeobfuscator:
         pcode_ops: List[Dict[str, Any]],
         basic_blocks: Optional[List[Dict[str, Any]]] = None
     ) -> Dict[str, Any]:
-        ssa_res = PcodeSSAAnalyzer.analyze_ssa_invariants(pcode_ops, basic_blocks)
-        if ssa_res["is_obfuscated"]:
-            return {
-                "total_pcode_ops": ssa_res["total_pcode_ops"],
-                "opaque_predicates_count": ssa_res["evidence_dossiers_count"],
-                "detected_predicates": ssa_res["evidence_dossiers"],
-                "prunable_operations": ssa_res["prunable_operations"],
-                "is_obfuscated": True
-            }
-
-        detected_predicates = []
-        dead_op_indices: Set[int] = set()
-
-        for i, op in enumerate(pcode_ops):
-            op_name = op.get("opcode", "").upper()
-            inputs = op.get("inputs", [])
-
-            if op_name in ("INT_XOR", "BOOL_XOR") and len(inputs) >= 2:
-                in0 = str(inputs[0].get("repr", inputs[0]) if isinstance(inputs[0], dict) else inputs[0])
-                in1 = str(inputs[1].get("repr", inputs[1]) if isinstance(inputs[1], dict) else inputs[1])
-                if in0 == in1:
-                    target_out = str(op.get("output", {}).get("repr", op.get("output", "")) if isinstance(op.get("output"), dict) else op.get("output", ""))
-                    for j in range(i + 1, min(i + 6, len(pcode_ops))):
-                        next_op = pcode_ops[j]
-                        if next_op.get("opcode", "").upper() == "CBRANCH":
-                            cbranch_inputs = [str(x.get("repr", x) if isinstance(x, dict) else x) for x in next_op.get("inputs", [])]
-                            if target_out and any(target_out in inp for inp in cbranch_inputs):
-                                detected_predicates.append({
-                                    "xor_op_index": i,
-                                    "cbranch_index": j,
-                                    "zeroed_varnode": in0,
-                                    "predicate_type": "ALGEBRAIC_ZERO_CBRANCH_OPAQUE",
-                                    "guaranteed_condition": "ALWAYS_EVALUATES_TO_ZERO",
-                                    "simplification": "Turn CBRANCH into direct BRANCH or NOP fallthrough"
-                                })
-                                dead_op_indices.add(j)
-
-        return {
-            "total_pcode_ops": len(pcode_ops),
-            "opaque_predicates_count": len(detected_predicates),
-            "detected_predicates": detected_predicates,
-            "prunable_operations": sorted(list(dead_op_indices)),
-            "is_obfuscated": len(detected_predicates) > 0
-        }
+        result = PcodeSSAAnalyzer.analyze_ssa_invariants(pcode_ops, basic_blocks, allow_local=True)
+        return {"total_pcode_ops": result["total_pcode_ops"],
+                "opaque_predicates_count": result["evidence_dossiers_count"],
+                "detected_predicates": result["evidence_dossiers"],
+                "prunable_operations": result["prunable_operations"],
+                "is_obfuscated": result["is_obfuscated"]}
 
     @classmethod
     def analyze_function(

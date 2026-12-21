@@ -16,6 +16,10 @@ def cmd_hw_audit(cmd: str) -> None:
     parser.add_argument("command")
     parser.add_argument("--problems-only", action="store_true", help="Filter for devices with non-zero problem codes")
     parser.add_argument("--class-filter", default=None, help="Filter PnP devices by Setup class (e.g. MEDIA, Display, USB)")
+    parser.add_argument("--assess-evidence", action="store_true", help="Assess existing observations without extra collection")
+    parser.add_argument("--battery", action="store_true", help="Collect battery capacity via powercfg")
+    parser.add_argument("--timeline", action="store_true", help="Include ordered event rows in JSON (default window 30 days)")
+    parser.add_argument("--history-days", type=int, help="Power, USB and Wi-Fi history (1..3650 days, 0 for retained logs)")
     parser.add_argument("--storage", action="store_true", help="Include physical storage drives and volume partition inspection")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args()
@@ -39,8 +43,11 @@ def cmd_hw_audit(cmd: str) -> None:
     else:
         report = NativeDeviceInspector.audit_hardware_health()
 
-    if args.storage:
-        report["storage_devices"] = NativeDeviceInspector.audit_storage_devices()
+    from windows_intelligence.system_introspection.native_evidence import enrich_hardware
+    if args.history_days is not None and not 0 <= args.history_days <= 3650:
+        parser.error("--history-days must be 0..3650")
+    enrich_hardware(report, storage=args.storage, battery=args.battery, history_days=args.history_days,
+                    timeline=args.timeline, assess_evidence=args.assess_evidence)
 
     if args.format == "md":
         print_intro(cmd, report)
@@ -63,7 +70,22 @@ def cmd_hw_audit(cmd: str) -> None:
                 lines.append("\n## Faulting Devices (CM_PROB_*):")
                 for p in report["problem_devices"]:
                     lines.append(f"- **{p.get('name', 'Unknown')}**: `{p.get('problem_name', 'Unknown')}` (Service: `{p.get('service')}`)")
-            if "storage_devices" in report and report["storage_devices"].get("status") == "success":
+            if "assessment" in report:
+                assessment = report["assessment"]
+                for name, rating in assessment["source_reliability"].items():
+                    lines.append(f"- {name} - {rating['grade']} ({rating['basis']})")
+                for key, claim in assessment["claims"].items():
+                    lines.append(f"- {key} - {claim['information_credibility']} ({claim['basis']})")
+                lines.append(f"- Gaps - {', '.join(assessment['gaps'])}")
+            for key in ("storage_devices", "battery", "history"):
+                if key in report:
+                    lines.append(f"- {key} - {report[key]['status']}")
+            for cell in report.get("battery", {}).get("batteries", []):
+                lines.append(f"- Capacity (%) - {cell['health_pct']}")
+            for key, src in report.get("history", {}).get("sources", {}).items():
+                summary = src.get("counts", {}) if key != "registry" else {"instances": src.get("instances")}
+                lines.append(f"- {key} - {src['status']} {summary}")
+            if "storage_devices" in report:
                 st = report["storage_devices"]
                 lines.append("\n## Physical Storage Drives:")
                 for d in st.get("physical_drives", []):
@@ -285,7 +307,9 @@ def cmd_hw_dissect(cmd: str) -> None:
 
 def cmd_net_conns(cmd: str) -> None:
     """bintra net-conns"""
-    parser = argparse.ArgumentParser(prog="bintra net-conns", description="Audit active TCP network connections via Win32 extended TCP table.")
+    parser = argparse.ArgumentParser(prog="bintra net-conns", description="Audit TCP and optional UDP endpoints.")
+    parser.add_argument("--udp", action="store_true", help="Include UDP endpoints from netstat")
+    parser.add_argument("--local-port", type=int, help="Local TCP or UDP port (1..65535)")
     parser.add_argument("command")
     parser.add_argument("--pid", type=int, default=None, help="Filter by owning process PID")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
@@ -300,7 +324,12 @@ def cmd_net_conns(cmd: str) -> None:
         access_mode="QUERY",
     )
     from windows_intelligence import NetworkHardwareInspector
-    report = NetworkHardwareInspector.audit_tcp_connections(pid=args.pid)
+    if args.local_port is not None and not 1 <= args.local_port <= 65535:
+        parser.error("--local-port must be 1..65535")
+    report = NetworkHardwareInspector.audit_tcp_connections(pid=args.pid, local_port_filter=args.local_port)
+    if args.udp:
+        from windows_intelligence.system_introspection.native_evidence import add_udp
+        add_udp(report, args.pid, args.local_port)
     if args.format == "md":
         print_intro(cmd, report)
         lines = [
@@ -314,6 +343,10 @@ def cmd_net_conns(cmd: str) -> None:
         ]
         for c in report.get("connections", []):
             lines.append(f"| {c.get('pid')} | `{c.get('local_address')}` | `{c.get('remote_address')}` | {c.get('state')} |")
+        if "udp" in report:
+            lines.append(f"\n## UDP - {report['udp']['status']}")
+            for row in report["udp"].get("endpoints", []):
+                lines.append(f"- PID {row['pid']} {row['local_address']}")
         print("\n".join(lines))
     else:
         print(render(cmd, report, indent=2, ensure_ascii=False))

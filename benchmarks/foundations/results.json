@@ -1,0 +1,1028 @@
+{
+  "seed": 20261221,
+  "python": "3.12.0",
+  "numpy": "2.4.6",
+  "scipy": "1.18.0",
+  "groups": {
+    "int32.affine": {
+      "checks": 524288,
+      "failed": 0
+    },
+    "int32.invalid_or_unsupported": {
+      "checks": 253,
+      "failed": 0
+    },
+    "logic.class": {
+      "checks": 8,
+      "failed": 1,
+      "first": {
+        "case": "INT_NEGATE",
+        "expected": "ALU_LOGIC",
+        "got": "{'ALU_ARITH': 1, 'ALU_LOGIC': 0, 'BIT_SHIFT': 0, 'COMPARE': 0, 'CONTROL_BRANCH_COND': 0, 'CONTROL_BRANCH_UNCOND': 0, 'CONTROL_CALL': 0, 'CONTROL_RETURN': 0, 'MEMORY_LOAD': 0, 'MEMORY_STORE': 0, 'SUBPIECE_CAST': 0, 'SSA_PHI': 0}"
+      }
+    },
+    "logic.same": {
+      "checks": 256,
+      "failed": 0
+    },
+    "logic.different": {
+      "checks": 256,
+      "failed": 0
+    },
+    "logic.version": {
+      "checks": 256,
+      "failed": 256,
+      "first": {
+        "case": "('INT_XOR', 't0')",
+        "expected": "False",
+        "got": "True"
+      }
+    },
+    "logic.prefix": {
+      "checks": 256,
+      "failed": 256,
+      "first": {
+        "case": "('INT_XOR', 't0')",
+        "expected": "False",
+        "got": "True"
+      }
+    },
+    "logic.destination": {
+      "checks": 256,
+      "failed": 256,
+      "first": {
+        "case": "('INT_XOR', 't0')",
+        "expected": "False",
+        "got": "True"
+      }
+    },
+    "logic.overwritten": {
+      "checks": 256,
+      "failed": 256,
+      "first": {
+        "case": "('INT_XOR', 't0')",
+        "expected": "False",
+        "got": "True"
+      }
+    },
+    "logic.other_def": {
+      "checks": 256,
+      "failed": 256,
+      "first": {
+        "case": "('INT_XOR', 't0')",
+        "expected": "False",
+        "got": "True"
+      }
+    },
+    "graph.cycle": {
+      "checks": 2500,
+      "failed": 0
+    },
+    "graph.edges": {
+      "checks": 2500,
+      "failed": 0
+    },
+    "graph.depth.100": {
+      "checks": 1,
+      "failed": 0
+    },
+    "graph.depth.500": {
+      "checks": 1,
+      "failed": 0
+    },
+    "graph.depth.1000": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "1000",
+        "expected": "0",
+        "got": "RecursionError"
+      }
+    },
+    "graph.depth.2000": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "2000",
+        "expected": "0",
+        "got": "RecursionError"
+      }
+    },
+    "graph.depth.5000": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "5000",
+        "expected": "0",
+        "got": "RecursionError"
+      }
+    },
+    "graph.depth.10000": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "10000",
+        "expected": "0",
+        "got": "RecursionError"
+      }
+    },
+    "graph.multicomponent": {
+      "checks": 4,
+      "failed": 4,
+      "first": {
+        "case": "2",
+        "expected": "2",
+        "got": "1"
+      }
+    },
+    "graph.dag_label": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "[[1, 2], [3], [3], []]",
+        "expected": "DAG, not tree",
+        "got": "ACYCLIC_TREE"
+      }
+    },
+    "entropy": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "bf16.numeric": {
+      "checks": 391682,
+      "failed": 0
+    },
+    "bf16.nan": {
+      "checks": 1534,
+      "failed": 12,
+      "first": {
+        "case": "0x7f800001",
+        "expected": "NaN",
+        "got": "0x7f80"
+      }
+    },
+    "matrix.spectrum": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "matrix.energy": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "matrix.rank": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "matrix.participation": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "matrix.topk": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "matrix.slice": {
+      "checks": 2048,
+      "failed": 0
+    },
+    "scale.energy": {
+      "checks": 78,
+      "failed": 36,
+      "first": {
+        "case": "1I * 1e-20",
+        "expected": "1",
+        "got": "9.99994610111476e-29"
+      }
+    },
+    "scale.condition": {
+      "checks": 78,
+      "failed": 12,
+      "first": {
+        "case": "1I * 1e-20",
+        "expected": "1",
+        "got": "9.99999993922529e-09"
+      }
+    },
+    "scale.rank": {
+      "checks": 78,
+      "failed": 12,
+      "first": {
+        "case": "1I * 1e-20",
+        "expected": "1",
+        "got": "0.0"
+      }
+    },
+    "scale.participation": {
+      "checks": 78,
+      "failed": 60,
+      "first": {
+        "case": "1I * 1e-20",
+        "expected": "1",
+        "got": "0.0"
+      }
+    },
+    "scale.strict_json": {
+      "checks": 78,
+      "failed": 24,
+      "first": {
+        "case": "1I * 10000000000.0",
+        "expected": "finite",
+        "got": "non-finite"
+      }
+    },
+    "boundary.svd_modes": {
+      "checks": 7,
+      "failed": 1,
+      "first": {
+        "case": "array([], shape=(0, 1, 2), dtype=float64)",
+        "expected": "JSON object or error object",
+        "got": "ValueError"
+      }
+    },
+    "boundary.sparse_extremes": {
+      "checks": 7,
+      "failed": 6,
+      "first": {
+        "case": "array([], shape=(0, 0), dtype=float64)",
+        "expected": "JSON object or error object",
+        "got": "list"
+      }
+    },
+    "boundary.coordinate_slice": {
+      "checks": 7,
+      "failed": 5,
+      "first": {
+        "case": "array(1.)",
+        "expected": "JSON object or error object",
+        "got": "IndexError"
+      }
+    },
+    "cosine.raw": {
+      "checks": 65536,
+      "failed": 65536,
+      "first": {
+        "case": "[0,0]",
+        "expected": "-0.07216125032064391",
+        "got": "-1.0"
+      }
+    },
+    "cosine.unit": {
+      "checks": 65536,
+      "failed": 0
+    },
+    "search.top8": {
+      "checks": 100,
+      "failed": 0
+    },
+    "semantic.INT_AND.INT_OR": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "INT_AND/INT_OR",
+        "expected": "different behavior",
+        "got": "HIGH"
+      },
+      "reference_inputs": 65536,
+      "different_outputs": 65280,
+      "similarity": 1.0,
+      "confidence": "HIGH"
+    },
+    "semantic.INT_AND.INT_XOR": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "INT_AND/INT_XOR",
+        "expected": "different behavior",
+        "got": "HIGH"
+      },
+      "reference_inputs": 65536,
+      "different_outputs": 65535,
+      "similarity": 1.0,
+      "confidence": "HIGH"
+    },
+    "semantic.INT_OR.INT_XOR": {
+      "checks": 1,
+      "failed": 1,
+      "first": {
+        "case": "INT_OR/INT_XOR",
+        "expected": "different behavior",
+        "got": "HIGH"
+      },
+      "reference_inputs": 65536,
+      "different_outputs": 58975,
+      "similarity": 1.0,
+      "confidence": "HIGH"
+    }
+  },
+  "seconds": 5.34,
+  "managed": {
+    "inputs": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      -2147483648,
+      -2147483647,
+      -17,
+      -1,
+      2147483646,
+      2147483647
+    ],
+    "cases": {
+      "identity": {
+        "status": "correct",
+        "observed": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          -2147483648,
+          -2147483647,
+          -17,
+          -1,
+          2147483646,
+          2147483647
+        ],
+        "predicted": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          -2147483648,
+          -2147483647,
+          -17,
+          -1,
+          2147483646,
+          2147483647
+        ]
+      },
+      "add": {
+        "status": "correct",
+        "observed": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          -2147483647,
+          -2147483646,
+          -16,
+          0,
+          2147483647,
+          -2147483648
+        ],
+        "predicted": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          -2147483647,
+          -2147483646,
+          -16,
+          0,
+          2147483647,
+          -2147483648
+        ]
+      },
+      "sub": {
+        "status": "correct",
+        "observed": [
+          3,
+          2,
+          1,
+          0,
+          -1,
+          -2,
+          -3,
+          -4,
+          -2147483645,
+          -2147483646,
+          20,
+          4,
+          -2147483643,
+          -2147483644
+        ],
+        "predicted": [
+          3,
+          2,
+          1,
+          0,
+          -1,
+          -2,
+          -3,
+          -4,
+          -2147483645,
+          -2147483646,
+          20,
+          4,
+          -2147483643,
+          -2147483644
+        ]
+      },
+      "neg": {
+        "status": "correct",
+        "observed": [
+          0,
+          -1,
+          -2,
+          -3,
+          -4,
+          -5,
+          -6,
+          -7,
+          -2147483648,
+          2147483647,
+          17,
+          1,
+          -2147483646,
+          -2147483647
+        ],
+        "predicted": [
+          0,
+          -1,
+          -2,
+          -3,
+          -4,
+          -5,
+          -6,
+          -7,
+          -2147483648,
+          2147483647,
+          17,
+          1,
+          -2147483646,
+          -2147483647
+        ]
+      },
+      "multiply": {
+        "status": "correct",
+        "observed": [
+          0,
+          7,
+          14,
+          21,
+          28,
+          35,
+          42,
+          49,
+          -2147483648,
+          -2147483641,
+          -119,
+          -7,
+          2147483634,
+          2147483641
+        ],
+        "predicted": [
+          0,
+          7,
+          14,
+          21,
+          28,
+          35,
+          42,
+          49,
+          -2147483648,
+          -2147483641,
+          -119,
+          -7,
+          2147483634,
+          2147483641
+        ]
+      },
+      "quadratic": {
+        "status": "correct",
+        "observed": [
+          1,
+          0,
+          1,
+          4,
+          9,
+          16,
+          25,
+          36,
+          1,
+          0,
+          324,
+          4,
+          9,
+          4
+        ],
+        "predicted": [
+          1,
+          0,
+          1,
+          4,
+          9,
+          16,
+          25,
+          36,
+          1,
+          0,
+          324,
+          4,
+          9,
+          4
+        ]
+      },
+      "division": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          0,
+          0,
+          1,
+          1,
+          1,
+          2,
+          2,
+          -715827882,
+          -715827882,
+          -5,
+          0,
+          715827882,
+          715827882
+        ],
+        "predicted": null
+      },
+      "remainder": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          2,
+          0,
+          1,
+          2,
+          0,
+          1,
+          -2,
+          -1,
+          -2,
+          -1,
+          0,
+          1
+        ],
+        "predicted": null
+      },
+      "AND": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          1,
+          0,
+          1
+        ],
+        "predicted": null
+      },
+      "OR": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "predicted": null
+      },
+      "XOR": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          0,
+          0,
+          1,
+          0
+        ],
+        "predicted": null
+      },
+      "NOT": {
+        "status": "unsupported",
+        "observed": [
+          1,
+          0,
+          1,
+          0,
+          1,
+          0,
+          1,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          0
+        ],
+        "predicted": null
+      },
+      "NAND": {
+        "status": "unsupported",
+        "observed": [
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          1,
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          0
+        ],
+        "predicted": null
+      },
+      "NOR": {
+        "status": "unsupported",
+        "observed": [
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "predicted": null
+      },
+      "XNOR": {
+        "status": "unsupported",
+        "observed": [
+          1,
+          0,
+          0,
+          1,
+          1,
+          0,
+          0,
+          1,
+          1,
+          0,
+          1,
+          1,
+          0,
+          1
+        ],
+        "predicted": null
+      },
+      "shift_left": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          2,
+          4,
+          6,
+          8,
+          10,
+          12,
+          14,
+          0,
+          2,
+          -34,
+          -2,
+          -4,
+          -2
+        ],
+        "predicted": null
+      },
+      "shift_right": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          0,
+          1,
+          1,
+          2,
+          2,
+          3,
+          3,
+          -1073741824,
+          -1073741824,
+          -9,
+          -1,
+          1073741823,
+          1073741823
+        ],
+        "predicted": null
+      },
+      "branch": {
+        "status": "unsupported",
+        "observed": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1
+        ],
+        "predicted": null
+      },
+      "and_mask": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          0,
+          1,
+          0,
+          1,
+          0,
+          1,
+          0,
+          1,
+          1,
+          1,
+          0,
+          1
+        ],
+        "predicted": null
+      },
+      "or_mask": {
+        "status": "unsupported",
+        "observed": [
+          2,
+          3,
+          2,
+          3,
+          6,
+          7,
+          6,
+          7,
+          -2147483646,
+          -2147483645,
+          -17,
+          -1,
+          2147483646,
+          2147483647
+        ],
+        "predicted": null
+      },
+      "xor_mask": {
+        "status": "unsupported",
+        "observed": [
+          3,
+          2,
+          1,
+          0,
+          7,
+          6,
+          5,
+          4,
+          -2147483645,
+          -2147483646,
+          -20,
+          -4,
+          2147483645,
+          2147483644
+        ],
+        "predicted": null
+      },
+      "complement": {
+        "status": "unsupported",
+        "observed": [
+          -1,
+          -2,
+          -3,
+          -4,
+          -5,
+          -6,
+          -7,
+          -8,
+          2147483647,
+          2147483646,
+          16,
+          0,
+          -2147483647,
+          -2147483648
+        ],
+        "predicted": null
+      },
+      "loop": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          4,
+          8,
+          12,
+          16,
+          20,
+          24,
+          28,
+          0,
+          4,
+          -68,
+          -4,
+          -8,
+          -4
+        ],
+        "predicted": null
+      },
+      "bubble": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          5,
+          5,
+          -1,
+          -1,
+          -1,
+          -1,
+          5,
+          5
+        ],
+        "predicted": null
+      },
+      "binary_search": {
+        "status": "unsupported",
+        "observed": [
+          -1,
+          1,
+          2,
+          -1,
+          3,
+          -1,
+          -1,
+          4,
+          -1,
+          -1,
+          -1,
+          0,
+          -1,
+          -1
+        ],
+        "predicted": null
+      },
+      "dot_product": {
+        "status": "unsupported",
+        "observed": [
+          6,
+          8,
+          10,
+          12,
+          14,
+          16,
+          18,
+          20,
+          6,
+          8,
+          -28,
+          4,
+          2,
+          4
+        ],
+        "predicted": null
+      },
+      "matmul": {
+        "status": "unsupported",
+        "observed": [
+          10,
+          12,
+          14,
+          16,
+          18,
+          20,
+          22,
+          24,
+          10,
+          12,
+          -24,
+          8,
+          6,
+          8
+        ],
+        "predicted": null
+      },
+      "transpose": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          -2147483648,
+          -2147483647,
+          -17,
+          -1,
+          2147483646,
+          2147483647
+        ],
+        "predicted": null
+      },
+      "determinant": {
+        "status": "unsupported",
+        "observed": [
+          -6,
+          -2,
+          2,
+          6,
+          10,
+          14,
+          18,
+          22,
+          -6,
+          -2,
+          -74,
+          -10,
+          -14,
+          -10
+        ],
+        "predicted": null
+      },
+      "full_adder": {
+        "status": "unsupported",
+        "observed": [
+          0,
+          1,
+          1,
+          2,
+          1,
+          2,
+          2,
+          3,
+          0,
+          1,
+          3,
+          3,
+          2,
+          3
+        ],
+        "predicted": null
+      }
+    }
+  }
+}

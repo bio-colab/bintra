@@ -295,7 +295,7 @@ class NetworkHardwareInspector:
             is_virtual_type = (addr.IfType in (23, 24, 131))  # PPP, Software Loopback, Tunnel
             desc_lower = desc.lower()
             friendly_lower = friendly.lower()
-            virtual_keywords = ("virtual", "loopback", "wan miniport", "hyper-v", "vmware", "virtualbox", "tap-windows", "teredo", "wsl", "vpn")
+            virtual_keywords = ("virtual", "loopback", "wan miniport", "hyper-v", "vmware", "virtualbox", "tap-windows", "teredo", "wsl", "vpn", "tailscale", "wintun")
             is_virtual_name = any(kw in desc_lower or kw in friendly_lower for kw in virtual_keywords)
             is_virtual = is_virtual_type or is_virtual_name
 
@@ -365,6 +365,7 @@ class NetworkHardwareInspector:
             }
 
         connections = []
+        issues = []
         ipv4_count = 0
         ipv6_count = 0
         AF_INET = 2
@@ -376,10 +377,14 @@ class NetworkHardwareInspector:
             size_v4 = wintypes.DWORD(0)
             size_ptr_v4 = ctypes.pointer(size_v4)
             iphlpapi.GetExtendedTcpTable(None, size_ptr_v4, True, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
-            if size_v4.value > 0:
+            if not size_v4.value:
+                issues.append("ipv4_size")
+            else:
                 buf_v4 = (ctypes.c_ubyte * size_v4.value)()
                 ret_v4 = iphlpapi.GetExtendedTcpTable(buf_v4, size_ptr_v4, True, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
-                if ret_v4 == 0:
+                if ret_v4 or size_v4.value < 4:
+                    issues.append("ipv4_query")
+                else:
                     raw_bytes_v4 = bytes(buf_v4)
                     if len(raw_bytes_v4) >= 4:
                         num_entries_v4 = struct.unpack('<I', raw_bytes_v4[:4])[0]
@@ -387,6 +392,7 @@ class NetworkHardwareInspector:
                         for i in range(num_entries_v4):
                             offset = 4 + i * row_size_v4
                             if offset + row_size_v4 > len(raw_bytes_v4):
+                                issues.append("ipv4_truncated")
                                 break
                             row = MIB_TCPROW_OWNER_PID.from_buffer_copy(raw_bytes_v4[offset:offset+row_size_v4])
                             if pid is not None and row.dwOwningPid != pid:
@@ -415,17 +421,21 @@ class NetworkHardwareInspector:
                             })
                             ipv4_count += 1
         except Exception:
-            pass
+            issues.append("ipv4_decode")
 
         # 2. Query IPv6 TCP Table
         try:
             size_v6 = wintypes.DWORD(0)
             size_ptr_v6 = ctypes.pointer(size_v6)
             iphlpapi.GetExtendedTcpTable(None, size_ptr_v6, True, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
-            if size_v6.value > 0:
+            if not size_v6.value:
+                issues.append("ipv6_size")
+            else:
                 buf_v6 = (ctypes.c_ubyte * size_v6.value)()
                 ret_v6 = iphlpapi.GetExtendedTcpTable(buf_v6, size_ptr_v6, True, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
-                if ret_v6 == 0:
+                if ret_v6 or size_v6.value < 4:
+                    issues.append("ipv6_query")
+                else:
                     raw_bytes_v6 = bytes(buf_v6)
                     if len(raw_bytes_v6) >= 4:
                         num_entries_v6 = struct.unpack('<I', raw_bytes_v6[:4])[0]
@@ -433,6 +443,7 @@ class NetworkHardwareInspector:
                         for i in range(num_entries_v6):
                             offset = 4 + i * row_size_v6
                             if offset + row_size_v6 > len(raw_bytes_v6):
+                                issues.append("ipv6_truncated")
                                 break
                             row6 = MIB_TCP6ROW_OWNER_PID.from_buffer_copy(raw_bytes_v6[offset:offset+row_size_v6])
                             if pid is not None and row6.dwOwningPid != pid:
@@ -467,10 +478,11 @@ class NetworkHardwareInspector:
                             })
                             ipv6_count += 1
         except Exception:
-            pass
+            issues.append("ipv6_decode")
 
         return {
-            "status": "success",
+            "status": "partial" if issues else "success",
+            "issues": issues,
             "filter_pid": pid,
             "filter_local_port": local_port_filter,
             "total_connections": len(connections),

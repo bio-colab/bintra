@@ -767,6 +767,7 @@ class NativeDeviceInspector:
             ]
 
         # 1. Enumerate Physical Drives via IOCTL_STORAGE_QUERY_PROPERTY
+        issues = []
         physical_drives = []
         for drive_idx in range(max_drives):
             drive_path = f"\\\\.\\PhysicalDrive{drive_idx}"
@@ -779,7 +780,10 @@ class NativeDeviceInspector:
                 0,
                 None
             )
-            if handle == INVALID_HANDLE_VALUE or handle is None or handle == 0:
+            if handle == INVALID_HANDLE_VALUE or not handle:
+                code = ctypes.get_last_error()
+                if code not in (2, 3):  # Unused drive indices are normal.
+                    issues.append({"stage": "open", "index": drive_idx, "winerror": code})
                 continue
 
             try:
@@ -796,11 +800,23 @@ class NativeDeviceInspector:
                     ctypes.byref(bytes_returned),
                     None
                 )
-                if ok and bytes_returned.value >= 32:
-                    raw = bytes(out_buf[:bytes_returned.value])
+                if not ok:
+                    issues.append({"stage": "query", "index": drive_idx, "winerror": ctypes.get_last_error()})
+                elif not 32 <= bytes_returned.value <= len(out_buf):
+                    issues.append({"stage": "descriptor_size", "index": drive_idx})
+                else:
+                    raw = bytes(out_buf)[:bytes_returned.value]
                     version, size, dev_type, dev_mod, removable, queueing, v_off, p_off, r_off, s_off, bus_type = struct.unpack_from(
                         "<IIBB??IIIII", raw, 0
                     )
+
+                    if not 32 <= size <= len(raw):
+                        issues.append({"stage": "descriptor_truncated", "index": drive_idx})
+                        continue
+                    raw = raw[:size]
+                    if any(off != 0 and not 32 <= off < size for off in (v_off, p_off, r_off, s_off)):
+                        issues.append({"stage": "descriptor_offset", "index": drive_idx})
+                        continue
 
                     def _extract_str(offset: int, raw: bytes = raw) -> str:
                         if 0 < offset < len(raw):
@@ -823,8 +839,8 @@ class NativeDeviceInspector:
                         "is_removable": removable,
                         "command_queueing": queueing
                     })
-            except Exception:
-                pass
+            except (ValueError, OSError, struct.error) as exc:
+                issues.append({"stage": "decode", "index": drive_idx, "error": type(exc).__name__})
             finally:
                 kernel32.CloseHandle(handle)
 
@@ -832,6 +848,8 @@ class NativeDeviceInspector:
         logical_volumes = []
         try:
             drives_mask = kernel32.GetLogicalDrives()
+            if not drives_mask:
+                issues.append({"stage": "volumes", "winerror": ctypes.get_last_error()})
             for i in range(26):
                 if drives_mask & (1 << i):
                     drive_letter = f"{chr(ord('A') + i)}:\\"
@@ -871,6 +889,8 @@ class NativeDeviceInspector:
                     used_gb = round(used_bytes / (1024 ** 3), 2) if space_ok else 0.0
                     used_pct = round((used_bytes / total_bytes.value * 100), 1) if (space_ok and total_bytes.value > 0) else 0.0
 
+                    if not vol_ok or not space_ok:
+                        issues.append({"stage": "volume_metadata", "drive": drive_letter})
                     logical_volumes.append({
                         "drive_letter": drive_letter,
                         "volume_name": vol_name_buf.value if vol_ok else "",
@@ -885,8 +905,10 @@ class NativeDeviceInspector:
                         "used_gb": used_gb,
                         "used_percentage": used_pct
                     })
-        except Exception:
-            pass
+        except (ValueError, OSError) as exc:
+            issues.append({"stage": "volumes", "error": type(exc).__name__})
+        if not physical_drives:
+            issues.append({"stage": "physical_inventory_unverified"})
 
         # 3. Summary Classification
         bus_counts = collections.Counter(d["bus_type"] for d in physical_drives)
@@ -900,7 +922,8 @@ class NativeDeviceInspector:
         }
 
         return {
-            "status": "success",
+            "status": "partial" if issues else "success",
+            "issues": issues,
             "epistemic_scope": "STORAGE_BUS_AND_VOLUME_TOPOLOGY",
             "smart_health_analyzed": False,
             "physical_drives": physical_drives,

@@ -110,9 +110,14 @@ class GhidraToolsMixin:
             max_cpu=args.get("max_cpu"),
             script_args=list(args.get("script_args", [])),
             guard_component="ghidra_headless",
+            preflight=args.get("preflight"),
         )
+        if "preflight" in run_res and "command" not in run_res:
+            return run_res
 
         return {
+            "preflight": run_res.get("preflight"),
+            "analysis_started": run_res.get("analysis_started"),
             "exit_code": run_res["exit_code"],
             "status": run_res.get("status", "error" if run_res["is_error"] else "ok"),
             "analysis_warnings": run_res.get("analysis_warnings", []),

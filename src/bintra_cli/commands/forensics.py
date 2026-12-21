@@ -227,6 +227,7 @@ def cmd_diff_binaries(cmd: str) -> None:
 def cmd_fuse_evidence(cmd: str) -> None:
     """bintra fuse-evidence"""
     ap = argparse.ArgumentParser(prog="bintra fuse-evidence")
+    ap.add_argument("--assess-evidence", action="store_true", help="Include target identity and origin checks")
     ap.add_argument("--binary", default=None)
     ap.add_argument("--dmp", default=None)
     ap.add_argument("--ghidra-json", default=None)
@@ -239,6 +240,7 @@ def cmd_fuse_evidence(cmd: str) -> None:
         "dmp_path": ns.dmp,
         "ghidra_export_path": ns.ghidra_json,
         "function_name": ns.function,
+        **({"assess_evidence": True} if ns.assess_evidence else {}),
     }})
     print(resp["content"][0]["text"])
 

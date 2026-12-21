@@ -123,14 +123,90 @@ one value in `inputs`. The list `different_inputs` records where the two
 predictions differ. The tool never loads or runs the target assemblies.
 
 The model assumes normal .NET Framework binding and one decimal Int32
-argument. It recognizes small, straight-line CIL entry points with a tiny
-method header, `Int32.Parse(args[0])`, constants, unchecked addition,
-subtraction, multiplication, negation and one `Console.WriteLine(Int32)`.
-The reader checks metadata, type references and call signatures. Unsupported
-methods, branches, checked arithmetic and unknown calls produce no output
-predictions. A changed input digest invalidates the comparison.
+argument. It reads a restricted CIL entry point and models one Int32 output
+per input. Supported operations include unchecked integer arithmetic, signed
+division and remainder, bitwise logic, shifts, bounded branches, locals,
+loops, Int32 vectors and rectangular two-dimensional arrays. The reader
+checks metadata, type references and call signatures. Unknown calls, checked
+arithmetic, invalid access, arithmetic traps and budget exhaustion suppress
+the prediction for the whole comparison. A changed digest invalidates it.
+
+Limits per method are 4096 code bytes, 32 locals and 64 stack slots. Each
+input allows 16384 instruction steps and 16384 array allocation units
+(one unit per array plus one per element). These are analysis limits.
+
+P-code cosine scores measure vector similarity. The compatibility flag
+`is_semantic_match` denotes a structural candidate with matching opcode
+and operand signatures. It never establishes behavioral equivalence.
+An unsupported instruction or incomplete identity should be investigated
+before relying on an inferred equivalence.
 
 These are derived values for the supplied inputs. They do not verify
 runtime binding, side effects, startup success or equivalence for other
 inputs. The report can retain partial coverage for unknown semantic
 similarity even when all requested integer results are available.
+
+## Optional evidence assessment
+
+Use `hw-audit --history-days 30 --assess-evidence` or
+`fuse-evidence --binary sample.exe --assess-evidence`. The existing
+`bintra_hardware_audit` and `bintra_fuse_evidence` tools accept the boolean
+`assess_evidence`. Omit it to retain the previous response. The assessment
+uses existing results only. History and battery data still require explicit
+selection. It does not change graph edges, trust scores, provenance quarantine
+or PnP health.
+
+In JSON, `assessment.version` is 1. Read each claim independently.
+
+- `source_reliability` is per source. F means there is no documented track
+  record. Only a trusted in-process caller of the assessment helpers can
+  supply case-specific A through F ratings with reasons. Ratings are never
+  inferred from input metadata or tool success.
+- `information_credibility` uses a conservative subset of the Admiralty
+  scale. 1 requires equal values from multiple known independent origins.
+  2 marks a direct observation from one complete origin. 3 marks an
+  inference from one complete origin. 6 means the information cannot be
+  assessed. Read `basis` to distinguish a conflict from missing information.
+  This version does not assign grades 4 or 5 or compute a combined score.
+- `lineage` maps reporting sources to acquisition families. These identifiers
+  are local to a claim and its assessment window. Only collectors that can
+  establish independent acquisition may assign different origin IDs.
+  A PE inspection and a Ghidra digest for that file share one origin.
+  Ghidra quarantine applies to the export even if the PE digest is known.
+- Registry instances and historical USB parents are separate observations.
+  Neither establishes a physical device count. A power-event pair does not
+  establish the cause of shutdown. Gaps and alternatives are not facts.
+
+Run `python benchmarks/evidence_assessment.py` to check replay invariance
+and measure the optional processing cost on a fixed synthetic graph.
+
+## Optional Windows evidence
+
+| CLI | MCP tool | Additional arguments |
+| --- | --- | --- |
+| `hw-audit --storage --battery --history-days 30` | `bintra_hardware_audit` | `{"storage":true,"battery":true,"history_days":30}` |
+| `hw-audit --history-days 0 --timeline` | `bintra_hardware_audit` | `{"history_days":0,"timeline":true}` |
+| `net-conns --udp --local-port 53` | `bintra_network_connections` | `{"udp":true,"local_port":53}` |
+
+Both interfaces use the same collectors. The default live audit skips
+external commands. Storage uses metadata IOCTLs and reports partial coverage
+when the physical inventory cannot be verified. PnP health only covers PnP.
+The battery section uses a temporary powercfg XML report. Health is the
+ratio of full to design capacity. Zero cycles is a raw firmware reading.
+The capacity history covers the system and can span battery replacements.
+
+History uses wevtutil XML for Partition/Diagnostic, WLAN-AutoConfig and
+System. A window of zero requests retained records. Each channel returns
+at most 5000 matching records before USB bus filtering. Check truncated
+and status per source. USBSTOR is a current registry snapshot independent
+of the event window. References are local to one report. Serial matches
+are candidates only. Parent groups cannot establish a physical count.
+History omits raw serials and SSIDs. Explicit storage output includes
+disk identifiers and network output includes addresses.
+
+Request timeline for individual UTC event records in JSON. It defaults
+to 30 days. A preceding boot link denotes ordering within the observed
+records. Kernel-Power 41 and EventLog 6008 within 120 seconds support a
+probable unexpected shutdown. Neither record establishes its cause.
+UDP endpoints come from a separate netstat snapshot with the same PID
+and port filters as TCP. The TCP totals exclude UDP.

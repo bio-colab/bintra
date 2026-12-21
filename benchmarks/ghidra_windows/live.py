@@ -7,12 +7,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-import pyghidra
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from ghidra_live_bridge import GhidraLiveBridgeServer, GhidraLiveBridgeClient
 from security import ExecutionGuard
+from ghidra_headless_runner import GhidraHeadlessRunner, _headless_env, check_environment
 
 
 def execute(project, program):
@@ -101,6 +101,18 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("samples", nargs="+", type=Path)
     args = parser.parse_args()
+    # This standalone probe owns the JVM process. Validate before importing PyGhidra.
+    launcher = GhidraHeadlessRunner.discover_headless_binary()
+    if launcher is None:
+        raise SystemExit("launcher_missing")
+    for sample in args.samples:
+        env = _headless_env()
+        check = check_environment(launcher.absolute(), sample, args.output.resolve().parent, env, live=True)
+        if check["issues"]:
+            print(json.dumps(check), file=sys.stderr)
+            raise SystemExit(1)
+    os.environ.update(env)
+    import pyghidra
     pyghidra.start()
     rows = [run(path.resolve(), args.output.resolve().parent) for path in args.samples]
     args.output.write_text(json.dumps(rows, indent=2), encoding="utf8")

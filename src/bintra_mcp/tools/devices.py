@@ -14,12 +14,16 @@ class DevicesToolsMixin:
         if report.get("status") == "not_applicable":
             return report
         if args.get("problems_only", False):
-            return {
+            report = {
                 "is_hardware_healthy": report.get("is_hardware_healthy", True),
                 "problem_devices_count": report.get("problem_devices_count", 0),
                 "problem_devices": report.get("problem_devices", [])
             }
-        return report
+        from windows_intelligence.system_introspection.native_evidence import enrich_hardware
+        return enrich_hardware(report, storage=args.get("storage") is True,
+                               battery=args.get("battery") is True, history_days=args.get("history_days"),
+                               timeline=args.get("timeline") is True,
+                               assess_evidence=args.get("assess_evidence") is True)
 
     def _tool_port_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_port_audit"""
@@ -65,11 +69,14 @@ class DevicesToolsMixin:
         from windows_intelligence import NetworkHardwareInspector
         pid = args.get("pid")
         port = args.get("local_port")
-        if port is None:
-            return NetworkHardwareInspector.audit_tcp_connections(pid=pid)
-        if type(port) is not int or not 1 <= port <= 65535:
+        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
             raise ValueError("local_port must be an integer from 1 to 65535")
-        return NetworkHardwareInspector.audit_tcp_connections(pid=pid, local_port_filter=port)
+        filters = {} if port is None else {"local_port_filter": port}
+        report = NetworkHardwareInspector.audit_tcp_connections(pid=pid, **filters)
+        if args.get("udp") is True:
+            from windows_intelligence.system_introspection.native_evidence import add_udp
+            add_udp(report, pid, port)
+        return report
 
     def _tool_driver_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_driver_audit"""

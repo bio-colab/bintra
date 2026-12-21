@@ -533,6 +533,7 @@ def fuse_static_dynamic_ghidra(
     sensory_audit: Optional[Dict[str, Any]] = None,
     embedded_ai_scan: Optional[Dict[str, Any]] = None,
     slack_forensics: Optional[Dict[str, Any]] = None,
+    *, assess_evidence: bool = False,
 ) -> Dict[str, Any]:
     """
     Fuses static PE inspection, PE deep forensics (.pdata, RTTI, PDB),
@@ -883,8 +884,13 @@ def fuse_static_dynamic_ghidra(
                 },
             )
 
-    return {
+    result = {
         "status": "ok",
         "fused_graph": graph.to_dict(),
         "epistemic_classification": "MULTI_SIGNAL_EVIDENCE_FUSION",
     }
+    if assess_evidence:
+        from .assessment import fusion_assessment
+        result["assessment"] = fusion_assessment(
+            pe_forensics, binary_inspection, signature_intel, crash_rca, ghidra_provenance)
+    return result

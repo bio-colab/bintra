@@ -42,3 +42,32 @@ the open program, waits for polling and cancels via Ghidra's timed monitor.
 Registration is sampled within the 15-second heartbeat window. The test then
 stops the server and checks marker cleanup. It tests neither GUI menu wiring
 nor annotation writes. No bridge token is written to the results.
+
+## Preflight and isolated Windows profiles
+
+CLI and MCP run the same environment check before importing a target. To check
+only, use either invocation below. A target is required to verify readability.
+
+```powershell
+python src/cli.py ghidra-headless --binary .\sample.exe --preflight headless
+python src/cli.py ghidra-headless --binary .\sample.exe --preflight live
+```
+
+The MCP tool bintra_ghidra_headless accepts the same preflight values and a
+binary_path. Check data.preflight.issues and data.analysis_started in v1 JSON.
+A successful preflight does not establish bridge connectivity. Live mode
+checks Python support, JPype, PyGhidra, the provider JAR and the bridge file.
+The standalone live.py benchmark invokes the same check before JVM startup.
+
+An explicit --ghidra-path takes priority over GHIDRA_INSTALL_DIR and GHIDRA_HOME.
+Use a trusted installation and JDK. JAVA_HOME_OVERRIDE takes precedence over
+JAVA_HOME. A configured virtual environment or javac on PATH can supply a JDK.
+The Java probe opens the core JARs in source-file mode and checks the runtime
+against the installed application.properties and the 64-bit requirement.
+On Windows, APPDATA and LOCALAPPDATA for the child process point inside
+BintraProfile under the project directory. This profile can persist between
+runs. The launcher does not change the system Java installation, permissions or
+user agreement preferences. If java_library_access_denied is reported, select
+a readable installation with --ghidra-path. Custom wrappers without a Ghidra
+distribution remain supported for normal runs with installation_unverified.
+A standalone check rejects such a wrapper because it cannot verify its JVM.

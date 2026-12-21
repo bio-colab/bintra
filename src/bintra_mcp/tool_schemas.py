@@ -250,6 +250,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Absolute path to target executable (PE/ELF)"
                 },
+                "preflight": {"type": "string", "enum": ["headless", "live"]},
                 "ghidra_path": {
                     "type": "string",
                     "description": "Optional Ghidra install path (defaults to C:\\ghidra or GHIDRA_INSTALL_DIR)"
@@ -447,6 +448,12 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "assess_evidence": {"type": "boolean", "description": "Assess existing evidence without additional collection"},
+                "storage": {"type": "boolean", "description": "Include physical disks and volumes"},
+                "battery": {"type": "boolean", "description": "Include powercfg capacity report"},
+                "timeline": {"type": "boolean", "description": "Include ordered event rows (default window 30 days)"},
+                "history_days": {"type": "integer", "minimum": 0, "maximum": 3650,
+                                 "description": "USB, Wi-Fi and power event history. Zero selects retained logs, up to 5000 events per channel."},
                 "offline_inf_paths": {"type": "array", "items": {"type": "string"}, "description": "Optional .inf file paths for offline cross-platform driver matching"}, "device_id": {"type": "string", "description": "Optional device instance ID for offline matching"}, "problems_only": {
                     "type": "boolean",
                     "description": "If true, only returns devices that report non-zero CM_PROB_* error codes"
@@ -534,9 +541,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "udp": {"type": "boolean", "description": "Include local UDP endpoints in a separate udp section"},
                 "local_port": {
                     "type": "integer", "minimum": 1, "maximum": 65535,
-                    "description": "Filter TCP rows by local port before counting and serialization."
+                    "description": "Filter TCP and UDP by local port before counting and serialization."
                 },
                 "pid": {
                     "type": "integer",
@@ -1154,6 +1162,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "assess_evidence": {"type": "boolean", "description": "Assess existing evidence without additional collection"},
                 "binary_path": {"type": "string", "description": "Optional path to target PE binary"},
                 "dmp_path": {"type": "string", "description": "Optional path to MiniDump (.dmp) file"},
                 "ghidra_export_path": {"type": "string", "description": "Optional path to Ghidra JSON export file"},

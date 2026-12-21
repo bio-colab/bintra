@@ -15,7 +15,7 @@ import struct
 import hashlib
 import mmap
 import tempfile
-from typing import Dict, Any, Tuple, List, Optional
+from typing import Dict, Any, Tuple, List, Optional, Union
 import numpy as np
 
 
@@ -199,6 +199,9 @@ class SafetensorsHandler:
         u32 = f32.view(np.uint32)
         u32_round = u32 + 0x7FFF + ((u32 >> 16) & 1)
         u16 = (u32_round >> 16).astype(np.uint16)
+        # Rounding a NaN payload can otherwise produce infinity or signed zero.
+        nan = (u32 & 0x7fffffff) > 0x7f800000
+        u16[nan] = ((u32[nan] >> 16) | 0x40).astype(np.uint16)
         return u16.tobytes()
 
     @classmethod
@@ -337,6 +340,16 @@ class SafetensorsHandler:
         }
 
 
+def _tensor_error(matrix):
+    if not matrix.ndim or not matrix.size:
+        reason = "Expected a nonempty tensor of rank one or higher"
+    elif not np.isfinite(matrix).all():
+        reason = "Matrix contains non-finite values (NaN or Inf)."
+    else:
+        return None
+    return {"status": "error", "error": reason, "matrix_shape": list(matrix.shape)}
+
+
 class SubspaceAnalyzer:
     """
     Analytical Vision & Spatial Sense for Weight Tensors:
@@ -347,6 +360,9 @@ class SubspaceAnalyzer:
     @staticmethod
     def analyze_svd(matrix: np.ndarray, top_k: int = 16) -> Dict[str, Any]:
         """Computes truncated SVD for 2D matrix projections."""
+        if error := _tensor_error(matrix):
+            return {**error, "singular_values": [], "top_k": 0, "energy_retained_ratio": 0.0,
+                    "dominant_modes": [], "spectral_condition_number": None}
         orig_shape = list(matrix.shape)
         if matrix.ndim == 1:
             matrix_2d = matrix.reshape(-1, 1)
@@ -355,23 +371,14 @@ class SubspaceAnalyzer:
         else:
             matrix_2d = matrix
 
-        matrix_f32 = matrix_2d.astype(np.float32)
-        if not np.all(np.isfinite(matrix_f32)):
-            return {
-                "status": "error",
-                "error": "Matrix contains non-finite values (NaN or Inf). SVD computation cannot converge.",
-                "matrix_shape": orig_shape,
-                "top_k": 0,
-                "singular_values": [],
-                "energy_retained_ratio": 0.0,
-                "spectral_condition_number": 0.0,
-                "dominant_modes": []
-            }
-
-        total_energy = float(np.sum(matrix_f32 ** 2))
+        scaled = matrix_2d.astype(np.float64)
+        scale = float(np.max(np.abs(scaled)))
+        if scale:
+            scaled /= scale
+        total_energy = float(np.sum(scaled ** 2))
 
         try:
-            u, s, vt = np.linalg.svd(matrix_f32, full_matrices=False)
+            u, s, vt = np.linalg.svd(scaled, full_matrices=False)
         except np.linalg.LinAlgError as e:
             return {
                 "status": "error",
@@ -385,9 +392,11 @@ class SubspaceAnalyzer:
             }
         k = min(max(int(top_k), 1), 64, len(s))
 
-        singular_values = s[:k].tolist()
+        if scale > 1 and s[0] > np.finfo(float).max / scale:
+            return {"status": "error", "error": "Singular values exceed float64 range"}
+        singular_values = (s[:k] * scale).tolist()
         top_energy = float(np.sum(s[:k] ** 2))
-        energy_ratio = top_energy / max(total_energy, 1e-12)
+        energy_ratio = min(1.0, top_energy / total_energy) if total_energy else 0.0
 
         modes = []
         for i in range(k):
@@ -397,7 +406,7 @@ class SubspaceAnalyzer:
             v_top_idx = int(np.argmax(np.abs(v_vec)))
             modes.append({
                 "mode_index": i,
-                "singular_value": float(s[i]),
+                "singular_value": singular_values[i],
                 "u_peak": {"index": u_top_idx, "value": float(u_vec[u_top_idx])},
                 "v_peak": {"index": v_top_idx, "value": float(v_vec[v_top_idx])}
             })
@@ -408,17 +417,21 @@ class SubspaceAnalyzer:
             "top_k": k,
             "singular_values": singular_values,
             "energy_retained_ratio": energy_ratio,
-            "spectral_condition_number": float(s[0] / max(s[-1], 1e-12)) if len(s) > 0 else 1.0,
+            "spectral_condition_number": float(s[0] / s[-1]) if s[-1] > s[0] / np.finfo(float).max else None,
             "dominant_modes": modes
         }
 
     @staticmethod
-    def analyze_sparse_extremes(matrix: np.ndarray, top_k: int = 16) -> Dict[str, Any]:
+    def analyze_sparse_extremes(matrix: np.ndarray, top_k: int = 16) -> Union[Dict[str, Any], list]:
         """Extracts top-k outlier coordinates by absolute magnitude (fulfills inspect_weight_subspace schema)."""
-        f32 = matrix.astype(np.float32)
-        flat_abs = np.abs(f32).ravel()
-        if flat_abs.size == 0:
+        # Historical Python callers expect [] for no elements. The report
+        # adapter below translates this case to a typed diagnostic.
+        if not matrix.size:
             return []
+        if error := _tensor_error(matrix):
+            return error
+        values = matrix.astype(np.float64)
+        flat_abs = np.abs(values).ravel()
         k = min(max(int(top_k), 1), 64, flat_abs.size)
 
         if k == flat_abs.size:
@@ -428,25 +441,28 @@ class SubspaceAnalyzer:
             top_flat_indices = part_idx[np.argsort(-flat_abs[part_idx])]
 
         extremes = []
-        mean_val = float(np.mean(f32))
-        std_val = float(np.std(f32)) + 1e-12
+        scale = float(flat_abs.max()) or 1.0
+        normalized = values / scale
+        mean_val = float(np.mean(normalized))
+        std_val = float(np.std(normalized))
+        z = (normalized - mean_val) / (std_val or 1.0)
         for idx in top_flat_indices:
-            coord = [int(c) for c in np.unravel_index(int(idx), f32.shape)]
-            val = float(f32.ravel()[idx])
+            coord = [int(c) for c in np.unravel_index(int(idx), values.shape)]
+            val = float(values.ravel()[idx])
             extremes.append({
                 "coordinates": coord,
                 "value": val,
                 "abs_value": abs(val),
-                "z_score": float((val - mean_val) / std_val)
+                "z_score": float(z.ravel()[idx])
             })
 
         return {
             "mode": "sparse_extremes",
             "matrix_shape": list(matrix.shape),
             "top_k": k,
-            "mean": mean_val,
-            "std": std_val,
-            "kurtosis_proxy": float(np.mean(((f32 - mean_val) / std_val) ** 4)),
+            "mean": mean_val * scale,
+            "std": std_val * scale,
+            "kurtosis_proxy": float(np.mean(z ** 4)),
             "extremes": extremes
         }
 
@@ -459,25 +475,31 @@ class SubspaceAnalyzer:
         col_end: int = 8
     ) -> Dict[str, Any]:
         """Extracts a bounded spatial coordinate slice from the tensor."""
-        f32 = matrix.astype(np.float32)
-        if f32.ndim == 1:
-            f32 = f32.reshape(-1, 1)
-        elif f32.ndim > 2:
-            f32 = f32.reshape(f32.shape[0], -1)
+        if error := _tensor_error(matrix):
+            return error
+        values = matrix.astype(np.float64)
+        if values.ndim == 1:
+            values = values.reshape(-1, 1)
+        elif values.ndim > 2:
+            values = values.reshape(values.shape[0], -1)
 
-        r0 = max(0, min(row_start, f32.shape[0]))
-        r1 = max(r0, min(row_end, f32.shape[0]))
-        c0 = max(0, min(col_start, f32.shape[1]))
-        c1 = max(c0, min(col_end, f32.shape[1]))
-        sub = f32[r0:r1, c0:c1]
+        r0 = max(0, min(row_start, values.shape[0]))
+        r1 = max(r0, min(row_end, values.shape[0]))
+        c0 = max(0, min(col_start, values.shape[1]))
+        c1 = max(c0, min(col_end, values.shape[1]))
+        sub = values[r0:r1, c0:c1]
+        scale = float(np.max(np.abs(sub), initial=0)) or 1.0
+        norm = float(np.linalg.norm(sub / scale)) * scale
+        if not np.isfinite(norm):
+            return {"status": "error", "error": "Slice norm exceeds float64 range"}
 
         return {
             "mode": "coordinate_slice",
             "matrix_shape": list(matrix.shape),
             "slice_bounds": {"row": [r0, r1], "col": [c0, c1]},
             "slice_shape": list(sub.shape),
-            "slice_norm": float(np.linalg.norm(sub)),
-            "slice_values": np.round(sub, 6).tolist()
+            "slice_norm": norm,
+            "slice_values": np.round(sub, 6).tolist() if scale < 1e300 else sub.tolist()
         }
 
     @classmethod
@@ -488,6 +510,8 @@ class SubspaceAnalyzer:
         top_k: int = 16
     ) -> Dict[str, Any]:
         if mode == "sparse_extremes":
+            if not matrix.size:
+                return _tensor_error(matrix)
             return cls.analyze_sparse_extremes(matrix, top_k=top_k)
         elif mode == "coordinate_slice":
             return cls.analyze_coordinate_slice(matrix, 0, min(top_k, 16), 0, min(top_k, 16))
@@ -1060,11 +1084,12 @@ class CrossLayerCircuitAnalyzer:
         distinct directions a layer writes into (used in Exp 3 to distinguish Romaji's smaller
         letter inventory from English and Python).
         """
-        f32 = matrix.astype(np.float32)
-        if f32.ndim != 2:
-            f32 = f32.reshape(f32.shape[0], -1)
-        s = np.linalg.svd(f32, compute_uv=False)
-        s_pos = s[s > 1e-12]
+        if error := _tensor_error(matrix):
+            return error
+        values = matrix.astype(np.float64).reshape(matrix.shape[0], -1)
+        scale = float(np.max(np.abs(values)))
+        s = np.linalg.svd(values / (scale or 1.0), compute_uv=False)
+        s_pos = s[s > 0]
         if s_pos.size == 0:
             return {
                 "effective_rank": 0.0,
@@ -1073,13 +1098,14 @@ class CrossLayerCircuitAnalyzer:
                 "inferred_domain_profile": "DEGENERATE_ZERO_SPACE"
             }
 
+        s_pos /= s_pos[0]
         p = s_pos / np.sum(s_pos)
         shannon_entropy = float(-np.sum(p * np.log(p + 1e-15)))
         eff_rank = float(np.exp(shannon_entropy))
 
         energy = s_pos ** 2
-        part_ratio = float((np.sum(energy) ** 2) / max(float(np.sum(energy ** 2)), 1e-12))
-        max_dim = max(min(f32.shape), 1)
+        part_ratio = float((np.sum(energy) ** 2) / float(np.sum(energy ** 2)))
+        max_dim = min(values.shape)
         norm_div = eff_rank / float(max_dim)
 
         if norm_div < 0.45:

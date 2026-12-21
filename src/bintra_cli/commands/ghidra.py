@@ -175,6 +175,7 @@ def cmd_ghidra_headless(cmd: str) -> None:
     parser.add_argument("--apply", action="store_true", help="Automatically commit mutations to Ghidra database")
     parser.add_argument("--timeout", type=int, default=300, help="Timeout in seconds for headless analysis (default: 300)")
     parser.add_argument("--max-cpu", type=int, default=None, help="Max CPU cores for Ghidra analysis threads")
+    parser.add_argument("--preflight", choices=["headless", "live"], help="Check environment without importing the binary")
     parser.add_argument("--keep-project", action="store_true", help="Do not delete temporary Ghidra project files after run")
     args = parser.parse_args(sys.argv[2:])
 
@@ -215,6 +216,7 @@ def cmd_ghidra_headless(cmd: str) -> None:
             project_dir=args.project_dir,
             max_cpu=args.max_cpu,
             guard_component="cli",
+            preflight=args.preflight,
         )
     except FileNotFoundError as fnf:
         if args.format == "json":
@@ -223,7 +225,7 @@ def cmd_ghidra_headless(cmd: str) -> None:
             print(f"Error: {fnf}")
         sys.exit(1)
 
-    if args.format == "json":
+    if args.format == "json" or "preflight" in run_res and "command" not in run_res:
         print(render(cmd, run_res, ensure_ascii=False))
         sys.exit(run_res["exit_code"])
 

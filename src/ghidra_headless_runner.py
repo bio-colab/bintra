@@ -61,6 +61,125 @@ def _headless_env():
     return env
 
 
+def check_environment(launcher, target, directory, env, *, live=False, timeout=15, bundled=True):
+    """Prepare only the child environment. Never load a sample or create a project."""
+    import importlib.metadata
+    import shutil
+
+    root = launcher.parent.parent
+    install = root / "Ghidra"
+    issues, warnings = [], []
+    report = {"mode": "live" if live else "headless", "issues": issues, "warnings": warnings,
+              "launcher": str(launcher), "project_dir": str(directory)}
+    try:
+        with open(target, "rb") as stream:
+            stream.read(1)
+    except OSError:
+        issues.append("target_unreadable")
+    directory = Path(directory)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory):
+            pass
+    except OSError:
+        issues.append("project_not_writable")
+    if not install.is_dir():
+        # Third-party wrappers may manage their own JVM.
+        (issues if live else warnings).append("installation_unverified")
+        return report
+    try:
+        text = (install / "application.properties").read_text(encoding="utf-8")
+        props = dict(line.strip().split("=", 1) for line in text.splitlines()
+                     if "=" in line and not line.lstrip().startswith("#"))
+        report["ghidra_version"] = props["application.version"].strip()
+        low = int(props["application.java.min"])
+        high = int(props.get("application.java.max", "").strip() or 0)
+        report.update(java_min=low, java_max=high or None)
+    except (OSError, ValueError, KeyError):
+        issues.append("installation_properties_invalid")
+        return report
+    if not os.access(launcher, os.X_OK):
+        issues.append("launcher_not_executable")
+    if any(part.startswith(".") for part in directory.parts if part not in (".", "..")):
+        issues.append("project_path_hidden")
+    if not (root / "support" / "LaunchSupport.jar").is_file():
+        issues.append("launch_support_missing")
+    if live:
+        report["python"] = f"{sys.version_info.major}.{sys.version_info.minor}"
+        supported = props.get("application.python.supported", "")
+        if supported and report["python"] not in {v.strip() for v in supported.split(",")}:
+            issues.append("python_version_incompatible")
+        for dist in ("pyghidra", "jpype1"):
+            try:
+                report[dist] = importlib.metadata.version(dist)
+            except importlib.metadata.PackageNotFoundError:
+                issues.append(dist + "_missing")
+        wheels = install / "Features/PyGhidra/pypkg/dist"
+        shipped = {p.name.split("-")[1] for p in wheels.glob("pyghidra-*.whl")}
+        if shipped and "pyghidra" in report and report["pyghidra"] not in shipped:
+            warnings.append("pyghidra_version_differs")
+        if not (install / "Features/PyGhidra/lib/PyGhidra.jar").is_file():
+            issues.append("pyghidra_provider_missing")
+        if not (get_script_dir() / "BintraLiveBridgeService.py").is_file():
+            issues.append("live_script_missing")
+    elif bundled and not (get_script_dir() / "BintraGhidraBridge.java").is_file():
+        issues.append("bridge_source_missing")
+    home = env.get("JAVA_HOME_OVERRIDE") or env.get("JAVA_HOME")
+    if not home:
+        javac = shutil.which("javac", path=env.get("PATH"))
+        if javac:
+            home = str(Path(javac).resolve().parent.parent)
+    suffix = ".exe" if os.name == "nt" else ""
+    if not home or not Path(home).is_absolute():
+        issues.append("jdk_not_configured")
+        return report
+    java = Path(home) / "bin" / ("java" + suffix)
+    report["java_home"] = home
+    if not java.is_file() or not java.with_name("javac" + suffix).is_file():
+        issues.append("jdk_incomplete")
+        return report
+    env.update(JAVA_HOME=home, JAVA_HOME_OVERRIDE=home, GHIDRA_HOME=str(root),
+               GHIDRA_INSTALL_DIR=str(root), PATH=str(java.parent) + os.pathsep + env.get("PATH", ""))
+    if "project_not_writable" not in issues and os.name == "nt":
+        # LaunchSupport persists java_home.save even on a headless run.
+        for key, name in (("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")):
+            folder = directory / "BintraProfile" / name
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=folder):
+                    pass
+                env[key] = str(folder)
+            except OSError:
+                issues.append("profile_not_writable")
+                break
+    jars = [install / "Framework/Utility/lib/Utility.jar", install / "Features/Base/lib/Base.jar"]
+    if live:
+        jars.append(install / "Features/PyGhidra/lib/PyGhidra.jar")
+    probe = get_script_dir() / "BintraEnvironmentProbe.java"
+    try:
+        proc = subprocess.run([str(java), str(probe), *map(str, jars)], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout)
+        lines = proc.stdout.splitlines()
+        values = dict(line.split("=", 1) for line in lines if "=" in line)
+        major = int(values["jdk"])
+        report.update(java_major=major, java_bits=int(values["bits"]))
+        if proc.returncode:
+            issues.append("java_probe_failed")
+        if major < low or (high and major > high):
+            issues.append("java_version_incompatible")
+        if report["java_bits"] != 64:
+            issues.append("java_requires_64bit")
+        for code in ("java_library_access_denied", "java_library_unreadable"):
+            if "issue=" + code in lines:
+                issues.append(code)
+    except subprocess.TimeoutExpired:
+        issues.append("java_probe_timeout")
+    except (KeyError, ValueError, OSError):
+        issues.append("java_probe_failed")
+    return report
+
+
 def _prepare_bridge(launcher: Path, source: Path, output: Path, timeout: float, env):
     """Compile only the bundled bridge. Ghidra can load a .class without the OSGi source compiler."""
     home = env.get("JAVA_HOME")
@@ -99,7 +218,7 @@ class GhidraHeadlessRunner:
         alt_name = "analyzeHeadless" if os.name == "nt" else "analyzeHeadless.bat"
 
         if ghidra_path_val:
-            p = Path(ghidra_path_val)
+            p = Path(ghidra_path_val).absolute()
             if p.is_file() and p.name in (headless_name, alt_name):
                 return p
             cand = p / "support" / headless_name
@@ -108,6 +227,9 @@ class GhidraHeadlessRunner:
             alt = p / "support" / alt_name
             if alt.exists():
                 return alt
+
+        if ghidra_path:
+            return None
 
         candidates = [
             Path.home() / "tools" / "ghidra",
@@ -182,6 +304,7 @@ class GhidraHeadlessRunner:
         max_cpu: Optional[int] = None,
         script_args: Optional[List[str]] = None,
         guard_component: str = "ghidra_headless",
+        preflight: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes one headless analysis run and returns a machine-readable result.
@@ -209,7 +332,11 @@ class GhidraHeadlessRunner:
             )
 
         headless_bin = cls.discover_headless_binary(ghidra_path)
-        if not headless_bin or not headless_bin.exists():
+        if not headless_bin or not headless_bin.is_file():
+            if preflight:
+                return {"status": "error", "exit_code": 1, "is_error": True,
+                        "preflight": {"mode": preflight, "issues": ["launcher_missing"], "warnings": []},
+                        "analysis_started": False}
             raise FileNotFoundError(
                 "analyzeHeadless executable not found. Configure GHIDRA_INSTALL_DIR or pass an explicit ghidra path."
             )
@@ -217,7 +344,23 @@ class GhidraHeadlessRunner:
         script_dir = get_script_dir()
         proj_name = GhidraProjectGuard.sanitize_project_name(project_name)
         proj_dir = GhidraProjectGuard.resolve_project_dir(project_dir)
-        rep_path, gpr_path = GhidraProjectGuard.register_and_prepare_project(guard_component, proj_dir, proj_name)
+        ExecutionGuard.request_access(component=guard_component, operation="ghidra_preflight",
+                                      target=proj_dir, capability=Capability.WORKSPACE_WRITE, access_mode="WRITE")
+        deadline = time.monotonic() + timeout_sec
+        env = _headless_env()
+        bundled = post_script == "BintraGhidraBridge.java"
+        check = check_environment(headless_bin.absolute(), binary_path, proj_dir, env,
+                                  live=preflight == "live", bundled=bundled,
+                                  timeout=max(.01, min(15, timeout_sec)))
+        if preflight and "installation_unverified" in check["warnings"]:
+            check["warnings"].remove("installation_unverified")
+            check["issues"].append("installation_unverified")
+        if check["issues"] or preflight:
+            failed = bool(check["issues"])
+            return {"status": "error" if failed else "partial_success" if check["warnings"] else "ok",
+                    "exit_code": 1 if failed else 0, "is_error": failed, "preflight": check,
+                    "analysis_started": False}
+        GhidraProjectGuard.register_and_prepare_project(guard_component, proj_dir, proj_name)
 
         effective_script_args = list(script_args or [])
         if apply and "apply" not in effective_script_args:
@@ -225,17 +368,14 @@ class GhidraHeadlessRunner:
 
         compiled = False
         compiler_log = ""
-        env = _headless_env()
-        bundled = post_script == "BintraGhidraBridge.java"
         if bundled:
             env["BINTRA_ROOT"] = str(REPO_ROOT if SRC_DIR.name == "src" else SRC_DIR)
             env["PYTHON_EXE"] = sys.executable
         cmd = [str(headless_bin), proj_dir, proj_name, "-import", binary_path, "-overwrite"]
-        deadline = time.monotonic() + timeout_sec
         try:
             with tempfile.TemporaryDirectory(prefix="bridge_", dir=proj_dir) as temp:
                 if bundled:
-                    compiled, compiler_log = _prepare_bridge(headless_bin, script_dir / post_script, Path(temp), timeout_sec, env)
+                    compiled, compiler_log = _prepare_bridge(headless_bin, script_dir / post_script, Path(temp), max(.01, deadline - time.monotonic()), env)
                 cmd.extend(["-scriptPath", temp if compiled else str(script_dir)])
                 if max_cpu:
                     cmd.extend(["-max-cpu", str(max_cpu)])
@@ -282,6 +422,8 @@ class GhidraHeadlessRunner:
 
         return {
             "command": cmd,
+            "preflight": check,
+            "analysis_started": "REPORT: Processing input files" in stdout,
             "status": "error" if effective_exit else "partial_success" if warnings or diagnostics or incomplete else "ok",
             "enumerated_functions_count": total,
             "ghidra_diagnostics": diagnostics,

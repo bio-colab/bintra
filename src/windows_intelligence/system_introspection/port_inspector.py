@@ -103,7 +103,9 @@ class PortInspector:
                             port_info["comm_state"] = cls.inspect_comm_status(port_name)
 
                         ports_list.append(port_info)
-                    except OSError:
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) != 259:  # ERROR_NO_MORE_ITEMS
+                            raise
                         break
         except FileNotFoundError:
             # No serial ports registered on this machine
@@ -119,7 +121,8 @@ class PortInspector:
         # 2. Correlate with PnP Device Manager to enrich with bridge controller and hardware details
         pnp_error = None
         try:
-            cls._enrich_with_pnp_hardware(ports_list)
+            if ports_list:
+                cls._enrich_with_pnp_hardware(ports_list)
         except Exception as pnp_exc:
             pnp_error = str(pnp_exc)
 
@@ -130,6 +133,7 @@ class PortInspector:
             "epistemic_classification": "WINDOWS_KERNEL_DEVICEMAP_SERIALCOMM"
         }
         if pnp_error:
+            res["status"] = "partial"
             res["pnp_enrichment_error"] = pnp_error
         return res
 
@@ -163,7 +167,9 @@ class PortInspector:
                             "port_name": str(val_data).strip(),
                             "device_map_path": str(val_name),
                         })
-                    except OSError:
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) != 259:  # ERROR_NO_MORE_ITEMS
+                            raise
                         break
         except FileNotFoundError:
             pass
@@ -314,8 +320,13 @@ class PortInspector:
         ser = cls.audit_serial_ports(include_modem_status=include_modem_status)
         par = cls.audit_parallel_ports()
 
+        issues = [{"source": name, "status": data["status"],
+                   "detail": data.get("message") or data.get("pnp_enrichment_error")}
+                  for name, data in (("serial", ser), ("parallel", par))
+                  if data["status"] != "success"]
         return {
-            "status": "success",
+            "status": "partial" if issues else "success",
+            "issues": issues,
             "host_os": sys.platform,
             "serial_ports_count": ser.get("total_ports", 0),
             "serial_ports": ser.get("ports", []),

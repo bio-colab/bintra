@@ -327,7 +327,25 @@ class GhidraLiveBridgeServer:
         elif method == "bintra.deobfuscate_function":
             pcode_ops = params.get("pcode_ops", [])
             blocks = params.get("basic_blocks", [])
+            # The original RPC accepted a condition-only CBRANCH shorthand.
+            # It has no verified destination and cannot authorize pruning.
+            shorthand = set()
+            if not blocks:
+                pcode_ops = list(pcode_ops)
+                for i, op in enumerate(pcode_ops):
+                    inputs = op.get("inputs", [])
+                    if (op.get("opcode") == "CBRANCH" and isinstance(inputs, list)
+                            and len(inputs) == 1 and isinstance(inputs[0], str)):
+                        shorthand.add(i)
+                        pcode_ops[i] = {**op, "inputs": [None, inputs[0]]}
             analysis = PcodeDeobfuscator.analyze_function(pcode_ops, blocks)
+            if shorthand:
+                analysis["prunable_operations"] = [
+                    i for i in analysis["prunable_operations"] if i not in shorthand
+                ]
+                for item in analysis["detected_predicates"]:
+                    if item.get("cbranch_index") in shorthand:
+                        item["scope"] = "legacy_condition_only"
             return analysis
 
         elif method == "bintra.match_functions":

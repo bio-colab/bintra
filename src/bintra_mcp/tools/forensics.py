@@ -105,12 +105,17 @@ class ForensicsToolsMixin:
                         )
                     )
                     if not (is_crypto or is_heuristic):
-                        return {
+                        rejected = {
                             "status": "provenance_mismatch",
                             "epistemic_classification": "MULTI_SIGNAL_EVIDENCE_FUSION",
                             "ghidra_provenance": ghidra_provenance,
                             "warning": ghidra_provenance.get("warning", "Ghidra export provenance verification failed."),
                         }
+                        if args.get("assess_evidence") is True:
+                            from windows_intelligence.evidence_engine.assessment import fusion_assessment
+                            rejected["assessment"] = fusion_assessment(
+                                pe_res, signature=sig_res, crash=rca_res, provenance=ghidra_provenance)
+                        return rejected
                 else:
                     ghidra_provenance = {
                         "status": "UNVERIFIED_NO_TARGET_FOR_PROVENANCE",
@@ -160,6 +165,7 @@ class ForensicsToolsMixin:
             ghidra_data_flow=df_res,
             signature_intel=sig_res,
             ghidra_provenance=ghidra_provenance,
+            assess_evidence=args.get("assess_evidence") is True,
         )
 
     def _tool_triage_binary(self, name: str, args: Dict[str, Any]) -> Any:

@@ -34,6 +34,29 @@ jobs:
       run: |
         python -m unittest discover -s tests -p "test_*.py" -v
 
+    - name: Foundations differential checks
+      if: matrix.python-version == '3.12'
+      timeout-minutes: 10
+      env:
+        PYTHONPATH: src
+        OPENBLAS_NUM_THREADS: '1'
+      run: |
+        python -m pip install scipy
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python benchmarks/foundations/run.py foundations-ci.json --managed
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        python benchmarks/foundations/holdout.py foundations-holdout.json
+
+    - name: Upload foundations evidence
+      if: always() && matrix.python-version == '3.12'
+      uses: actions/upload-artifact@v4
+      with:
+        name: foundations-windows
+        path: |
+          foundations-ci.json
+          foundations-holdout.json
+        if-no-files-found: warn
+
     - name: Windows PE Inspection Smoke Test
       run: |
         python src/cli.py inspect --file "C:\Windows\System32\notepad.exe"

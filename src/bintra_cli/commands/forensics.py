@@ -208,7 +208,7 @@ def cmd_diff_binaries(cmd: str) -> None:
     ap = argparse.ArgumentParser(prog="bintra diff-binaries")
     ap.add_argument("--baseline", required=True)
     ap.add_argument("--target", required=True)
-    ap.add_argument("--mode", choices=["pe", "ghidra_export"], default="pe")
+    ap.add_argument("--mode", choices=["pe", "raw", "ghidra_export"], default="pe")
     ap.add_argument("--integer-inputs", type=int, nargs="+", help="Predict supported Int32 console expressions statically")
     ns = ap.parse_args(sys.argv[2:])
     if ns.integer_inputs is not None and ns.mode != "pe":
@@ -220,7 +220,7 @@ def cmd_diff_binaries(cmd: str) -> None:
         t_d = json.loads(SafeFileAccess.read_bytes(ns.target).decode("utf-8"))
         res = SemanticBinaryDiffer().diff_function_exports(b_d.get("functions", []), t_d.get("functions", []))
     else:
-        res = SemanticBinaryDiffer().diff_pe_binaries(ns.baseline, ns.target, integer_inputs=ns.integer_inputs)
+        res = SemanticBinaryDiffer().diff_pe_binaries(ns.baseline, ns.target, integer_inputs=ns.integer_inputs, raw=ns.mode == "raw")
     print(render(cmd, res, indent=2))
 
 

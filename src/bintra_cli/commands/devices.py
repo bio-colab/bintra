@@ -20,6 +20,8 @@ def cmd_hw_audit(cmd: str) -> None:
     parser.add_argument("--battery", action="store_true", help="Collect battery capacity via powercfg")
     parser.add_argument("--timeline", action="store_true", help="Include ordered event rows in JSON (default window 30 days)")
     parser.add_argument("--history-days", type=int, help="Power, USB and Wi-Fi history (1..3650 days, 0 for retained logs)")
+    for flag in ("boot", "firmware", "acpi"):
+        parser.add_argument("--" + flag, action="store_true", help="Include read-only " + flag + " metadata")
     parser.add_argument("--storage", action="store_true", help="Include physical storage drives and volume partition inspection")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args()
@@ -46,7 +48,8 @@ def cmd_hw_audit(cmd: str) -> None:
     from windows_intelligence.system_introspection.native_evidence import enrich_hardware
     if args.history_days is not None and not 0 <= args.history_days <= 3650:
         parser.error("--history-days must be 0..3650")
-    enrich_hardware(report, storage=args.storage, battery=args.battery, history_days=args.history_days,
+    enrich_hardware(report, boot=args.boot, firmware=args.firmware, acpi=args.acpi,
+                    storage=args.storage, battery=args.battery, history_days=args.history_days,
                     timeline=args.timeline, assess_evidence=args.assess_evidence)
 
     if args.format == "md":
@@ -77,9 +80,21 @@ def cmd_hw_audit(cmd: str) -> None:
                 for key, claim in assessment["claims"].items():
                     lines.append(f"- {key} - {claim['information_credibility']} ({claim['basis']})")
                 lines.append(f"- Gaps - {', '.join(assessment['gaps'])}")
-            for key in ("storage_devices", "battery", "history"):
+            for key in ("storage_devices", "battery", "history", "boot", "firmware", "acpi"):
                 if key in report:
                     lines.append(f"- {key} - {report[key]['status']}")
+            if "boot" in report:
+                boot = report["boot"]
+                kernel = boot.get("secure_boot_kernel", {})
+                lines.append(f"- Secure Boot (kernel) - {kernel.get('enabled', 'unknown')}")
+                for path, item in boot.get("boot_signatures", {}).get("files", {}).items():
+                    lines.append(f"- Windows copy {path} - {item['validation']}")
+                lines.append("- Active boot chain unverified")
+            if "checked_instances" in report.get("acpi", {}):
+                acpi = report["acpi"]
+                lines.append(f"- ACPI checksums - {acpi['valid_checksums']} valid, "
+                             f"{acpi['invalid_checksums']} invalid, "
+                             f"{acpi['instances'] - acpi['checked_instances']} unchecked")
             for cell in report.get("battery", {}).get("batteries", []):
                 lines.append(f"- Capacity (%) - {cell['health_pct']}")
             for key, src in report.get("history", {}).get("sources", {}).items():
@@ -308,7 +323,11 @@ def cmd_hw_dissect(cmd: str) -> None:
 def cmd_net_conns(cmd: str) -> None:
     """bintra net-conns"""
     parser = argparse.ArgumentParser(prog="bintra net-conns", description="Audit TCP and optional UDP endpoints.")
-    parser.add_argument("--udp", action="store_true", help="Include UDP endpoints from netstat")
+    parser.add_argument("--udp", action="store_true", help="Include native UDP endpoints")
+    for flag in ("neighbors", "owners", "dns", "timeline", "assess-evidence"):
+        parser.add_argument("--" + flag, action="store_true")
+    parser.add_argument("--traffic-ms", type=int, help="Sample interface counters for 100..5000 ms")
+    parser.add_argument("--history-days", type=int, help="Host event history (0..3650 days, 0 for retained)")
     parser.add_argument("--local-port", type=int, help="Local TCP or UDP port (1..65535)")
     parser.add_argument("command")
     parser.add_argument("--pid", type=int, default=None, help="Filter by owning process PID")
@@ -323,13 +342,11 @@ def cmd_net_conns(cmd: str) -> None:
         capability=Capability.DEVICE_QUERY,
         access_mode="QUERY",
     )
-    from windows_intelligence import NetworkHardwareInspector
-    if args.local_port is not None and not 1 <= args.local_port <= 65535:
-        parser.error("--local-port must be 1..65535")
-    report = NetworkHardwareInspector.audit_tcp_connections(pid=args.pid, local_port_filter=args.local_port)
-    if args.udp:
-        from windows_intelligence.system_introspection.native_evidence import add_udp
-        add_udp(report, args.pid, args.local_port)
+    from windows_intelligence.system_introspection.network_evidence import audit
+    try:
+        report = audit(**{k: v for k, v in vars(args).items() if k not in ("format", "command")})
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.format == "md":
         print_intro(cmd, report)
         lines = [
@@ -347,6 +364,13 @@ def cmd_net_conns(cmd: str) -> None:
             lines.append(f"\n## UDP - {report['udp']['status']}")
             for row in report["udp"].get("endpoints", []):
                 lines.append(f"- PID {row['pid']} {row['local_address']}")
+        for section in ("owners", "routes", "neighbors", "dns", "traffic", "history"):
+            if section in report:
+                data = report[section]
+                count = data.get("event_count", len(data.get("rows", data.get("matches", []))))
+                lines.append(f"- {section} ({data['status']}) {count}")
+        if "assessment" in report:
+            lines.append("- Gaps " + ", ".join(report["assessment"]["gaps"]))
         print("\n".join(lines))
     else:
         print(render(cmd, report, indent=2, ensure_ascii=False))
@@ -358,28 +382,28 @@ def cmd_driver_audit(cmd: str) -> None:
     parser = argparse.ArgumentParser(description="Kernel driver introspection via PSAPI")
     parser.add_argument("command")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--driver-name-filter")
     args = parser.parse_args()
-
-    report = KernelDriverInspector.audit_drivers()
+    if args.offset < 0 or (args.limit is not None and not 1 <= args.limit <= 256):
+        parser.error("offset must be nonnegative and limit must be 1..256")
+    report = KernelDriverInspector.audit_drivers(offset=args.offset, limit=args.limit,
+                                                 driver_name_filter=args.driver_name_filter)
     if args.format == "md":
         print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "total_drivers_loaded" not in report:
             lines = [
                 "# Kernel Drivers Introspection (PSAPI)",
                 f"- **Status:** `{report.get('status', 'unavailable')}`",
-                f"- **Note:** {report.get('message', 'Kernel driver audit requires a Windows NT host.')}",
+                f"- **Note:** {report.get('reason', 'unavailable')}",
             ]
         else:
-            lines = [
-                "# Kernel Drivers Introspection (PSAPI)",
-                f"- **Total Drivers Loaded:** {report.get('total_drivers_loaded', 0)}",
-                f"- **Graphics Drivers:** {len(report.get('graphics_drivers', []))}",
-                f"- **Audio Drivers:** {len(report.get('audio_drivers', []))}",
-                "",
-                "## Critical Graphics & Display Driver Bases:"
-            ]
-            for g in report.get("graphics_drivers", []):
-                lines.append(f"- **`{g.get('driver_name')}`**: Base `{g.get('kernel_image_base')}` (Path: `{g.get('file_path')}`)")
+            lines = [f"# Kernel drivers ({report['status']})", f"- Loaded: {report['total_drivers_loaded']}"]
+            if "drivers" in report:
+                lines.append(f"- Matches: {report['matched_count']}, next offset: {report['next_offset']}")
+            for row in report.get("drivers", report.get("graphics_drivers", [])):
+                lines.append(f"- {row['driver_name']} ({row['file_path']})")
         print("\n".join(lines))
     else:
         print(render(cmd, report, indent=2, ensure_ascii=False))

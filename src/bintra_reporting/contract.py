@@ -202,6 +202,17 @@ def report(tool, raw, shown=None, mode="full"):
         elif status not in ("", "success", "ok", "completed", "validated", "matched", "cached", "stopped"):
             coverage = "partial"
             issues.append({"code": "status_unknown"})
+        if tool == "bintra_deobfuscate_binary" and raw.get("analysis_coverage") == "none":
+            coverage = "none"
+            issues.append({"code": "unavailable"})
+        if tool == "bintra_process_resource_audit" and coverage == "complete":
+            counts = raw.get("telemetry_counts") or {}
+            if raw.get("telemetry_status") == "partial" or any(k != "success" and v for k, v in counts.items()):
+                coverage = "partial"
+                issues.append({"code": "partial"})
+        if tool == "bintra_driver_audit" and coverage == "complete" and raw.get("unresolved_files"):
+            coverage = "partial"
+            issues.append({"code": "partial"})
         if tool == "bintra_inspect_binary":
             if raw.get("format") == "PE" and raw.get("sections_count") == 0:
                 coverage = "partial"

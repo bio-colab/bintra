@@ -143,7 +143,8 @@ Run the suite before submitting a change. Report the interpreter, OS, skipped ch
 
 ### Run Full Test Suite
 ```powershell
-python -m unittest discover -s tests -p "test_*.py"
+python -m pip install -e ".[dev]"
+python -m pytest tests -q -rs
 ```
 
 Or via `pytest`:

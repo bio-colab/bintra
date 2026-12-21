@@ -627,7 +627,13 @@ class BintraMcpServer(
             return result_data
 
         data = dict(result_data)
-        if tool_name == "bintra_sensory_audit" and (compact or summary_only):
+        if tool_name == "bintra_inspect_binary" and (compact or summary_only):
+            signature = data.get("security_authenticode")
+            if isinstance(signature, dict) and not signature.get("error"):
+                data["security_authenticode"] = {k: v for k, v in signature.items()
+                                                 if k not in ("certificate_chain", "primary_signer", "notice")}
+                data["_signature_view"] = "summary"
+        elif tool_name == "bintra_sensory_audit" and (compact or summary_only):
             senses = data.get("senses")
             if isinstance(senses, dict):
                 condensed = {}
@@ -786,6 +792,34 @@ class BintraMcpServer(
                 "isError": True
             })
 
+    @staticmethod
+    def _budget_binary(result, text, pretty):
+        # Apply the budget to the payload, preserving the versioned envelope.
+        budget = 4096
+        if len(text.encode("utf-8")) <= budget or estimate_tokens(text) <= budget:
+            return result, text
+        envelope = result.get("schema_version") == "1.0" and "view" in result and "data" in result
+        payload = result["data"] if envelope else result
+        for limit in (16, 6, 2, 1, 0):
+            if limit:
+                shown, stats = prune_payload(payload, max_list_items=limit, max_str_len=512)
+                shown["_output_budget"] = dict(estimated_tokens=budget, **stats)
+            else:
+                shown = {k: payload[k] for k in ("status", "format", "sha256", "file_size",
+                         "opaque_predicates_detected", "identical_bytes", "changed_bytes",
+                         "audit_degraded", "audit_tamper_detected") if k in payload}
+                shown["_output_budget"] = dict(estimated_tokens=budget, details_omitted=True)
+            if envelope:
+                view = dict(result["view"], mode="compact")
+                view["omissions"] = [*view["omissions"], {"path": "/data", "reason": "output_budget"}]
+                candidate = dict(result, data=shown, view=view)
+            else:
+                candidate = shown
+            serialized = contract.serialize(candidate, pretty)
+            if estimate_tokens(serialized) <= budget:
+                return candidate, serialized
+        return candidate, serialized
+
     def _format_tool_result(self, tool_name, args, raw_result_data, *, single=False):
         """Render a completed call without invoking the producer a second time."""
         from security import AuditLogger
@@ -809,6 +843,10 @@ class BintraMcpServer(
                 mode = "compact"
             result_data = contract.report(tool_name, raw_result_data, result_data, mode)
         serialized_text = contract.serialize(result_data, pretty_print)
+        if (tool_name in {"bintra_deobfuscate_binary", "bintra_inspect_binary", "bintra_scan_hybrid",
+                          "bintra_binary_diff", "bintra_sensory_audit", "bintra_triage_binary"}
+                and isinstance(result_data, dict) and not signals_failure(result_data)):
+            result_data, serialized_text = self._budget_binary(result_data, serialized_text, pretty_print)
         call_stats = self.token_tracker.record_tool_call(
             tool_name=tool_name,
             args_text=json.dumps(args, separators=(",", ":"), ensure_ascii=False),

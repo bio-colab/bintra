@@ -1,6 +1,6 @@
 # Bintra Safety Policy & Non-Destructive Execution Contract
 
-**Version:** 1.2.0  
+**Version:** 1.3.0
 **Status:** Active & Mandatory  
 **Applies To:** All MCP Tools, Unified CLI Subcommands, Intelligence Providers, and Autonomous Agents
 

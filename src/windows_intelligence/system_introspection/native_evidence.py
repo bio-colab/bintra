@@ -1,7 +1,6 @@
 """Optional local Windows evidence. Keep native output and host identifiers out of history."""
 from collections import Counter
 from datetime import datetime
-import ipaddress
 import os
 from pathlib import Path
 import re
@@ -20,33 +19,9 @@ def _run(exe, *args):
 def _collect(source, fn):
     try:
         return {"source": source, "status": "success", **fn()}
-    except (OSError, subprocess.SubprocessError, ET.ParseError, ValueError, KeyError) as exc:
+    except (OSError, subprocess.SubprocessError, ET.ParseError, ValueError, KeyError, AttributeError) as exc:
         return {"source": source, "status": "error", "error_code": type(exc).__name__,
                 "native_code": getattr(exc, "returncode", getattr(exc, "winerror", None))}
-
-
-def _udp(data, pid, port):
-    rows = []
-    invalid = 0
-    for line in data.decode("ascii", errors="replace").splitlines():
-        fields = line.split()
-        if not fields or fields[0] != "UDP":
-            continue
-        try:
-            _, endpoint, _, owner = fields
-            host, number = endpoint.rsplit(":", 1)
-            address = ipaddress.ip_address(host.strip("[]"))
-            number, owner = int(number), int(owner)
-            if not 0 <= number <= 65535 or owner < 0:
-                raise ValueError
-        except ValueError:
-            invalid += 1
-            continue
-        if (pid is None or pid == owner) and (port is None or port == number):
-            rows.append(dict(pid=owner, local_address=endpoint, local_ip=str(address),
-                             local_port=number, family=f"IPv{address.version}"))
-    return {"status": "partial" if invalid else "success", "invalid_rows": invalid,
-            "total_endpoints": len(rows), "endpoints": rows}
 
 
 def _attach(report, key, data):
@@ -57,8 +32,8 @@ def _attach(report, key, data):
 
 def add_udp(report, pid=None, port=None):
     if os.name == "nt":
-        _attach(report, "udp", _collect("netstat -ano", lambda: _udp(
-            _run("netstat.exe", "-ano"), pid, port)))
+        from .network_tables import udp
+        _attach(report, "udp", _collect("GetExtendedUdpTable", lambda: udp(pid, port)))
     return report
 
 
@@ -137,15 +112,19 @@ def _time(stamp):
 
 def _events(key, days, index):
     channel, kinds = CHANNELS[key]
-    tests = [f"EventID={n}" if key != "power" else
+    return _summarize(key, _event_root(channel, kinds, days, key == "power"), index)
+
+
+def _event_root(channel, kinds, days, power=False, limit=LIMIT):
+    tests = [f"EventID={n}" if not power else
              f"(Provider[@Name='{PROVIDERS[n]}'] and EventID={n})" for n in kinds]
     query = "*[System[(" + " or ".join(tests) + ")"
     if days:
         query += f" and TimeCreated[timediff(@SystemTime) <= {days * 86400000}]"
     raw = _run("wevtutil.exe", "qe", channel, "/q:" + query + "]]", "/rd:true",
-               f"/c:{LIMIT + 1}", "/f:xml", "/e:Events", "/uni:true")
+               f"/c:{limit + 1}", "/f:xml", "/e:Events", "/uni:true")
     xml = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", raw.decode("utf-16"))
-    return _summarize(key, ET.fromstring(xml), index)
+    return ET.fromstring(xml)
 
 
 def _summarize(key, root, index=None):
@@ -265,7 +244,8 @@ def _history(days, include_timeline=False):
     return result
 
 
-def enrich_hardware(report, *, storage=False, battery=False, history_days=None, timeline=False, assess_evidence=False):
+def enrich_hardware(report, *, boot=False, firmware=False, acpi=False,
+                    storage=False, battery=False, history_days=None, timeline=False, assess_evidence=False):
     from .device_inspector import NativeDeviceInspector
     if os.name != "nt":
         return report
@@ -273,6 +253,11 @@ def enrich_hardware(report, *, storage=False, battery=False, history_days=None, 
         history_days = 30
     if history_days is not None and (type(history_days) is not int or not 0 <= history_days <= 3650):
         raise ValueError("history_days must be 0..3650")
+    if boot or firmware or acpi:
+        from .platform_evidence import collect
+        for name, enabled in (("boot", boot), ("firmware", firmware), ("acpi", acpi)):
+            if enabled:
+                _attach(report, name, collect(name))
     if storage:
         _attach(report, "storage_devices", NativeDeviceInspector.audit_storage_devices())
     if battery:

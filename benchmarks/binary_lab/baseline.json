@@ -1,0 +1,295 @@
+{
+  "encoding": "cl100k_base",
+  "response_only": true,
+  "metadata_equal": true,
+  "tokens": {
+    "inspect_full": 771,
+    "inspect_compact": 771,
+    "inspect_fields": 50,
+    "python_metadata": 50,
+    "sensory_full": 1084,
+    "sensory_summary": 760,
+    "hex_whole": 33063,
+    "reference_delta": 19,
+    "reference_section_answers": 18,
+    "bintra_section_answers": 18,
+    "adjacent_hex_whole": 33064
+  },
+  "smell": {
+    "opaque_predicates_sniffed": 3,
+    "embedded_ai_assets_sniffed": 0,
+    "shannon_entropy_bits": 6.4635,
+    "packed_or_encrypted_scent": false
+  },
+  "sections": [
+    [
+      ".text",
+      512,
+      512
+    ],
+    [
+      ".rdata",
+      1024,
+      32768
+    ]
+  ],
+  "branches": {
+    "reference": [
+      true,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null
+    ],
+    "bintra": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null
+    ],
+    "synthetic_pcode": {
+      "quadratic": 0,
+      "xor_same": 1,
+      "xor_different": 0
+    },
+    "tp": 3,
+    "fn": 6,
+    "fp": 0,
+    "wrong_direction": 0
+  },
+  "entropy": [
+    {
+      "offset": 1024,
+      "bits": -0.0,
+      "scent": false,
+      "label": "zero"
+    },
+    {
+      "offset": 5120,
+      "bits": -0.0,
+      "scent": false,
+      "label": "padding"
+    },
+    {
+      "offset": 9216,
+      "bits": 4.0,
+      "scent": false,
+      "label": "nibble_ramp"
+    },
+    {
+      "offset": 13312,
+      "bits": 8.0,
+      "scent": true,
+      "label": "byte_ramp"
+    },
+    {
+      "offset": 17408,
+      "bits": 7.956419,
+      "scent": true,
+      "label": "sorted_histogram"
+    },
+    {
+      "offset": 21504,
+      "bits": 7.956419,
+      "scent": true,
+      "label": "seeded_noise"
+    },
+    {
+      "offset": 25600,
+      "bits": 7.956419,
+      "scent": true,
+      "label": "bitwise_relabel"
+    },
+    {
+      "offset": 29696,
+      "bits": 2.0,
+      "scent": false,
+      "label": "data_lookalike"
+    }
+  ],
+  "boundary": {
+    "stages.bin": {
+      "default": {
+        "tokens": 439,
+        "analyzed": 4096,
+        "reported": 3,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "compact": {
+        "tokens": 439,
+        "analyzed": 4096,
+        "reported": 3,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "limit3": {
+        "tokens": 439,
+        "analyzed": 4096,
+        "reported": 3,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "section": {
+        "tokens": 437,
+        "analyzed": 512,
+        "reported": 3,
+        "returned": 3,
+        "outside_code_returned": 0
+      }
+    },
+    "adjacent.bin": {
+      "default": {
+        "tokens": 89976,
+        "analyzed": 4096,
+        "reported": 899,
+        "returned": 899,
+        "outside_code_returned": 896
+      },
+      "compact": {
+        "tokens": 2133,
+        "analyzed": 4096,
+        "reported": 899,
+        "returned": 20,
+        "outside_code_returned": 17
+      },
+      "limit3": {
+        "tokens": 459,
+        "analyzed": 4096,
+        "reported": 899,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "section": {
+        "tokens": 437,
+        "analyzed": 512,
+        "reported": 3,
+        "returned": 3,
+        "outside_code_returned": 0
+      }
+    }
+  },
+  "maps": {
+    "map_be.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [],
+      "three_response_tokens": 1043,
+      "reference_grid": [
+        3440,
+        ">",
+        256
+      ],
+      "guided_tokens": 615,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9123,
+      "window_hex_tokens": 538
+    },
+    "map_cut.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [],
+      "three_response_tokens": 1036,
+      "reference_grid": null
+    },
+    "map_delta.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [],
+      "three_response_tokens": 1037,
+      "reference_grid": [
+        3440,
+        "<",
+        256
+      ],
+      "guided_tokens": 612,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9117,
+      "window_hex_tokens": 535
+    },
+    "map_le.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [],
+      "three_response_tokens": 1036,
+      "reference_grid": [
+        3440,
+        "<",
+        256
+      ],
+      "guided_tokens": 613,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9118,
+      "window_hex_tokens": 536
+    }
+  },
+  "reference_changes": [
+    [
+      3,
+      5,
+      120
+    ],
+    [
+      12,
+      9,
+      -180
+    ],
+    [
+      6,
+      13,
+      140
+    ]
+  ],
+  "warm_map_ms": {
+    "map_be.bin": {
+      "reference_ms": 0.1657,
+      "bintra_ms": 0.2169
+    },
+    "map_delta.bin": {
+      "reference_ms": 0.15,
+      "bintra_ms": 0.1917
+    },
+    "map_le.bin": {
+      "reference_ms": 0.149,
+      "bintra_ms": 0.1909
+    }
+  },
+  "map_diff": {
+    "status": "error",
+    "error": "Not a valid PE file (missing MZ header)."
+  },
+  "warm_median_11": {
+    "metadata": {
+      "reference_ms": 0.1601,
+      "bintra_ms": 0.2155
+    },
+    "entropy_33KiB": {
+      "reference_ms": 1.5296,
+      "bintra_ms": 0.0911
+    },
+    "branches_16": {
+      "reference_ms": 1.8448,
+      "bintra_ms": 4.6431
+    }
+  },
+  "verified_fixture_hashes": 6
+}

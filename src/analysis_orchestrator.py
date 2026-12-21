@@ -973,9 +973,8 @@ class BinaryTriageOrchestrator:
                     entropy = round(sum(float(s["shannon_entropy"]) * max(1, int(s.get("raw_size", 0))) for s in secs) / total_raw, 4)
             if isinstance(entropy, (int, float)):
                 observed_facts.append(f"Observed Shannon entropy: {entropy:.2f}")
-                if entropy >= 7.2:
-                    heuristic_indicators.append("HIGH_ENTROPY_PACKED_OR_ENCRYPTED_SUSPECTED")
-                    recommended_next_tools.append("bintra_deobfuscate_binary")
+                if entropy > 7.2:
+                    heuristic_indicators.append("HIGH_BYTE_ENTROPY")
 
         if slack_res and isinstance(slack_res, dict):
             if slack_res.get("has_trailing_slack"):
@@ -1030,7 +1029,7 @@ class BinaryTriageOrchestrator:
                 heuristic_indicators.append("CONTROL_FLOW_FLATTENING_DETECTED")
                 recommended_next_tools.append("bintra_ghidra_headless")
             op_cnt = deobf.get("opaque_predicates_detected", 0)
-            if isinstance(op_cnt, int) and op_cnt > 0:
+            if isinstance(op_cnt, int) and op_cnt > 0 and deobf.get("predicate_scope") != "unverified_raw_pattern":
                 heuristic_indicators.append(f"OPAQUE_PREDICATES_DETECTED:{op_cnt}")
 
         if crash_rca and isinstance(crash_rca, dict):

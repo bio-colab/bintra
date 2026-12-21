@@ -802,6 +802,9 @@ class PcodeSSAAnalyzer:
                             dead_op_indices.add(j)
                             break
 
+        if allow_local and not basic_blocks:
+            from binary_patterns import pcode_parity
+            evidence_dossiers.extend(pcode_parity(pcode_ops))
         return {
             "total_pcode_ops": len(pcode_ops),
             "evidence_dossiers_count": len(evidence_dossiers),

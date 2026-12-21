@@ -21,6 +21,7 @@ import numpy as np
 
 from security._win32 import open_read, streaming_file_sha256
 from security.file_metadata import file_metadata
+from binary_patterns import distribution, executable_window, parity_branches, summarize_predicates
 
 try:
     from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32, CS_ARCH_ARM64, CS_MODE_ARM
@@ -129,7 +130,11 @@ class BinaryFormatInspector:
         elif BinaryFormatInspector._is_python_source(file_path):
             return BinaryFormatInspector._parse_python(file_path)
         else:
+            from binary_patterns import MAP_BYTES, raw_profile
+            with open_read(file_path) as stream:
+                profile = raw_profile(stream.read(MAP_BYTES), size)
             return {
+                **profile,
                 "format": "RAW_BINARY",
                 "size": size,
                 "sha256": BinaryFormatInspector.compute_sha256(file_path)
@@ -378,6 +383,7 @@ class BinaryFormatInspector:
                 vsize, vaddr, raw_size, raw_ptr, _, _, _, _, chars = struct.unpack("<IIIIIIHHI", sec_bytes[8:])
 
                 sec_entropy = 0.0
+                sample = b""
                 if raw_ptr > 0 and raw_size > 0 and raw_ptr + raw_size <= file_size:
                     f.seek(raw_ptr)
                     sample = f.read(min(raw_size, 262144))
@@ -392,7 +398,9 @@ class BinaryFormatInspector:
                     "is_executable": bool(chars & BinaryFormatInspector.IMAGE_SCN_MEM_EXECUTE),
                     "is_writable": bool(chars & BinaryFormatInspector.IMAGE_SCN_MEM_WRITE),
                     "shannon_entropy": sec_entropy,
-                    "is_likely_packed": sec_entropy > 7.2,
+                    "is_likely_packed": None,
+                    "high_entropy": sec_entropy > 7.2,
+                    "distribution": distribution(sample),
                     "characteristics": hex(chars)
                 })
 
@@ -1272,147 +1280,30 @@ class ContinuousDeobfuscator:
                         # Look ahead through flag-safe instructions (mov, movzx, movsx, movsxd, lea, nop)
                         for next_idx in range(idx + 1, min(idx + 4, len(instructions))):
                             next_insn = instructions[next_idx]
+                            prev = instructions[next_idx-1]
+                            if next_insn.address != prev.address + prev.size:
+                                break
                             next_m = next_insn.mnemonic.lower()
                             if next_m in ("jz", "je", "jnz", "jne"):
                                 total_len = (next_insn.address + next_insn.size) - insn.address
-                                if next_m in ("jz", "je"):
-                                    findings.append({
-                                        "type": "OPAQUE_PREDICATE_ALWAYS_TRUE",
-                                        "offset": insn.address,
-                                        "length": total_len,
-                                        "zeroing_instruction": desc,
-                                        "jump_type": f"{next_m.upper()} (Zero Flag set by zeroing)",
-                                        "description": f"{desc} guarantees ZF=1. {next_m.upper()} is ALWAYS taken. Fallthrough branch is dead code.",
-                                        "target_rel_offset": next_insn.op_str,
-                                        "suggested_simplification": f"JMP to target ({next_insn.op_str}) or NOP fallthrough"
-                                    })
-                                else:
-                                    findings.append({
-                                        "type": "OPAQUE_PREDICATE_ALWAYS_FALSE",
-                                        "offset": insn.address,
-                                        "length": total_len,
-                                        "zeroing_instruction": desc,
-                                        "jump_type": f"{next_m.upper()} (Zero Flag set by zeroing)",
-                                        "description": f"{desc} guarantees ZF=1. {next_m.upper()} is NEVER taken. Jump target is dead code.",
-                                        "target_rel_offset": next_insn.op_str,
-                                        "suggested_simplification": f"Replace {next_m.upper()} with NOPs"
-                                    })
+                                taken = next_m in ("jz", "je")
+                                findings.append({
+                                    "type": "OPAQUE_PREDICATE_ALWAYS_" + str(taken).upper(),
+                                    "offset": insn.address, "length": total_len,
+                                    "zeroing_instruction": desc, "jump_type": next_m.upper(),
+                                    "scope": "local_sequence",
+                                    "target_rel_offset": next_insn.op_str,
+                                })
                                 break
                             elif next_m in ("mov", "movzx", "movsx", "movsxd", "lea", "nop"):
                                 continue
                             else:
                                 break
-                return findings
-            except Exception:
-                pass
-
-        # Fallback linear scanner
-        i = 0
-        n = len(code_bytes)
-        while i < n - 3:
-            rex_prefix: Optional[int] = None
-            insn_start = i
-            if 0x40 <= code_bytes[i] <= 0x4F and i + 2 < n:
-                rex_prefix = code_bytes[i]
-                op_idx = i + 1
-            else:
-                op_idx = i
-
-            if op_idx + 1 >= n:
-                break
-
-            prefix_len = 1 if rex_prefix is not None else 0
-            b0 = code_bytes[op_idx]
-            b1 = code_bytes[op_idx + 1]
-            is_arith = b0 in (0x31, 0x33, 0x29, 0x2B)
-            insn_len = prefix_len + 2
-
-            is_zero, desc = ContinuousDeobfuscator.is_register_zeroing(
-                b0, b1, rex_prefix=rex_prefix
-            )
-            if is_zero:
-                # Lookahead through flag-preserving instructions (NOP, MOV)
-                cur_pos = op_idx + 2
-                lookahead_steps = 0
-                found_jcc = False
-                while cur_pos < n and lookahead_steps < 3:
-                    b_cur = code_bytes[cur_pos]
-                    if b_cur == 0x90:  # NOP
-                        cur_pos += 1
-                        lookahead_steps += 1
-                        continue
-                    elif 0xB8 <= b_cur <= 0xBF and cur_pos + 5 <= n:  # MOV reg32, imm32
-                        cur_pos += 5
-                        lookahead_steps += 1
-                        continue
-                    elif b_cur in (0x89, 0x8B) and cur_pos + 2 <= n:  # MOV reg, reg (Mod=11)
-                        if (code_bytes[cur_pos + 1] >> 6) == 3:
-                            cur_pos += 2
-                            lookahead_steps += 1
-                            continue
-                        break
-                    elif b_cur == 0x74 and cur_pos + 1 < n:  # JZ / JE rel8
-                        offset = struct.unpack("b", bytes([code_bytes[cur_pos + 1]]))[0]
-                        total_len = (cur_pos + 2) - insn_start
-                        findings.append({
-                            "type": "OPAQUE_PREDICATE_ALWAYS_TRUE",
-                            "offset": insn_start,
-                            "length": total_len,
-                            "zeroing_instruction": desc,
-                            "jump_type": "JZ (Zero Flag set by zeroing)",
-                            "description": f"{desc} guarantees ZF=1. JZ is ALWAYS taken. Fallthrough branch is dead code.",
-                            "target_rel_offset": offset,
-                            "suggested_simplification": f"JMP to target offset (+{offset}) or NOP fallthrough"
-                        })
-                        i = cur_pos + 2
-                        found_jcc = True
-                        break
-                    elif b_cur == 0x75 and cur_pos + 1 < n:  # JNZ / JNE rel8
-                        total_len = (cur_pos + 2) - insn_start
-                        findings.append({
-                            "type": "OPAQUE_PREDICATE_ALWAYS_FALSE",
-                            "offset": insn_start,
-                            "length": total_len,
-                            "zeroing_instruction": desc,
-                            "jump_type": "JNZ (Zero Flag set by zeroing)",
-                            "description": f"{desc} guarantees ZF=1. JNZ is NEVER taken. Jump target is dead code.",
-                            "suggested_simplification": "Replace JNZ with 2x NOP (0x90)"
-                        })
-                        i = cur_pos + 2
-                        found_jcc = True
-                        break
-                    elif b_cur == 0x0F and cur_pos + 5 <= n and code_bytes[cur_pos + 1] in (0x84, 0x85):
-                        is_jz = (code_bytes[cur_pos + 1] == 0x84)
-                        rel32 = struct.unpack("<i", code_bytes[cur_pos + 2:cur_pos + 6])[0]
-                        total_len = (cur_pos + 6) - insn_start
-                        jname = "JZ" if is_jz else "JNZ"
-                        ttype = "OPAQUE_PREDICATE_ALWAYS_TRUE" if is_jz else "OPAQUE_PREDICATE_ALWAYS_FALSE"
-                        findings.append({
-                            "type": ttype,
-                            "offset": insn_start,
-                            "length": total_len,
-                            "zeroing_instruction": desc,
-                            "jump_type": f"{jname} (Zero Flag set by zeroing)",
-                            "description": f"{desc} guarantees ZF=1. {jname} is {'ALWAYS' if is_jz else 'NEVER'} taken. {'Fallthrough branch' if is_jz else 'Jump target'} is dead code.",
-                            "target_rel_offset": rel32,
-                            "suggested_simplification": f"JMP to target offset (+{rel32}) or NOP fallthrough" if is_jz else f"Replace {jname} with 6x NOP (0x90)"
-                        })
-                        i = cur_pos + 6
-                        found_jcc = True
-                        break
-                    else:
-                        break
-
-                if found_jcc:
-                    continue
-
-            # Advance by instruction length if valid arithmetic instruction was inspected, avoiding misaligned rescan
-            if is_arith:
-                i = insn_start + insn_len
-            else:
-                i += 1
-
-        return findings
+                findings.extend(parity_branches(instructions))
+                return sorted(findings, key=lambda row: row["offset"])
+            except (ValueError, IndexError) as exc:
+                raise ValueError("Instruction decoding failed") from exc
+        raise RuntimeError("Capstone required for instruction-boundary analysis")
 
     @staticmethod
     def detect_control_flow_flattening(
@@ -1676,14 +1567,19 @@ class ContinuousDeobfuscator:
     ) -> Dict[str, Any]:
         predicates = ContinuousDeobfuscator.analyze_opaque_predicates(code_bytes, is_64bit=is_64bit)
         cff_analysis = ContinuousDeobfuscator.detect_control_flow_flattening(code_bytes, is_64bit=is_64bit)
-        dead_bytes = sum(p["length"] for p in predicates)
+        details, coverage = summarize_predicates(predicates)
+        states = cff_analysis["detected_state_states"]
+        if len(states) > 32:
+            cff_analysis["states_omitted"] = len(states) - 32
+            cff_analysis["detected_state_states"] = states[:32]
         return {
             "total_bytes_analyzed": len(code_bytes),
             "opaque_predicates_detected": len(predicates),
-            "dead_instruction_bytes": dead_bytes,
-            "predicates": predicates,
+            "dead_instruction_bytes": None,
+            "predicates": details,
+            **coverage,
             "control_flow_flattening": cff_analysis,
-            "complexity_reduction_percentage": round((dead_bytes / max(len(code_bytes), 1)) * 100, 2)
+            "complexity_reduction_percentage": None
         }
 
     @staticmethod
@@ -1815,31 +1711,34 @@ class ContinuousDeobfuscator:
         if pe_info.get("format") == "PE" and pe_info.get("pe_type") == "PE32 (32-bit)":
             is_64bit = False
 
-        actual_offset = offset
-        if actual_offset is None:
-            if pe_info.get("format") == "PE" and pe_info.get("entry_point_file_offset"):
-                actual_offset = int(pe_info["entry_point_file_offset"], 16)
-            elif pe_info.get("sections"):
-                for sec in pe_info["sections"]:
-                    if sec.get("is_executable"):
-                        actual_offset = int(sec["raw_offset"])
-                        break
-            if actual_offset is None:
-                actual_offset = 0
-
         file_sz = os.path.getsize(file_path)
+        if pe_info.get("format") == "PE" and pe_info.get("machine", "").startswith(("ARM", "Unknown")):
+            return dict(status="unsupported", reason="unsupported_instruction_set", analysis_coverage="none",
+                        opaque_predicates_detected=None, predicates=[], control_flow_flattening={})
+        if offset is None and pe_info.get("format") == "RAW_BINARY" and pe_info.get("maps", {}).get("candidates"):
+            return dict(status="skipped", reason="structured_data", analysis_coverage="none",
+                        opaque_predicates_detected=None, predicates=[], control_flow_flattening={})
+        if offset is None and pe_info.get("format") == "PE" and not any(
+                s.get("is_executable") and 0 < s.get("raw_offset", 0) < file_sz and s.get("raw_size")
+                for s in pe_info.get("sections", [])):
+            return dict(status="ok", analysis_coverage="none", reason="no_executable_section",
+                        analysis_file_offset=None, analysis_window_size=0, total_bytes_analyzed=0,
+                        opaque_predicates_detected=None, predicates=[], control_flow_flattening={})
+        actual_offset, window = executable_window(pe_info, file_sz, offset, length)
         if actual_offset < 0 or actual_offset >= file_sz:
             raise ValueError(f"Offset 0x{actual_offset:X} out of range [0, 0x{file_sz:X})")
 
         with open(file_path, "rb") as f:
             f.seek(actual_offset)
-            code_bytes = f.read(min(length, 65536))
+            code_bytes = f.read(window)
 
         res = ContinuousDeobfuscator.deobfuscate_cfg(code_bytes, is_64bit=is_64bit)
         res["status"] = "ok"
         res["source_file"] = file_path
         res["analysis_file_offset"] = hex(actual_offset)
         res["analysis_window_size"] = len(code_bytes)
+        if pe_info.get("format") != "PE":
+            res["predicate_scope"] = "unverified_raw_pattern"
         res["total_file_size"] = file_sz
         res["is_truncated"] = (actual_offset + len(code_bytes)) < file_sz
         res["truncated"] = res["is_truncated"]
@@ -2880,6 +2779,7 @@ class HybridBinaryDissector:
             "python_markers": frozen_info["markers"],
             "embedded_logic_assets_count": len(findings),
             "overall_shannon_entropy": overall_entropy,
+            "distribution": distribution(data),
             "findings": findings
         }
 
@@ -2908,13 +2808,12 @@ class SensoryCortex:
             info = info if info is not None else BinaryFormatInspector.inspect(file_path)
             with open(file_path, "rb") as f:
                 if info.get("format") == "PE":
-                    for sec in info.get("sections", []):
-                        if sec.get("is_executable") and sec["raw_size"] > 0:
-                            f.seek(sec["raw_offset"])
-                            sample = f.read(min(sec["raw_size"], 4096))
-                            if sample:
-                                return sample
-                    f.seek(0)
+                    try:
+                        start, count = executable_window(info, os.fstat(f.fileno()).st_size, None, 4096)
+                    except ValueError:
+                        return b""
+                    f.seek(start)
+                    return f.read(count)
                 return f.read(1024)
         return bytes.fromhex("55 48 89 e5 48 31 c0 74 05 b8 55 00 00 00 5d c3")
 
@@ -3024,21 +2923,31 @@ class SensoryCortex:
         }
 
         # 4. Exploratory Smell
-        deob = ContinuousDeobfuscator.deobfuscate_cfg(code_sample) if include_deobfuscation else {}
+        raw_probe = bool(pe_info and pe_info.get("format") == "RAW_BINARY" and
+                         not pe_info.get("maps", {}).get("candidates"))
+        pe_code = bool(pe_info and pe_info.get("format") == "PE" and code_sample and
+                       pe_info.get("machine", "").startswith(("AMD64", "i386")))
+        deob = ContinuousDeobfuscator.deobfuscate_cfg(code_sample) if (
+            include_deobfuscation and (code_hex or pe_code or raw_probe)) else {}
         hybrid_count = 0 if include_hybrid_scan else None
         entropy_val = BinaryFormatInspector.compute_shannon_entropy(code_sample)
+        profile = distribution(code_sample)
         if include_hybrid_scan and file_path:
             hyb = hybrid_report if hybrid_report is not None else HybridBinaryDissector.scan_for_embedded_logic(file_path)
             hybrid_count = hyb["embedded_logic_assets_count"]
             entropy_val = hyb["overall_shannon_entropy"]
+            profile = hyb.get("distribution")
         senses_output["exploratory_smell"] = {
             "id": 4, "name_ar": "الشم الاستكشافي", "name_en": "Exploratory Smell",
             "present": True, "efficiency_score": 0.96, "importance_rank": 4,
             "telemetry": {
                 "opaque_predicates_sniffed": deob.get("opaque_predicates_detected"),
+                "predicate_scope": "unverified_raw_pattern" if raw_probe else "local_code" if deob else None,
                 "embedded_ai_assets_sniffed": hybrid_count,
                 "shannon_entropy_bits": round(entropy_val, 4),
-                "packed_or_encrypted_scent": entropy_val > 7.2,
+                "packed_or_encrypted_scent": None,
+                "high_entropy": entropy_val > 7.2,
+                "distribution": profile,
             }
         }
 

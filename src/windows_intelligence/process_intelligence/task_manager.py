@@ -13,6 +13,7 @@ Provides comprehensive, zero-dependency introspection matching and exceeding Win
 import os
 import sys
 import ctypes
+from collections import Counter
 import datetime
 import time
 from ctypes import wintypes
@@ -428,10 +429,9 @@ class TaskManagerInspector:
                 if not (exe_match or pid_match or img_match):
                     continue
 
-            p["working_set_mb"] = 0.0
-            p["commit_mb"] = 0.0
-            p["handle_count"] = 0
-            p["session_id"] = 0
+            for field in ("working_set_mb", "commit_mb", "handle_count", "session_id"):
+                p[field] = None
+            p["telemetry_status"] = "skipped_system" if pid <= 4 else "unavailable"
             p["architecture"] = "Unknown"
             p["user"] = "Unknown"
 
@@ -463,9 +463,19 @@ class TaskManagerInspector:
                             p["is_elevated"] = sec.get("is_elevated", False)
                     finally:
                         k32.CloseHandle(h)
+                    complete = all(p[k] is not None for k in ("working_set_mb", "handle_count", "session_id"))
+                    p["telemetry_status"] = "success" if complete else "partial"
+                else:
+                    error = k32.GetLastError() if hasattr(k32, "GetLastError") else None
+                    if isinstance(error, int):
+                        p["open_process_error"] = error
+                        if error == 5:
+                            p["telemetry_status"] = "access_denied"
 
             enriched.append(p)
 
+        from .process_counters import fill_missing
+        fill_missing(enriched)
         # Sorting
         sort_key_map = {
             "memory": lambda x: x.get("working_set_mb", 0.0),
@@ -476,13 +486,16 @@ class TaskManagerInspector:
             "name": lambda x: x.get("executable_name", "").lower(),
         }
         key_fn = sort_key_map.get(sort_by, sort_key_map["memory"])
-        sorted_procs = sorted(enriched, key=key_fn, reverse=reverse)
+        known = [row for row in enriched if key_fn(row) is not None]
+        known.sort(key=key_fn, reverse=reverse)
+        sorted_procs = known + [row for row in enriched if key_fn(row) is None]
 
         return {
             "status": "success",
             "total_processes": len(procs),
             "matched_processes": len(sorted_procs),
             "sort_by": sort_by,
+            "telemetry_counts": dict(Counter(row["telemetry_status"] for row in sorted_procs[:limit])),
             "processes": sorted_procs[:limit]
         }
 
@@ -601,7 +614,7 @@ class TaskManagerInspector:
             h_proc = k32.OpenProcess(cls.PROCESS_QUERY_LIMITED_INFORMATION, False, target_pid)
 
         # 2. Session ID
-        sess_id = 0
+        sess_id = None
         if hasattr(k32, "ProcessIdToSessionId"):
             s_val = wintypes.DWORD()
             if k32.ProcessIdToSessionId(target_pid, ctypes.byref(s_val)):
@@ -611,7 +624,7 @@ class TaskManagerInspector:
         cmd_line = None
         arch = "Unknown"
         sec_context = {"user": "Unknown", "is_elevated": False, "integrity_level": "Unknown", "integrity_rid": "0x0"}
-        handle_cnt = 0
+        handle_cnt = None
 
         if h_proc:
             cmd_line = cls._get_command_line(h_proc)
@@ -702,6 +715,7 @@ class TaskManagerInspector:
             "security": sec_context,
             "thread_count": thread_cnt,
             "handle_count": handle_cnt,
+            "telemetry_status": "success" if mem_info and handle_cnt is not None and sess_id is not None else "partial",
             "memory": mem_info,
             "cpu_and_timing": cpu_times,
             "io_counters": io_info,

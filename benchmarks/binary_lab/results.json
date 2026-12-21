@@ -1,0 +1,443 @@
+{
+  "encoding": "cl100k_base",
+  "response_only": true,
+  "metadata_equal": true,
+  "tokens": {
+    "inspect_full": 828,
+    "inspect_compact": 813,
+    "inspect_fields": 50,
+    "python_metadata": 50,
+    "sensory_full": 1119,
+    "sensory_summary": 795,
+    "hex_whole": 33063,
+    "reference_delta": 19,
+    "reference_section_answers": 18,
+    "bintra_section_answers": 18,
+    "adjacent_hex_whole": 33064,
+    "native_map_diff": 127
+  },
+  "smell": {
+    "opaque_predicates_sniffed": 9,
+    "predicate_scope": "local_code",
+    "embedded_ai_assets_sniffed": 0,
+    "shannon_entropy_bits": 6.4635,
+    "packed_or_encrypted_scent": null,
+    "high_entropy": false,
+    "distribution": {
+      "sample_bytes": 33792,
+      "period_bytes": null,
+      "nondecreasing": false,
+      "distinct_bytes": 256
+    }
+  },
+  "sections": [
+    [
+      ".text",
+      512,
+      512
+    ],
+    [
+      ".rdata",
+      1024,
+      32768
+    ]
+  ],
+  "branches": {
+    "reference": [
+      true,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null
+    ],
+    "bintra": [
+      true,
+      true,
+      true,
+      false,
+      false,
+      null,
+      null,
+      true,
+      null,
+      true,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null
+    ],
+    "synthetic_pcode": {
+      "quadratic": 1,
+      "xor_same": 1,
+      "xor_different": 0
+    },
+    "tp": 9,
+    "fn": 0,
+    "fp": 0,
+    "wrong_direction": 0
+  },
+  "entropy": [
+    {
+      "offset": 1024,
+      "bits": -0.0,
+      "high_entropy": false,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": 1,
+        "nondecreasing": true,
+        "distinct_bytes": 1
+      },
+      "scent": null,
+      "label": "zero"
+    },
+    {
+      "offset": 5120,
+      "bits": -0.0,
+      "high_entropy": false,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": 1,
+        "nondecreasing": true,
+        "distinct_bytes": 1
+      },
+      "scent": null,
+      "label": "padding"
+    },
+    {
+      "offset": 9216,
+      "bits": 4.0,
+      "high_entropy": false,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": 16,
+        "nondecreasing": false,
+        "distinct_bytes": 16
+      },
+      "scent": null,
+      "label": "nibble_ramp"
+    },
+    {
+      "offset": 13312,
+      "bits": 8.0,
+      "high_entropy": true,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": 256,
+        "nondecreasing": false,
+        "distinct_bytes": 256
+      },
+      "scent": null,
+      "label": "byte_ramp"
+    },
+    {
+      "offset": 17408,
+      "bits": 7.956419,
+      "high_entropy": true,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": null,
+        "nondecreasing": true,
+        "distinct_bytes": 256
+      },
+      "scent": null,
+      "label": "sorted_histogram"
+    },
+    {
+      "offset": 21504,
+      "bits": 7.956419,
+      "high_entropy": true,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": null,
+        "nondecreasing": false,
+        "distinct_bytes": 256
+      },
+      "scent": null,
+      "label": "seeded_noise"
+    },
+    {
+      "offset": 25600,
+      "bits": 7.956419,
+      "high_entropy": true,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": null,
+        "nondecreasing": false,
+        "distinct_bytes": 256
+      },
+      "scent": null,
+      "label": "bitwise_relabel"
+    },
+    {
+      "offset": 29696,
+      "bits": 2.0,
+      "high_entropy": false,
+      "distribution": {
+        "sample_bytes": 4096,
+        "period_bytes": 4,
+        "nondecreasing": false,
+        "distinct_bytes": 4
+      },
+      "scent": null,
+      "label": "data_lookalike"
+    }
+  ],
+  "boundary": {
+    "stages.bin": {
+      "default": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      },
+      "compact": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      },
+      "limit3": {
+        "tokens": 322,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "section": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      }
+    },
+    "adjacent.bin": {
+      "default": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      },
+      "compact": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      },
+      "limit3": {
+        "tokens": 322,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 3,
+        "outside_code_returned": 0
+      },
+      "section": {
+        "tokens": 606,
+        "analyzed": 512,
+        "reported": 9,
+        "returned": 9,
+        "outside_code_returned": 0
+      }
+    }
+  },
+  "maps": {
+    "map_be.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [
+        "x_axis",
+        "y_axis"
+      ],
+      "three_response_tokens": 1290,
+      "reference_grid": [
+        3440,
+        ">",
+        256
+      ],
+      "native_candidates": 1,
+      "incomplete_grid": false,
+      "native_grid": [
+        3440,
+        ">",
+        [
+          16,
+          16
+        ]
+      ],
+      "guided_tokens": 615,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9123,
+      "window_hex_tokens": 538
+    },
+    "map_cut.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [],
+      "three_response_tokens": 1186,
+      "reference_grid": null,
+      "native_candidates": 0,
+      "incomplete_grid": true
+    },
+    "map_delta.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [
+        "x_axis",
+        "y_axis"
+      ],
+      "three_response_tokens": 1286,
+      "reference_grid": [
+        3440,
+        "<",
+        256
+      ],
+      "native_candidates": 1,
+      "incomplete_grid": false,
+      "native_grid": [
+        3440,
+        "<",
+        [
+          16,
+          16
+        ]
+      ],
+      "guided_tokens": 612,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9117,
+      "window_hex_tokens": 535
+    },
+    "map_le.bin": {
+      "format": "RAW_BINARY",
+      "map_fields": [
+        "x_axis",
+        "y_axis"
+      ],
+      "three_response_tokens": 1283,
+      "reference_grid": [
+        3440,
+        "<",
+        256
+      ],
+      "native_candidates": 1,
+      "incomplete_grid": false,
+      "native_grid": [
+        3440,
+        "<",
+        [
+          16,
+          16
+        ]
+      ],
+      "guided_tokens": 613,
+      "guided_cells_equal": true,
+      "raw_hex_tokens": 9118,
+      "window_hex_tokens": 536
+    }
+  },
+  "reference_changes": [
+    [
+      3,
+      5,
+      120
+    ],
+    [
+      12,
+      9,
+      -180
+    ],
+    [
+      6,
+      13,
+      140
+    ]
+  ],
+  "warm_map_ms": {
+    "map_be.bin": {
+      "reference_ms": 0.16,
+      "bintra_ms": 0.2047
+    },
+    "map_delta.bin": {
+      "reference_ms": 0.1528,
+      "bintra_ms": 0.1946
+    },
+    "map_le.bin": {
+      "reference_ms": 0.1517,
+      "bintra_ms": 0.1947
+    }
+  },
+  "map_diff": {
+    "status": "ok",
+    "diff_mode": "RAW_POSITIONAL",
+    "identical_bytes": false,
+    "changed_bytes": 5,
+    "offset_sample": [
+      3606,
+      3607,
+      3752,
+      3868,
+      3869
+    ],
+    "offsets_omitted": 0,
+    "maps": [
+      {
+        "baseline_offset": 3440,
+        "target_offset": 3440,
+        "changed_count": 3,
+        "truncated": false,
+        "cells": [
+          {
+            "x": 3,
+            "y": 5,
+            "delta": 120
+          },
+          {
+            "x": 12,
+            "y": 9,
+            "delta": -180
+          },
+          {
+            "x": 6,
+            "y": 13,
+            "delta": 140
+          }
+        ]
+      }
+    ],
+    "map_scan_bytes": 8192,
+    "map_scan_truncated": false
+  },
+  "repeated": {
+    "count": 1024,
+    "groups": 1,
+    "tokens": 178
+  },
+  "warm_median_11": {
+    "metadata": {
+      "reference_ms": 0.1713,
+      "bintra_ms": 0.2354
+    },
+    "entropy_33KiB": {
+      "reference_ms": 1.5317,
+      "bintra_ms": 0.0895
+    },
+    "branches_16": {
+      "reference_ms": 2.8654,
+      "bintra_ms": 5.8196
+    }
+  },
+  "verified_fixture_hashes": 6
+}

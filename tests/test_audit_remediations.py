@@ -583,7 +583,7 @@ class TestAuditRemediations(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", errors="replace"
         )
         self.assertEqual(ver_proc.returncode, 0)
-        self.assertIn("1.2.0", ver_proc.stdout)
+        self.assertIn("1.3.0", ver_proc.stdout)
 
         # ghidra-analyze --output outside workspace is rejected fail-closed
         with tempfile.TemporaryDirectory() as in_dir, tempfile.TemporaryDirectory() as ws_dir, tempfile.TemporaryDirectory() as foreign_dir:

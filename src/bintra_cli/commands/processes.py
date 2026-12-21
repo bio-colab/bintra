@@ -10,6 +10,12 @@ from windows_intelligence import (
 )
 
 
+def _metric(value):
+    if value is None:
+        return "N/A"
+    return f"{value:.2f}" if isinstance(value, float) else str(value)
+
+
 def cmd_process_mitigations(cmd: str) -> None:
     """bintra process-mitigations"""
     parser = argparse.ArgumentParser(description="Inspect Windows process exploit mitigations (DEP, ASLR, CFG)")
@@ -99,9 +105,9 @@ def cmd_proc_list(cmd: str) -> None:
         ]
         for p in res.get("processes", []):
             lines.append(
-                f"| {p.get('process_id')} | `{p.get('executable_name')}` | {p.get('working_set_mb', 0.0):.2f} | "
-                f"{p.get('commit_mb', 0.0):.2f} | {p.get('thread_count', 0)} | {p.get('handle_count', 0)} | "
-                f"{p.get('session_id', 0)} | {p.get('architecture', 'Unknown')} | {p.get('user', 'Unknown')} |"
+                f"| {p.get('process_id')} | `{p.get('executable_name')}` | {_metric(p.get('working_set_mb'))} | "
+                f"{_metric(p.get('commit_mb'))} | {p.get('thread_count', 0)} | {_metric(p.get('handle_count'))} | "
+                f"{_metric(p.get('session_id'))} | {p.get('architecture', 'Unknown')} | {p.get('user', 'Unknown')} |"
             )
         print("\n".join(lines))
     else:
@@ -137,9 +143,9 @@ def cmd_proc_search(cmd: str) -> None:
         for p in res.get("processes", []):
             img = p.get("image_path") or "N/A"
             lines.append(
-                f"| {p.get('process_id')} | `{p.get('executable_name')}` | {p.get('working_set_mb', 0.0):.2f} | "
-                f"{p.get('commit_mb', 0.0):.2f} | {p.get('thread_count', 0)} | {p.get('handle_count', 0)} | "
-                f"{p.get('session_id', 0)} | {p.get('architecture', 'Unknown')} | `{img}` |"
+                f"| {p.get('process_id')} | `{p.get('executable_name')}` | {_metric(p.get('working_set_mb'))} | "
+                f"{_metric(p.get('commit_mb'))} | {p.get('thread_count', 0)} | {_metric(p.get('handle_count'))} | "
+                f"{_metric(p.get('session_id'))} | {p.get('architecture', 'Unknown')} | `{img}` |"
             )
         print("\n".join(lines))
     else:
@@ -182,24 +188,24 @@ def cmd_proc_info(cmd: str) -> None:
             f"- **Parent PID:** `{res.get('parent_process_id')}`",
             f"- **Image Path:** `{res.get('image_path')}`",
             f"- **Command Line:** `{res.get('command_line')}`",
-            f"- **Architecture:** `{res.get('architecture')}` | **Session ID:** `{res.get('session_id')}`",
+            f"- **Architecture:** `{res.get('architecture')}` | **Session ID:** `{_metric(res.get('session_id'))}`",
             f"- **User:** `{sec.get('user')}` | **Elevated:** `{sec.get('is_elevated')}` | **Integrity:** `{sec.get('integrity_level')}`",
-            f"- **Threads:** {res.get('thread_count')} | **Handles:** {res.get('handle_count')}",
+            f"- **Threads:** {res.get('thread_count')} | **Handles:** {_metric(res.get('handle_count'))}",
             "",
             "## Memory Telemetry (PSAPI)",
-            f"- **Working Set (RAM):** {mem.get('working_set_mb', 0.0):.2f} MB (Peak: {mem.get('peak_working_set_mb', 0.0):.2f} MB)",
-            f"- **Commit Charge:** {mem.get('commit_mb', 0.0):.2f} MB (Peak: {mem.get('peak_commit_mb', 0.0):.2f} MB)",
-            f"- **Paged / Non-Paged Pool:** {mem.get('paged_pool_mb', 0.0):.2f} MB / {mem.get('non_paged_pool_mb', 0.0):.2f} MB",
-            f"- **Page Faults:** {mem.get('page_fault_count', 0):,}",
+            f"- **Working Set (RAM):** {_metric(mem.get('working_set_mb'))} MB (Peak: {_metric(mem.get('peak_working_set_mb'))} MB)",
+            f"- **Commit Charge:** {_metric(mem.get('commit_mb'))} MB (Peak: {_metric(mem.get('peak_commit_mb'))} MB)",
+            f"- **Paged / Non-Paged Pool:** {_metric(mem.get('paged_pool_mb'))} MB / {_metric(mem.get('non_paged_pool_mb'))} MB",
+            f"- **Page Faults:** {_metric(mem.get('page_fault_count'))}",
             "",
             "## CPU & Lifetime Telemetry",
             f"- **Creation Time (UTC):** `{cpu.get('creation_time_utc')}`",
-            f"- **Uptime:** {cpu.get('uptime_hours', 0.0)} hours ({cpu.get('uptime_seconds', 0.0):.1f} s)",
-            f"- **CPU Total:** {cpu.get('total_cpu_time_seconds', 0.0):.2f} s (User: {cpu.get('user_cpu_time_seconds', 0.0):.2f} s, Kernel: {cpu.get('kernel_cpu_time_seconds', 0.0):.2f} s)",
+            f"- **Uptime:** {_metric(cpu.get('uptime_hours'))} hours ({_metric(cpu.get('uptime_seconds'))} s)",
+            f"- **CPU Total:** {_metric(cpu.get('total_cpu_time_seconds'))} s (User: {_metric(cpu.get('user_cpu_time_seconds'))} s, Kernel: {_metric(cpu.get('kernel_cpu_time_seconds'))} s)",
             "",
             "## I/O Counters",
-            f"- **Read Data:** {ioc.get('read_transfer_mb', 0.0):.2f} MB ({ioc.get('read_operation_count', 0):,} ops)",
-            f"- **Write Data:** {ioc.get('write_transfer_mb', 0.0):.2f} MB ({ioc.get('write_operation_count', 0):,} ops)",
+            f"- **Read Data:** {_metric(ioc.get('read_transfer_mb'))} MB ({_metric(ioc.get('read_operation_count'))} ops)",
+            f"- **Write Data:** {_metric(ioc.get('write_transfer_mb'))} MB ({_metric(ioc.get('write_operation_count'))} ops)",
             "",
             "## Exploit Mitigations",
             f"- **DEP:** `{mit.get('dep', {}).get('enabled')}` (Permanent: `{mit.get('dep', {}).get('permanent')}`)",
@@ -219,7 +225,11 @@ def cmd_proc_info(cmd: str) -> None:
 
 def cmd_sys_perf(cmd: str) -> None:
     """bintra sys-perf"""
-    parser = argparse.ArgumentParser(prog="bintra sys-perf", description="Windows Task Manager Performance Tab overview")
+    parser = argparse.ArgumentParser(prog="bintra sys-perf", description="Windows system performance and live samples")
+    parser.add_argument("--samples", type=int, help="2..20 snapshots, includes the baseline")
+    parser.add_argument("--interval-ms", type=int, default=1000, help="100..5000 ms, up to 30 seconds total delay")
+    parser.add_argument("--pid", type=int, help="Include memory region metadata changes for this PID")
+    parser.add_argument("--file-path", help="Observe users of one absolute local file")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
     args = parser.parse_args(sys.argv[2:])
     from security import ExecutionGuard, Capability
@@ -230,8 +240,24 @@ def cmd_sys_perf(cmd: str) -> None:
         capability=Capability.DEVICE_QUERY,
         access_mode="QUERY"
     )
-    from windows_intelligence.process_intelligence import TaskManagerInspector
-    res = TaskManagerInspector.get_system_performance()
+    from windows_intelligence.process_intelligence.live_telemetry import performance
+    try:
+        res = performance(args.samples, args.interval_ms, args.pid, args.file_path)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.format == "md" and "timeline" in res:
+        print_intro(cmd, res)
+        print("| UTC | CPU % | RAM % | Started | Exited |")
+        print("|---|---:|---:|---:|---:|")
+        for item in res["timeline"]:
+            system = item["system"]
+            started = len(item["started"]) if item["started"] is not None else None
+            exited = len(item["exited"]) if item["exited"] is not None else None
+            print(f"| {item['end_utc']} | {_metric(system.get('cpu_pct'))} | {_metric(system.get('ram_pct'))} "
+                  f"| {_metric(started)} | {_metric(exited)} |")
+        for finding in res["findings"]:
+            print("-", finding["code"], finding.get("volume", ""))
+        return
     if args.format == "md":
         print_intro(cmd, res)
         mem = res.get("memory", {})
@@ -243,12 +269,12 @@ def cmd_sys_perf(cmd: str) -> None:
             f"- **Instant CPU Utilization:** **{res.get('cpu_utilization_percent', 0.0)}%**",
             "",
             "## Physical Memory (RAM)",
-            f"- **Total Installed:** {mem.get('total_physical_gb', 0.0)} GB",
-            f"- **In Use:** {mem.get('used_physical_gb', 0.0)} GB ({mem.get('memory_load_percent', 0)}%)",
-            f"- **Available:** {mem.get('available_physical_gb', 0.0)} GB",
+            f"- **Total Installed:** {_metric(mem.get('total_physical_gb'))} GB",
+            f"- **In Use:** {_metric(mem.get('used_physical_gb'))} GB ({_metric(mem.get('memory_load_percent'))}%)",
+            f"- **Available:** {_metric(mem.get('available_physical_gb'))} GB",
             "",
             "## Commit Limits (Pagefile)",
-            f"- **Committed:** {mem.get('committed_gb', 0.0)} GB / {mem.get('commit_limit_gb', 0.0)} GB ({mem.get('commit_percent', 0.0)}%)",
+            f"- **Committed:** {_metric(mem.get('committed_gb'))} GB / {_metric(mem.get('commit_limit_gb'))} GB ({_metric(mem.get('commit_percent'))}%)",
             "",
             "## System Uptime & Topology",
             f"- **System Uptime:** {upt.get('uptime_days', 0.0)} days ({upt.get('uptime_hours', 0.0)} hours)",

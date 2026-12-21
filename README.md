@@ -2,7 +2,7 @@
 
 BINTRA inspects Windows PE files and combines static findings with optional evidence from Windows, crash dumps and Ghidra. It reports observations and possible explanations. Confirm a suspected cause against the application and its environment.
 
-The local source declares **1.2.0** (Apache-2.0). Local changes after the release are listed in [CHANGELOG.md](CHANGELOG.md). Release notes and benchmark results describe the versions tested at the time.
+**[BINTRA 1.3.0](docs/releases/v1.3.0.md)** · Apache-2.0 · [Changes](CHANGELOG.md) · [Windows evidence](docs/windows-diagnostics.md) · [Static binary lab](benchmarks/binary_lab/README.md)
 
 ## Start locally on Windows
 
@@ -43,7 +43,7 @@ Native process and file queries depend on Windows permissions. A registered comm
 
 ## Verification and further reading
 
-The local Python 3.12 run on Windows 10 passed 553 tests in 46 test files. The documentation regression check retains a 440+ baseline. These numbers do not measure application coverage or diagnostic accuracy. To run the standard suite after installation use `python -m unittest discover -s tests -p "test_*.py" -v`.
+Run `python -m pip install -e ".[dev]"` and `python -m pytest tests -q -rs`. The historical 440+ documentation threshold measures neither coverage nor diagnostic accuracy. See the [checkpoint](docs/releases/v1.3.0.md) for reproducible checks and limits.
 
 - [Local evidence and open limitations (Arabic)](docs/verification.md)
 - [Architecture (Arabic)](docs/architecture.md)

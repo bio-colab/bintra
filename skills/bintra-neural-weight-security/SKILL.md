@@ -3,7 +3,7 @@ name: bintra-neural-weight-security
 description: Inspect Safetensors weights, review unusually large norms and effective rank, and compare modified copies.
 metadata:
   framework: bintra
-  version: "1.2.0"
+  version: "1.3.0"
   tier: neural-weight-space
 ---
 

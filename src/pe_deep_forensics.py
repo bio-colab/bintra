@@ -656,10 +656,17 @@ class SemanticBinaryDiffer:
     def __init__(self, component_name: str = "pe_deep_forensics"):
         self.component_name = component_name
 
-    def diff_pe_binaries(self, baseline_path: str, target_path: str, *, integer_inputs=None) -> Dict[str, Any]:
+    def diff_pe_binaries(self, baseline_path: str, target_path: str, *, integer_inputs=None, raw=False) -> Dict[str, Any]:
         """Compares two PE binaries deterministically using sections, imports, exports, .pdata/prologue functions, and RTTI."""
         from binary_neural_engine import BinaryFormatInspector, SemanticFunctionMatcher
 
+        if raw and integer_inputs is not None:
+            raise ValueError("integer_inputs requires PE files")
+        if raw or (integer_inputs is None and all(
+                p.lower().endswith((".bin", ".raw")) and SafeFileAccess.read_bytes(p, length=4)[:2] != b"MZ"
+                for p in (baseline_path, target_path))):
+            from binary_patterns import raw_diff
+            return raw_diff(baseline_path, target_path)
         if integer_inputs is not None:
             from windows_intelligence.managed_arithmetic import validate_inputs
             validate_inputs(integer_inputs)

@@ -264,9 +264,9 @@ class BinarySlackInspector:
             elif not overlay_sample_truncated and overlay_bytes and not any(overlay_bytes):
                 slack_type = "PE_ZERO_PADDING_SLACK"
                 diagnostic_note = f"Overlay contains {overlay_size} zero-padding alignment bytes."
-            elif entropy > 7.0:
-                slack_type = "SUSPICIOUS_HIGH_ENTROPY_OVERLAY"
-                diagnostic_note = f"High-entropy unmapped payload detected ({overlay_size} bytes, entropy={entropy}). Potential encrypted/packed payload."
+            elif entropy > 7.2:
+                slack_type = "HIGH_ENTROPY_OVERLAY"
+                diagnostic_note = f"High-entropy unmapped payload detected ({overlay_size} bytes, entropy={entropy}). Byte frequencies alone do not identify the content."
             else:
                 slack_type = "UNMAPPED_PE_OVERLAY"
                 diagnostic_note = f"Unmapped data detected beyond section headers ({overlay_size} bytes, entropy={entropy})."

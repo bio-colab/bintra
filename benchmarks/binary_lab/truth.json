@@ -1,0 +1,140 @@
+{
+  "sections": [
+    [
+      ".text",
+      512,
+      512
+    ],
+    [
+      ".rdata",
+      1024,
+      32768
+    ]
+  ],
+  "blocks": [
+    "zero",
+    "padding",
+    "nibble_ramp",
+    "byte_ramp",
+    "sorted_histogram",
+    "seeded_noise",
+    "bitwise_relabel",
+    "data_lookalike"
+  ],
+  "block_bytes": 4096,
+  "block_start": 1024,
+  "branches": [
+    {
+      "name": "square_plus",
+      "offset": 512,
+      "taken": true
+    },
+    {
+      "name": "square_minus",
+      "offset": 544,
+      "taken": true
+    },
+    {
+      "name": "consecutive",
+      "offset": 576,
+      "taken": true
+    },
+    {
+      "name": "square_plus_odd_branch",
+      "offset": 608,
+      "taken": false
+    },
+    {
+      "name": "consecutive_prev",
+      "offset": 640,
+      "taken": false
+    },
+    {
+      "name": "square_plus_one",
+      "offset": 672,
+      "taken": null
+    },
+    {
+      "name": "square_plus_other_bit",
+      "offset": 704,
+      "taken": null
+    },
+    {
+      "name": "square_plus_updated_input",
+      "offset": 736,
+      "taken": true
+    },
+    {
+      "name": "square_only",
+      "offset": 768,
+      "taken": null
+    },
+    {
+      "name": "xor_zero",
+      "offset": 800,
+      "taken": true
+    },
+    {
+      "name": "xor_zero_mov",
+      "offset": 832,
+      "taken": false
+    },
+    {
+      "name": "sub_zero",
+      "offset": 864,
+      "taken": true
+    },
+    {
+      "name": "xor_different",
+      "offset": 896,
+      "taken": null
+    },
+    {
+      "name": "xor_flags_replaced",
+      "offset": 928,
+      "taken": null
+    },
+    {
+      "name": "xor_in_literal",
+      "offset": 960,
+      "taken": null
+    },
+    {
+      "name": "xor_no_branch",
+      "offset": 992,
+      "taken": null
+    }
+  ],
+  "axes_offset": 3376,
+  "grid_offset": 3440,
+  "grid_shape": [
+    16,
+    16
+  ],
+  "format": "uint16",
+  "delta_xy": [
+    [
+      3,
+      5,
+      120
+    ],
+    [
+      12,
+      9,
+      -180
+    ],
+    [
+      6,
+      13,
+      140
+    ]
+  ],
+  "sha256": {
+    "stages.bin": "17419a8e7fe71873f34e64a3f4b296d0250f70fcbcac6397898b83fefd05a3a3",
+    "adjacent.bin": "6746528424d8545b578aad9e03ea50cc7469d94bf23cec00b8540722627ba3ba",
+    "map_le.bin": "e5b4550349476c09c9743a0397bb59f46545076495ba627d1976d7ea743144be",
+    "map_be.bin": "5cf9ada1732dcd7cf5863d5f3cf8702403fa28e172ca72f0e1f5a185eaae30e6",
+    "map_delta.bin": "eedc7ee7643552c8eeb687ccc20fe50a5964208583bc4ae6ad59b0ae3894273f",
+    "map_cut.bin": "623985e9feb01ea5247ade36b437df79fc5608f18f255c572a5966c392ef1fb5"
+  }
+}

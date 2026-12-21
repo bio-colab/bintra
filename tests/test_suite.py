@@ -791,7 +791,7 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
         server = BintraMcpServer()
         init_res = server.handle_initialize({})
         self.assertEqual(init_res["serverInfo"]["name"], "bintra")
-        self.assertEqual(init_res["serverInfo"]["version"], "1.2.0")
+        self.assertEqual(init_res["serverInfo"]["version"], "1.3.0")
 
         tools_res = server.handle_tools_list({})
         self.assertIn("tools", tools_res)
@@ -1050,12 +1050,12 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
                 os.remove(tmp)
 
     def test_unified_version_consistency(self):
-        """Verifies that all project manifests, CLI, MCP server, and skills consistently declare v1.2.0."""
+        """Verifies that all project manifests, CLI, MCP server, and skills consistently declare v1.3.0."""
         import glob
         import json
         import subprocess
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        target_ver = "1.2.0"
+        target_ver = "1.3.0"
         # pyproject.toml
         pyproj = os.path.join(repo_root, "pyproject.toml")
         with open(pyproj, "r", encoding="utf-8") as f:

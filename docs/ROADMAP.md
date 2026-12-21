@@ -1,5 +1,7 @@
 # أولويات التحقق المتبقية
 
+> Current checkpoint (older counts below) | [BINTRA 1.3.0](releases/v1.3.0.md) · [Windows](windows-diagnostics.md) · [Binary lab](../benchmarks/binary_lab/README.md)
+
 هذه قائمة تحقق مبنية على [نتائج النسخة المحلية](verification.md). لا تحدد موعد إصدار أو تعد بإمكانات جديدة.
 
 | الأولوية | ما بقي مفتوحاً | متى يُعدّ الفحص مكتملاً؟ |

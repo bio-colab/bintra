@@ -449,6 +449,9 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "assess_evidence": {"type": "boolean", "description": "Assess existing evidence without additional collection"},
+                "boot": {"type": "boolean", "description": "Boot mode, OS disk layout, kernel and registry Secure Boot indicators and offline Windows EFI copy signatures"},
+                "firmware": {"type": "boolean", "description": "Selected SMBIOS fields and registry comparison"},
+                "acpi": {"type": "boolean", "description": "ACPI table metadata and checksum coverage"},
                 "storage": {"type": "boolean", "description": "Include physical disks and volumes"},
                 "battery": {"type": "boolean", "description": "Include powercfg capacity report"},
                 "timeline": {"type": "boolean", "description": "Include ordered event rows (default window 30 days)"},
@@ -541,6 +544,15 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "neighbors": {"type": "boolean", "description": "Local unicast neighbor cache and routes"},
+                "owners": {"type": "boolean", "description": "Resolve current PID names"},
+                "dns": {"type": "boolean", "description": "Match cached names to remote TCP IPs only"},
+                "traffic_ms": {"type": "integer", "minimum": 100, "maximum": 5000,
+                               "description": "Interval for host interface byte counters"},
+                "history_days": {"type": "integer", "minimum": 0, "maximum": 3650,
+                                 "description": "Host event history. Zero for retained logs"},
+                "timeline": {"type": "boolean", "description": "UTC event metadata, defaults to 30 days"},
+                "assess_evidence": {"type": "boolean", "description": "Assess requested network evidence"},
                 "udp": {"type": "boolean", "description": "Include local UDP endpoints in a separate udp section"},
                 "local_port": {
                     "type": "integer", "minimum": 1, "maximum": 65535,
@@ -559,6 +571,8 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
+                "offset": {"type": "integer", "minimum": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 256},
                 "driver_name_filter": {
                     "type": "string",
                     "description": "Optional substring filter for driver file or base name"
@@ -1003,6 +1017,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                     "description": "Action: 'find_file_locks', 'find_module_holders', 'process_tree', 'service_process_map', 'audit_process' (Task Manager deep dive on PID), 'list_processes' (live Task Manager process table), 'search_processes' (filter processes by query), 'system_performance' (Task Manager Performance tab)",
                     "default": "find_file_locks"
                 },
+                "samples": {"type": "integer", "minimum": 2, "maximum": 20,
+                            "description": "system_performance snapshots including baseline. Optional pid tracks region metadata."},
+                "interval_ms": {"type": "integer", "minimum": 100, "maximum": 5000,
+                                "description": "system_performance sampling period, up to 30 seconds total delay"},
                 "file_path": {
                     "type": "string",
                     "description": "Absolute path to file on disk to check for active lock handles or running image"
@@ -1090,7 +1108,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                     "items": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
                     "description": "PE only. Predict outputs for supported .NET Int32 console expressions without execution."
                 },
-                "mode": {"type": "string", "enum": ["pe", "ghidra_export"], "description": "Diff mode: pe (default) or ghidra_export"}
+                "mode": {"type": "string", "enum": ["pe", "raw", "ghidra_export"], "description": "PE, raw positional bytes and grids, or Ghidra exports"}
             },
             "required": ["baseline_path", "target_path"]
         }

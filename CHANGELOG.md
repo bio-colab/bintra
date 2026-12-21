@@ -6,7 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## Unreleased local changes
+## [1.3.0] - 2026-12-21
+
+- Added read-only platform, network and sampled performance evidence with explicit coverage limits.
+- Added raw grid comparison, bounded predicate summaries and executable-section checks. Entropy-only packing flags can return null.
+- Standardized agent reports, expanded Ghidra preflight and added numerical, managed-code and synthetic binary regression checks.
+- See [verification and migration notes](docs/releases/v1.3.0.md).
 
 - Documented triage summary output, skipped stages and separate Python and framework indicators.
 - Added a Windows file-user fallback for Restart Manager startup error 29 and preserved the native error.

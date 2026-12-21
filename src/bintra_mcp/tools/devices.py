@@ -20,7 +20,8 @@ class DevicesToolsMixin:
                 "problem_devices": report.get("problem_devices", [])
             }
         from windows_intelligence.system_introspection.native_evidence import enrich_hardware
-        return enrich_hardware(report, storage=args.get("storage") is True,
+        return enrich_hardware(report, boot=args.get("boot") is True, firmware=args.get("firmware") is True,
+                               acpi=args.get("acpi") is True, storage=args.get("storage") is True,
                                battery=args.get("battery") is True, history_days=args.get("history_days"),
                                timeline=args.get("timeline") is True,
                                assess_evidence=args.get("assess_evidence") is True)
@@ -66,31 +67,18 @@ class DevicesToolsMixin:
 
     def _tool_network_connections(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_network_connections"""
-        from windows_intelligence import NetworkHardwareInspector
-        pid = args.get("pid")
-        port = args.get("local_port")
-        if port is not None and (type(port) is not int or not 1 <= port <= 65535):
-            raise ValueError("local_port must be an integer from 1 to 65535")
-        filters = {} if port is None else {"local_port_filter": port}
-        report = NetworkHardwareInspector.audit_tcp_connections(pid=pid, **filters)
-        if args.get("udp") is True:
-            from windows_intelligence.system_introspection.native_evidence import add_udp
-            add_udp(report, pid, port)
-        return report
+        from windows_intelligence.system_introspection.network_evidence import audit
+        flags = ("udp", "owners", "neighbors", "dns", "timeline", "assess_evidence")
+        return audit(pid=args.get("pid"), local_port=args.get("local_port"),
+                     traffic_ms=args.get("traffic_ms"), history_days=args.get("history_days"),
+                     **{k: args.get(k, False) for k in flags})
 
     def _tool_driver_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_driver_audit"""
         from windows_intelligence import KernelDriverInspector
-        flt = args.get("driver_name_filter")
-        if flt:
-            matched = KernelDriverInspector.filter_drivers(flt)
-            return {
-                "status": "success",
-                "filter": flt,
-                "matched_count": len(matched),
-                "drivers": matched
-            }
-        return KernelDriverInspector.audit_drivers()
+        return KernelDriverInspector.audit_drivers(
+            offset=args.get("offset", 0), limit=args.get("limit"),
+            driver_name_filter=args.get("driver_name_filter"))
 
     def _tool_service_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_service_audit"""

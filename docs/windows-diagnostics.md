@@ -208,5 +208,147 @@ Request timeline for individual UTC event records in JSON. It defaults
 to 30 days. A preceding boot link denotes ordering within the observed
 records. Kernel-Power 41 and EventLog 6008 within 120 seconds support a
 probable unexpected shutdown. Neither record establishes its cause.
-UDP endpoints come from a separate netstat snapshot with the same PID
-and port filters as TCP. The TCP totals exclude UDP.
+UDP endpoints come from GetExtendedUdpTable with the same PID and local
+port filters as TCP. TCP totals exclude UDP. An unavailable address
+family makes UDP coverage partial. If both fail, the total is null.
+
+## Live system telemetry
+
+```powershell
+bintra sys-perf --samples 6 --interval-ms 1000 --format json
+bintra sys-perf --samples 3 --interval-ms 500 --pid $PID --file-path "$PSHOME\pwsh.exe" --format json
+```
+
+MCP uses `bintra_process_resource_audit` with
+`{"action":"system_performance","samples":6,"interval_ms":1000}`.
+Optional `pid` selects memory region metadata and `file_path` selects one
+local fixed-disk file. Both leave the process list system-wide.
+Without sampling arguments the existing one-shot overview is unchanged.
+Live samples require a 64-bit Windows process. Request 2–20 snapshots,
+100–5000 ms apart, with a maximum scheduled delay of 30 seconds. Collection
+time can increase the interval. A baseline plus five updates gives five
+timeline entries. No background service or stored monitoring history is used.
+
+* Wall timestamps are UTC. Deltas use a monotonic clock. The detailed
+  process list, groups and endpoint links describe the final interval.
+  Each interval reports system use, physical disk and interface deltas,
+  top CPU consumers, process arrivals and departures, and endpoint changes.
+  The linked endpoint detail is capped at 1000 rows and each direction
+  of changes at 50 rows per interval. Truncation is explicit.
+* The process identity combines PID and creation time in Windows ticks.
+  A parent with a newer creation time is rejected. Network, region and file
+  observations require a matching identity on both sides of collection.
+  Short-lived activity between snapshots can be missed. An endpoint change
+  can represent a state transition. A file user does not prove a write.
+* CPU percentages are normalized by logical processor count. Image groups
+  combine same-named executables, which may come from different paths.
+  Working sets can count shared pages more than once. Process transfer
+  bytes include non-disk I/O. Physical disk counters are separate.
+* Region changes compare base address, size, state and protection. No
+  process memory contents or addresses are returned by this mode.
+  A nonzero change does not establish a change in the data stored there.
+* Findings flag less than 5% free space on fixed volumes or three
+  consecutive readings of at least 90% CPU or RAM. These thresholds are
+  observations, not a diagnosis of the cause.
+* Process list and search can recover working set, commit, handle count
+  and session from SystemProcessInformation if direct queries fail.
+  The original open error remains visible. This fallback does not grant
+  access to memory contents or imply that all optional fields are known.
+
+## Local network evidence
+
+```powershell
+bintra net-conns --udp --owners --dns --neighbors --traffic-ms 1000
+bintra net-conns --history-days 30 --timeline --assess-evidence
+```
+
+All additions are opt-in. The MCP equivalent uses
+`bintra_network_connections` with `udp`, `owners`, `dns`, `neighbors`,
+`traffic_ms`, `history_days`, `timeline` and `assess_evidence`.
+Use JSON for the complete result. Markdown summarizes the optional sections.
+
+* PID and local-port filters apply to endpoints, owner names and DNS
+  candidates. Routes, neighbors, counters and retained events cover the host.
+  Snapshots are sequential. PID reuse and short-lived connections can leave
+  missing or ambiguous names.
+* Neighbor rows are unicast link-layer records from the IPv4 and IPv6
+  caches. A route with prefix length zero identifies a candidate gateway
+  on the same interface. A stale row does not establish current presence.
+  Link addresses cannot determine the number of physical devices.
+* Traffic sampling takes 100–5000 ms. GetIfTable2 measures active interface
+  octets, excluding loopback and filter interfaces. Rates are bytes per
+  second. Virtual and physical interfaces may observe overlapping traffic.
+  No host sum or per-process attribution is inferred. Resets, disappearing
+  interfaces and missing baselines reduce coverage.
+* DNS reads the existing ipconfig cache without queries. Only matching
+  A/AAAA names are returned. The parser recognizes English field labels.
+  An empty or unrecognized cache yields no_evidence. An address match cannot
+  establish which process resolved a name or which site it used.
+* Timeline defaults to 30 days. Zero requests retained history. Limits are
+  5000 recent selected WLAN events and 1000 per other selected channel.
+  Inspect per-source status and truncation. Firewall events concern policy,
+  not observed packet delivery. Session events can be local.
+* Wi-Fi links identify the nearest same-kind NetworkProfile record within
+  ten seconds. PowerShell and WinRM candidates require a shared nonzero
+  activity or related activity identifier. Up to eight candidate record
+  IDs are shown per PowerShell event. No match establishes execution.
+  The output excludes script text, event payloads, SSIDs and activity GUIDs.
+  Explicit live sections can expose IPs, link addresses, executable names
+  and cached DNS names. No capture, probing or logging changes are requested.
+
+## Windows platform observations
+
+```powershell
+bintra driver-audit --limit 50 --offset 0
+bintra driver-audit --driver-name-filter audio --limit 10
+bintra hw-audit --boot --firmware --acpi --assess-evidence
+```
+
+The hardware flags are independent and off by default. MCP accepts
+`boot`, `firmware` and `acpi` on `bintra_hardware_audit`. Assessment
+uses only the observations already requested.
+
+* `boot` reads the Windows firmware mode, OS volume extents and disk
+  layout. Only a single extent is mapped. On GPT, the EFI system partition
+  count uses partition types on that disk. The active system partition
+  may be elsewhere. No raw sectors or EFI variables are queried.
+* Secure Boot capability and enablement come from the kernel's
+  SystemSecureBootInformation response. The registry indicator is
+  compared separately. These observations share a Windows boot origin.
+  A mismatch produces partial coverage. A disabled flag describes policy
+  state and does not establish tampering. Null means unknown.
+* For UEFI, WinVerifyTrust checks embedded Authenticode signatures on
+  the Windows directory copies of `Boot\EFI\bootmgfw.efi` and
+  `System32\winload.efi`. This uses cached trust data without revocation
+  checks or catalog fallback. The checker does not mount the ESP, execute
+  images, identify the running loader or evaluate the firmware trust policy.
+  `boot_chain_attested` remains null even if both checks succeed.
+* `firmware` reads the SMBIOS structure inventory and six BIOS, system
+  and board fields. Serial numbers, UUIDs and raw tables are excluded.
+  Registry agreement has a shared origin. A mismatch alone cannot
+  identify the cause or establish tampering.
+* `acpi` counts table instances. Checksum validation covers selected
+  signatures only. Windows returns the first instance for duplicate
+  signatures. Other signatures, including MSDM and SLIC, are listed
+  without requesting their contents. Partial coverage includes unchecked
+  tables. Only `bad_checksum` indicates a computed checksum mismatch.
+  `checked_instances` includes both valid and invalid sums. Together
+  with the three disjoint `unchecked` counters (inventory-only instances,
+  extra copies of selected signatures, and unavailable first instances)
+  it accounts for the entire inventory. An invalid header counts as
+  unavailable. No table payloads are emitted or interpreted as code.
+
+These user-mode queries do not attest the boot chain, verify firmware
+authenticity or load a kernel driver.
+
+Use `limit` (1–256), `offset` (zero-based), and `driver_name_filter`
+on `bintra_driver_audit`. Follow `next_offset` until null. Each page
+queries a fresh inventory sorted by name and path. Changes between calls
+can move rows. The default unfiltered response retains the ten-row sample.
+`unresolved_files` covers all matching rows before pagination. It counts
+paths that could not be confirmed, including paths absent at query time.
+Restricted enumeration returns unavailable or partial coverage.
+
+Process list and search results use null for unavailable numeric telemetry.
+`telemetry_counts` summarizes the returned rows. A successful process
+snapshot can have partial telemetry coverage. Session zero is a valid value.

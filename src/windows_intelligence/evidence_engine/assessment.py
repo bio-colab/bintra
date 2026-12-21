@@ -119,6 +119,43 @@ def fusion_assessment(pe=None, inspection=None, signature=None, crash=None, prov
     return _report(claims, gaps, alternatives, ratings)
 
 
+def network_assessment(report):
+    """Assess visibility, without inferring device identity or command execution."""
+    claims, gaps = {}, []
+    tcp_ok = not report.get("issues") and report.get("status") in ("success", "partial")
+    claims["tcp_rows"] = assess([Observation("GetExtendedTcpTable", "ip_helper",
+                                            report.get("total_connections"), tcp_ok)], direct=True)
+    if not tcp_ok:
+        gaps.append("tcp_incomplete")
+    for key, field, origin in (("udp", "total_endpoints", "ip_helper"),
+                               ("neighbors", "distinct_link_addresses", "ip_helper"),
+                               ("dns", "address_records", "resolver_cache")):
+        if key in report:
+            data = report[key]
+            claims[field] = assess([Observation(key, origin, data.get(field),
+                                                data.get("status") == "success")], direct=True)
+    for key, gap in (("neighbors", "physical_device_count_unknown"), ("dns", "dns_process_origin_unknown"),
+                     ("owners", "pid_reuse_possible"), ("traffic", "per_connection_bytes_unknown")):
+        if key in report:
+            gaps.append(gap)
+    for key in ("udp", "owners", "routes", "neighbors", "dns", "traffic", "history"):
+        if key in report and report[key].get("status") != "success":
+            gaps.append(key + "_incomplete")
+    if "history" in report:
+        history = report["history"]
+        gaps.append("remote_command_execution_unverified")
+        for source, values in history["sources"].items():
+            if values["status"] != "success":
+                gaps.append(source + "_incomplete")
+        for key, pair in (("wifi_profile_within_10s", ("wifi", "profile")),
+                          ("powershell_winrm_activity_candidates", ("powershell", "winrm"))):
+            complete = all(history["sources"][src]["status"] == "success" for src in pair)
+            count = history["correlations"][key]
+            claims[key] = assess([Observation(src, "windows_events", count if count else None, complete)
+                                  for src in pair])
+    return _report(claims, gaps)
+
+
 def hardware_assessment(report, *, ratings=None):
     """Use aggregate fields only. Never request a timeline, a device scan or extra logs."""
     claims, gaps, alternatives = {}, [], []
@@ -152,6 +189,53 @@ def hardware_assessment(report, *, ratings=None):
         complete = power.get("status") == "success" and not power.get("truncated")
         claims["unexpected_shutdown"] = assess([Observation("power", "system_log", True, complete)])
         gaps.append("shutdown_cause_unknown")
+    for name in ("boot", "firmware", "acpi"):
+        if name in report and report[name].get("status") != "success":
+            gaps.append(name + "_incomplete")
+    if "boot" in report:
+        boot = report["boot"]
+        mode = boot.get("mode")
+        style = (boot.get("windows_volume") or {}).get("style")
+        claims["boot_mode"] = assess([Observation("GetFirmwareType", "kernel32", mode)], direct=True)
+        claims["secure_boot_registry"] = assess([
+            Observation("SecureBoot_State", "registry", boot.get("secure_boot_registry"))], direct=True)
+        kernel = boot.get("secure_boot_kernel", {})
+        claims["secure_boot_enabled"] = assess([
+            Observation("SecureBoot_State", "windows_boot", boot.get("secure_boot_registry")),
+            Observation("SystemSecureBootInformation", "windows_boot", kernel.get("enabled"),
+                        kernel.get("status") == "success")], direct=True)
+        if claims["secure_boot_enabled"]["basis"] == "conflicting_observations":
+            gaps.append("secure_boot_state_conflict")
+        elif kernel.get("enabled") is False and kernel.get("capable") is True:
+            gaps.append("secure_boot_disabled")
+        signatures = boot.get("boot_signatures", {}).get("files", {})
+        for path, item in signatures.items():
+            state = item.get("validation")
+            claims["embedded_signature_" + path] = assess([
+                Observation("WinVerifyTrust", "windows_trust", state == "trusted",
+                            state in ("trusted", "not_verified"))], direct=True)
+        if signatures:
+            gaps.extend(("active_efi_image_unverified", "certificate_revocation_unchecked"))
+        if mode == "UEFI" and style == "GPT":
+            claims["uefi_gpt_pair"] = assess([Observation("windows_layout", "windows", True)])
+        gaps.append("boot_chain_integrity_unverified")
+    for field, state in report.get("firmware", {}).get("registry_comparison", {}).items():
+        if state == "unknown":
+            gaps.append("comparison_missing_" + field)
+            continue
+        if state in ("match", "mismatch"):
+            claims["firmware_" + field] = assess([
+                Observation("RSMB", "smbios", True),
+                Observation("BIOS_registry", "smbios", state == "match")], direct=True)
+    if "acpi" in report:
+        acpi = report["acpi"]
+        claims["acpi_instance_count"] = assess([
+            Observation("EnumSystemFirmwareTables", "acpi", acpi.get("instances"))], direct=True)
+        for reason, count in acpi.get("unchecked", {}).items():
+            if count:
+                gaps.append("acpi_" + reason)
+        if any(t.get("validation") == "bad_checksum" for t in acpi.get("tables", [])):
+            gaps.append("acpi_checksum_failure")
     for name in ("battery", "storage_devices"):
         data = report.get(name)
         if data is not None:

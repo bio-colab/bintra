@@ -1,5 +1,7 @@
 # قياس نشاط Windows وتحليل الأعطال
 
+> Current checkpoint (older counts below) | [BINTRA 1.3.0](releases/v1.3.0.md) · [Windows](windows-diagnostics.md) · [Binary lab](../benchmarks/binary_lab/README.md)
+
 ابدأ بالسؤال الذي تحاول الإجابة عنه. لا يتطلب تحليل تفريغ محفوظ بدء جلسة تتبع حية. تتوزع الوظائف على عدة أوامر ضمن المشروع الذي يقدّم 51 أداة عبر MCP.
 
 | السؤال | الأداة | ما يمكن استنتاجه |

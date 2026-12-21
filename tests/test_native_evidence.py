@@ -22,12 +22,15 @@ class TestEvidence(unittest.TestCase):
         self.assertEqual(native._battery(ET.Element("Report"))["status"], "no_evidence")
 
     def test_udp(self):
-        raw = b"UDP  0.0.0.0:53 *:* 1\nUDP [fe80::1%4]:53 *:* 2\nUDP bad\nTCP ignored"
-        d = native._udp(raw, 2, 53)
-        self.assertEqual(d["status"], "partial")
-        self.assertEqual(d["total_endpoints"], 1)
-        self.assertEqual(d["endpoints"][0]["family"], "IPv6")
-        self.assertEqual(native._udp(raw, None, 80)["total_endpoints"], 0)
+        from windows_intelligence.system_introspection.network_tables import _udp_rows, UDP_ROWS
+        from ipaddress import ip_address
+        from socket import htons
+        raw = b"\1\0\0\0" + UDP_ROWS[23].pack(ip_address("fe80::1").packed, 4, htons(53), 2)
+        self.assertEqual(list(_udp_rows(raw, 23, 2, 53))[0]["local_address"], "[fe80::1%4]:53")
+        self.assertEqual(list(_udp_rows(raw, 23, None, 80)), [])
+        self.assertEqual(list(_udp_rows(raw, 23, 1, None)), [])
+        with self.assertRaises(ValueError):
+            list(_udp_rows(raw[:-1], 23, None, None))
 
     def test_partial_propagation(self):
         report = {"status": "success"}

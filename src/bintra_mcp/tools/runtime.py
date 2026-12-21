@@ -230,7 +230,8 @@ class RuntimeTelemetryToolsMixin:
                 return {"status": "error", "error": "query parameter is required for action 'search_processes'"}
             return TaskManagerInspector.search_processes(query=query, max_results=limit)
         elif action == "system_performance":
-            return TaskManagerInspector.get_system_performance()
+            from windows_intelligence.process_intelligence.live_telemetry import performance
+            return performance(args.get("samples"), args.get("interval_ms", 1000), pid, f_path)
         elif action == "audit_process":
             target_pid = pid or os.getpid()
             return TaskManagerInspector.get_process_details(target_pid, fields=args.get("fields"))

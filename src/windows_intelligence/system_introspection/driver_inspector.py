@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Kernel Driver Introspection Engine.
-Enumerates active kernel drivers, load addresses, and file paths via PSAPI,
-verifying driver integrity, image bases, and system dependencies.
+Read-only Windows driver inventory. File visibility does not establish integrity.
 """
 
 import os
@@ -64,57 +62,56 @@ class KernelDriverInspector:
 
     @classmethod
     def enumerate_loaded_drivers(cls, max_drivers: int = 512) -> List[Dict[str, Any]]:
-        """
-        Enumerates all active kernel-mode drivers loaded into kernel space.
-        Returns driver base names, kernel virtual base addresses, and physical file paths.
-        """
-        psapi = cls._get_psapi_library()
-        if not psapi:
-            return []
+        return cls._inventory(max_drivers)[0]
 
-        cb_needed = wintypes.DWORD()
-        if not psapi.EnumDeviceDrivers(None, 0, ctypes.byref(cb_needed)):
-            return []
+    @classmethod
+    def _inventory(cls, maximum=65536):
+        api = cls._get_psapi_library()
+        if not api:
+            return [], "psapi_unavailable", None
+        needed = wintypes.DWORD()
+        width = ctypes.sizeof(ctypes.c_void_p)
+        capacity = 512
+        for _ in range(4):
+            bases = (ctypes.c_void_p * capacity)()
+            if not api.EnumDeviceDrivers(bases, ctypes.sizeof(bases), ctypes.byref(needed)):
+                return [], "enumeration_failed", None
+            count, remainder = divmod(needed.value, width)
+            if remainder or not 0 < count <= 65536:
+                return [], "invalid_inventory_size", None
+            if count <= capacity:
+                break
+            capacity = count
+        else:
+            return [], "unstable_inventory", None
 
-        ptr_size = ctypes.sizeof(ctypes.c_void_p)
-        count = cb_needed.value // ptr_size
-        if count <= 0:
-            return []
+        def lookup(fn, base, size):
+            buf = ctypes.create_unicode_buffer(size)
+            length = fn(base, buf, size)
+            return buf.value.strip() if 0 < length < size else ""
 
-        driver_bases = (ctypes.c_void_p * count)()
-        if not psapi.EnumDeviceDrivers(driver_bases, cb_needed.value, ctypes.byref(cb_needed)):
-            return []
-
-        actual_count = min(count, max_drivers)
-        drivers = []
-        name_buf = (ctypes.c_wchar * 260)()
-        path_buf = (ctypes.c_wchar * 520)()
-
-        for i in range(actual_count):
-            base_addr = driver_bases[i]
-            if not base_addr:
+        rows = []
+        issue = None
+        for base in bases[:min(count, max(0, maximum))]:
+            if not base:
+                issue = "restricted_inventory"
                 continue
-
-            psapi.GetDeviceDriverBaseNameW(base_addr, name_buf, 260)
-            psapi.GetDeviceDriverFileNameW(base_addr, path_buf, 520)
-
-            base_name = name_buf.value.strip()
-            raw_path = path_buf.value.strip()
-            norm_path = cls._normalize_driver_path(raw_path)
-
-            file_exists = os.path.isfile(norm_path) if norm_path else False
-            file_size = os.path.getsize(norm_path) if file_exists else 0
-
-            drivers.append({
-                "driver_name": base_name,
-                "kernel_image_base": hex(base_addr),
-                "kernel_base_int": base_addr,
-                "file_path": norm_path,
-                "file_exists": file_exists,
-                "file_size": file_size
-            })
-
-        return drivers
+            name = lookup(api.GetDeviceDriverBaseNameW, base, 260)
+            path = cls._normalize_driver_path(lookup(api.GetDeviceDriverFileNameW, base, 1024))
+            if not name or not path:
+                issue = "incomplete_driver_metadata"
+            size = exists = None
+            if path and os.path.splitdrive(path)[0].endswith(":"):
+                try:
+                    size = os.stat(path).st_size
+                    exists = True
+                except FileNotFoundError:
+                    exists = False
+                except OSError:
+                    pass
+            rows.append(dict(driver_name=name, kernel_image_base=hex(base), kernel_base_int=base,
+                             file_path=path, file_exists=exists, file_size=size))
+        return rows, issue, count
 
     @classmethod
     def find_driver(cls, driver_name: str) -> Optional[Dict[str, Any]]:
@@ -140,7 +137,7 @@ class KernelDriverInspector:
         ]
 
     @classmethod
-    def audit_drivers(cls) -> Dict[str, Any]:
+    def audit_drivers(cls, *, offset=0, limit=None, driver_name_filter=None) -> Dict[str, Any]:
         """Runs complete kernel driver diagnostic audit."""
         if os.name != "nt":
             return {
@@ -148,7 +145,29 @@ class KernelDriverInspector:
                 "platform": sys.platform,
                 "reason": "KernelDriverInspector requires a Windows NT host system."
             }
-        drivers = cls.enumerate_loaded_drivers(max_drivers=512)
+        if type(offset) is not int or offset < 0 or (limit is not None and (
+                type(limit) is not int or not 1 <= limit <= 256)):
+            raise ValueError("offset must be nonnegative and limit must be 1..256")
+        drivers, issue, count = cls._inventory()
+        if not drivers:
+            return dict(status="unavailable", reason=issue, reported_slots=count)
+        summary = dict(status="partial" if issue else "success", total_drivers_loaded=count,
+                       identified_count=sum(bool(d["driver_name"]) for d in drivers),
+                       unresolved_files=sum(not d["file_exists"] for d in drivers))
+        if issue:
+            summary["reason"] = issue
+        if driver_name_filter or limit is not None or offset:
+            needle = (driver_name_filter or "").casefold()
+            matches = [d for d in drivers if needle in d["driver_name"].casefold()
+                       or needle in d["file_path"].casefold()]
+            matches.sort(key=lambda d: (d["driver_name"].casefold(), d["file_path"].casefold()))
+            end = offset + (limit or (len(matches) if driver_name_filter and not offset else 50))
+            page = matches[offset:end]
+            if limit is not None or offset:
+                page = [{k: v for k, v in d.items() if not k.startswith("kernel_")} for d in page]
+            summary["unresolved_files"] = sum(not d["file_exists"] for d in matches)
+            return dict(summary, filter=driver_name_filter, matched_count=len(matches), offset=offset,
+                        next_offset=end if end < len(matches) else None, drivers=page)
 
         graphics_drivers = [
             d for d in drivers
@@ -160,8 +179,7 @@ class KernelDriverInspector:
         ]
 
         return {
-            "status": "success",
-            "total_drivers_loaded": len(drivers),
+            **summary,
             "graphics_drivers": graphics_drivers,
             "audio_drivers": audio_drivers,
             "drivers_sample": drivers[:10]

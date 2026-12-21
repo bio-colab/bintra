@@ -51,6 +51,9 @@ class ForensicsToolsMixin:
         mode_val = args.get("mode", "pe")
         b_path = args["baseline_path"]
         t_path = args["target_path"]
+        if mode_val == "raw":
+            return SemanticBinaryDiffer().diff_pe_binaries(b_path, t_path, raw=True,
+                                                          integer_inputs=args.get("integer_inputs"))
         if mode_val == "ghidra_export":
             if "integer_inputs" in args:
                 raise ValueError("integer_inputs requires PE mode")

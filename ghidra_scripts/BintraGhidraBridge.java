@@ -75,18 +75,57 @@ public class BintraGhidraBridge extends GhidraScript {
         println("[Bintra] Extracting High P-Code, SSA Def-Use, and CFG from program functions...");
         List<Map<String, Object>> functionsList = new ArrayList<>();
         FunctionIterator funcIter = currentProgram.getFunctionManager().getFunctions(true);
-        int totalFuncs = 0;
+        int totalFuncs = currentProgram.getFunctionManager().getFunctionCount();
         int decompiledCount = 0;
+        // Bounded extraction (strategy phase 1): decompiling every function
+        // of a large binary is unbounded in time and memory. A declared
+        // budget stops extraction and reports partial coverage honestly
+        // instead of dying on the outer timeout with nothing.
+        long budgetMillis = 0;
+        int maxFunctions = 0;
+        String[] bridgeArgs = getScriptArgs();
+        if (bridgeArgs != null) {
+            for (int i = 0; i < bridgeArgs.length; i++) {
+                String a = bridgeArgs[i];
+                // Accept both key=value and key value forms. The pair form
+                // shipped in an older runner and was silently ignored here,
+                // leaving extraction unbounded until JVM heap exhaustion on
+                // ntdll.dll (Windows mission 2026-12-19).
+                String value = null;
+                if (a.startsWith("budget_seconds=")) {
+                    value = a.substring(15);
+                    budgetMillis = Long.parseLong(value) * 1000L;
+                } else if (a.equals("budget_seconds") && i + 1 < bridgeArgs.length) {
+                    budgetMillis = Long.parseLong(bridgeArgs[++i]) * 1000L;
+                } else if (a.startsWith("max_functions=")) {
+                    value = a.substring(14);
+                    maxFunctions = Integer.parseInt(value);
+                } else if (a.equals("max_functions") && i + 1 < bridgeArgs.length) {
+                    maxFunctions = Integer.parseInt(bridgeArgs[++i]);
+                }
+            }
+        }
+        println("[Bintra] Extraction bounds: budget_seconds="
+                + (budgetMillis / 1000L) + " max_functions=" + maxFunctions
+                + (budgetMillis == 0 && maxFunctions == 0
+                        ? " (UNBOUNDED: no bounds recognized)" : ""));
+        long extractionStart = System.currentTimeMillis();
+        boolean extractionPartial = false;
 
         while (funcIter.hasNext()) {
             if (monitor.isCancelled()) {
                 println("[Bintra] Extraction cancelled by user.");
                 return;
             }
+            if ((maxFunctions > 0 && decompiledCount >= maxFunctions)
+                    || (budgetMillis > 0
+                        && System.currentTimeMillis() - extractionStart > budgetMillis)) {
+                extractionPartial = true;
+                break;
+            }
             Function func = funcIter.next();
-            totalFuncs++;
 
-            DecompileResults results = decomp.decompileFunction(func, 30, monitor);
+            DecompileResults results = decomp.decompileFunction(func, 10, monitor);
             if (!results.decompileCompleted()) {
                 continue;
             }
@@ -177,6 +216,10 @@ public class BintraGhidraBridge extends GhidraScript {
         }
 
         println("[Bintra] Extracted High P-Code & Full CFG for " + decompiledCount + " / " + totalFuncs + " functions.");
+        if (extractionPartial) {
+            println("[Bintra] Extraction Partial: budget reached, coverage "
+                    + decompiledCount + " of " + totalFuncs + " functions.");
+        }
 
         // 3. Serialize to JSON + canonical provenance manifest
         Map<String, Object> payload = new HashMap<>();
@@ -306,7 +349,12 @@ public class BintraGhidraBridge extends GhidraScript {
         boolean shouldApply = false;
         if (isRunningHeadless()) {
             String[] args = getScriptArgs();
-            shouldApply = (args != null && args.length > 0 && "apply".equalsIgnoreCase(args[0]));
+            shouldApply = false;
+            if (args != null) {
+                for (String a : args) {
+                    if ("apply".equalsIgnoreCase(a)) { shouldApply = true; }
+                }
+            }
             if (!shouldApply) {
                 println("[Bintra] Headless mode: evidence dossiers generated but mutations not applied (pass 'apply' argument to commit).");
             }

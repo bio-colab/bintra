@@ -37,7 +37,7 @@ class DevicesToolsMixin:
         elif p_type == "serial":
             return PortInspector.audit_serial_ports(include_modem_status=include_modem, target_port=port_name)
         else:
-            return PortInspector.audit_all_ports(include_modem_status=include_modem)
+            return PortInspector.audit_all_ports(include_modem_status=include_modem, target_port=port_name)
 
     def _tool_hardware_topology(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_hardware_topology"""

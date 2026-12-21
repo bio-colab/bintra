@@ -17,7 +17,11 @@ class TestPythonBytecodeAndForensics(unittest.TestCase):
     def test_bytecode_analyzer_on_py_and_pyc(self):
         target_py = os.path.join(os.path.dirname(__file__), "..", "src", "token_telemetry.py")
         res = PythonBytecodeAnalyzer.analyze_file(target_py, limit=10)
-        self.assertEqual(res["status"], "ok")
+        # token_telemetry.py has more than 10 code objects: a limited
+        # analysis is partial and must declare its truncation (audit 4).
+        self.assertEqual(res["status"], "partial")
+        self.assertTrue(res["code_objects_truncated"])
+        self.assertGreater(res["code_objects_total"], 10)
         self.assertGreater(res["code_objects_analyzed"], 1)
         self.assertGreater(res["total_basic_blocks"], 1)
         self.assertTrue(all(len(f["wl_cfg_hash"]) == 24 for f in res["functions"]))
@@ -26,7 +30,8 @@ class TestPythonBytecodeAndForensics(unittest.TestCase):
             pyc_path = os.path.join(td, "sample.pyc")
             py_compile.compile(target_py, cfile=pyc_path, doraise=True)
             pyc_res = PythonBytecodeAnalyzer.analyze_file(pyc_path, limit=10)
-            self.assertEqual(pyc_res["status"], "ok")
+            self.assertEqual(pyc_res["status"], "partial")
+            self.assertTrue(pyc_res["code_objects_truncated"])
             self.assertEqual(pyc_res["metadata"]["input_type"], "PYC_BYTECODE")
             diff = PythonBytecodeAnalyzer.compare_bytecode(target_py, pyc_path)
             self.assertEqual(diff["modified_count"], 0)
@@ -40,8 +45,11 @@ class TestPythonBytecodeAndForensics(unittest.TestCase):
         self.assertIn("CYTHON", res["detected_toolchains"])
 
     def test_cpython_memory_forensics_buffers(self):
-        # PyASCIIObject: refcnt=1, type=0x7ff600001000, len=5, hash=0x1234, state=(1<<6)|(1<<5)|1 (compact+ascii)
-        state = (1 << 6) | (1 << 5) | 1
+        # PyASCIIObject: refcnt=1, type=0x7ff600001000, len=5, hash=0x1234,
+        # state=(1<<6)|(1<<5)|(1<<2)|1 (ascii+compact+kind=1+interned;
+        # cycle-4 ground truth: kind bits were previously 0, which no real
+        # CPython string has, and the parser now rejects it)
+        state = (1 << 6) | (1 << 5) | (1 << 2) | 1
         ascii_buf = struct.pack("<qQqqII", 1, 0x7FF600001000, 5, 0x1234, state, 0) + b"hello\x00\x00\x00"
         s_res = CPythonMemoryForensics.inspect_pyascii_buffer(ascii_buf, base_address=0x2000)
         self.assertEqual(s_res["status"], "ok")
@@ -65,7 +73,8 @@ class TestPythonBytecodeAndForensics(unittest.TestCase):
         srv = BintraMcpServer()
         target_py = os.path.join(os.path.dirname(__file__), "..", "src", "token_telemetry.py")
         resp = srv.dispatch_tool("bintra_python_bytecode", {"file_path": target_py, "limit": 5})
-        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(resp["status"], "partial")
+        self.assertTrue(resp["code_objects_truncated"])
 
     def test_python_package_architect_dissection(self):
         from python_intelligence import PythonPackageArchitect

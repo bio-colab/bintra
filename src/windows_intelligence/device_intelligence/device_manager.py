@@ -69,6 +69,92 @@ class DeviceManagerInspector:
     def _is_windows(cls) -> bool:
         return os.name == "nt"
 
+
+    @classmethod
+    def _is_linux(cls) -> bool:
+        return sys.platform.startswith("linux")
+
+    @classmethod
+    def _linux_devices(cls) -> List[Dict[str, Any]]:
+        """Enumerate devices from /sys/class with driver symlink binding.
+
+        Honest sysfs equivalent of the PnP tree: class, name, modalias
+        hardware ID, bound driver name and bus. Linux has no CM_PROB_*
+        problem codes, so has_problem is False and problem_code 0 with
+        the basis stated in problem_description.
+        """
+        devices: List[Dict[str, Any]] = []
+        class_root = "/sys/class"
+        try:
+            classes = sorted(os.listdir(class_root))
+        except OSError:
+            return devices
+        for cls_name in classes:
+            class_dir = os.path.join(class_root, cls_name)
+            try:
+                names = sorted(os.listdir(class_dir))
+            except OSError:
+                continue
+            for name in names:
+                entry = os.path.join(class_dir, name)
+                real = os.path.realpath(entry)
+                device_link = os.path.join(entry, "device")
+                device_real = os.path.realpath(device_link) if os.path.exists(device_link) else real
+                driver = None
+                for cand in (os.path.join(device_real, "driver"),
+                             os.path.join(entry, "device", "driver"),
+                             os.path.join(entry, "driver")):
+                    if os.path.islink(cand):
+                        driver = os.path.basename(os.path.realpath(cand))
+                        break
+                modalias = None
+                for cand in (os.path.join(device_real, "modalias"),
+                             os.path.join(entry, "modalias")):
+                    try:
+                        with open(cand, encoding="utf-8", errors="replace") as fh:
+                            modalias = fh.read().strip() or None
+                        break
+                    except OSError:
+                        continue
+                bus = None
+                parts = device_real.split(os.sep)
+                if "bus" in parts:
+                    idx = parts.index("bus")
+                    if idx + 1 < len(parts):
+                        bus = parts[idx + 1]
+                elif "/devices/" in device_real:
+                    bus = device_real.split("/devices/", 1)[1].split("/", 1)[0]
+                devices.append({
+                    "device_instance_id": device_real,
+                    "name": name,
+                    "friendly_name": name,
+                    "description": modalias,
+                    "class": cls_name,
+                    "class_friendly": f"{cls_name} devices",
+                    "driver_version": None,
+                    "driver_date": None,
+                    "driver_provider": None,
+                    "inf_path": None,
+                    "matching_device_id": modalias,
+                    "hardware_id": modalias,
+                    "hardware_ids": [modalias] if modalias else [],
+                    "compatible_ids": [],
+                    "location": entry,
+                    "bus_enumerator": bus,
+                    "service": driver,
+                    "driver": driver,
+                    "is_started": driver is not None,
+                    "has_problem": False,
+                    "problem_code": 0,
+                    "problem_name": "LINUX_NO_CM_PROB_EQUIVALENT",
+                    "problem_description": "sysfs enumeration; Linux has no CM_PROB_* problem codes",
+                    "pdo_name": None,
+                    "parent_device_id": os.path.dirname(device_real) or None,
+                    "manufacturer": None,
+                    "sysfs_path": entry,
+                })
+        return devices
+
     @classmethod
     def _get_winreg(cls):
         return winreg if cls._is_windows() else None
@@ -131,6 +217,30 @@ class DeviceManagerInspector:
         Mirrors the default tree view of devmgmt.msc.
         """
         if not cls._is_windows():
+            if cls._is_linux():
+                raw = cls._linux_devices()
+                class_map: Dict[str, Dict[str, Any]] = {}
+                for d in raw:
+                    c = class_map.setdefault(d["class"], {
+                        "class_name": d["class"],
+                        "friendly_name": d["class_friendly"],
+                        "device_count": 0, "problem_count": 0,
+                        "unknown_count": 0, "healthy_count": 0, "devices": []})
+                    c["device_count"] += 1
+                    c["healthy_count"] += 1
+                    c["devices"].append({
+                        "device_instance_id": d["device_instance_id"],
+                        "name": d["name"],
+                        "status_classification": "healthy",
+                        "has_problem": False, "problem_code": 0,
+                        "is_started": d["is_started"]})
+                sorted_classes = sorted(class_map.values(),
+                                        key=lambda x: x["friendly_name"].lower())
+                return {"status": "success", "platform": sys.platform,
+                        "audit_method": "LINUX_SYSFS_CLASS",
+                        "total_classes": len(sorted_classes),
+                        "total_devices": len(raw), "total_problems": 0,
+                        "total_unknown": 0, "classes": sorted_classes}
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -217,6 +327,20 @@ class DeviceManagerInspector:
         bus locations, and Configuration Manager status codes.
         """
         if not cls._is_windows():
+            if cls._is_linux():
+                raw = cls._linux_devices()
+                matched = [d for d in raw
+                           if (not class_filter or d["class"].lower() == class_filter.lower())
+                           and (not problems_only or d["has_problem"])]
+                total = len(matched)
+                if limit and limit > 0:
+                    matched = matched[:limit]
+                return {"status": "success", "platform": sys.platform,
+                        "audit_method": "LINUX_SYSFS_CLASS",
+                        "total_devices": len(raw), "matched_count": total,
+                        "class_filter": class_filter,
+                        "problems_only": problems_only, "limit": limit,
+                        "devices": matched}
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -286,6 +410,24 @@ class DeviceManagerInspector:
         driver versions, vendors, services, and bus locations.
         """
         if not cls._is_windows():
+            if cls._is_linux():
+                q = (query or "").strip().lower()
+                if not q:
+                    return cls.list_devices(limit=limit)
+                matches = []
+                for d in cls._linux_devices():
+                    for field in ("name", "device_instance_id", "hardware_id",
+                                  "class", "service", "bus_enumerator", "location"):
+                        if q in str(d.get(field) or "").lower():
+                            matches.append({**d, "match_field": field})
+                            break
+                total = len(matches)
+                if limit and limit > 0:
+                    matches = matches[:limit]
+                return {"status": "success", "platform": sys.platform,
+                        "audit_method": "LINUX_SYSFS_CLASS", "query": query,
+                        "matched_count": total, "limit": limit,
+                        "devices": matches}
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -391,6 +533,60 @@ class DeviceManagerInspector:
         including General, Driver, Hardware IDs, Status Diagnostics, and Topology.
         """
         if not cls._is_windows():
+            if cls._is_linux():
+                q = (device_id_or_name or "").strip().lower()
+                if not q:
+                    return {"status": "error", "error": "device_id_or_name is required"}
+                target = None
+                for d in cls._linux_devices():
+                    if q in (d["device_instance_id"].lower(), d["name"].lower()):
+                        target = d
+                        break
+                if target is None:
+                    for d in cls._linux_devices():
+                        if q in d["device_instance_id"].lower() or q in d["name"].lower():
+                            target = d
+                            break
+                if target is None:
+                    return {"status": "not_found", "platform": sys.platform,
+                            "query": device_id_or_name,
+                            "error": f"Device matching '{device_id_or_name}' was not found in sysfs."}
+                return {"status": "success", "platform": sys.platform,
+                        "audit_method": "LINUX_SYSFS_CLASS",
+                        "query": device_id_or_name,
+                        "device": {
+                            "general": {"name": target["name"],
+                                        "friendly_name": target["friendly_name"],
+                                        "description": target["description"],
+                                        "class": target["class"],
+                                        "class_guid": None,
+                                        "class_friendly": target["class_friendly"],
+                                        "manufacturer": None,
+                                        "location": target["location"],
+                                        "bus_enumerator": target["bus_enumerator"],
+                                        "pdo_name": None,
+                                        "service": target["service"]},
+                            "status_diagnostics": {
+                                "is_started": target["is_started"],
+                                "has_problem": False, "problem_code": 0,
+                                "problem_name": target["problem_name"],
+                                "problem_description": target["problem_description"],
+                                "status_available": True},
+                            "driver": {"driver_version": None, "driver_date": None,
+                                       "provider_name": None, "inf_path": None,
+                                       "inf_section": None,
+                                       "matching_device_id": target["matching_device_id"],
+                                       "driver_desc": target["driver"],
+                                       "driver_key": None, "signature": None},
+                            "hardware_ids": {
+                                "primary_hardware_id": target["hardware_id"],
+                                "all_hardware_ids": target["hardware_ids"],
+                                "compatible_ids": []},
+                            "topology": {
+                                "device_instance_id": target["device_instance_id"],
+                                "devnode_handle": None, "parent_devnode": None,
+                                "parent_device_id": target["parent_device_id"]},
+                        }}
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,

@@ -45,13 +45,17 @@ class RuntimeTelemetryToolsMixin:
         session = EtwLiveCaptureSession(session_name=s_name, target_pid=t_pid)
         s_info = session.start_session()
         try:
-            time.sleep(min(dur, 5.0))
+            # Unsupported host: nothing is capturing; return immediately
+            # instead of sleeping out the duration on a phantom trace.
+            if s_info.get("status") != "unsupported":
+                time.sleep(min(dur, 5.0))
         finally:
             stop_info = session.stop_session()
         timeline = session.get_timeline(pid=t_pid)
         report = EtwTimelineCorrelator.correlate_crash_timeline(timeline)
         from bintra_reporting.contract import etw_observation
         report["observation"] = etw_observation(report, s_info)
+        report["status"] = s_info.get("status")
         report["session_info"] = s_info
         report["stop_info"] = stop_info
         return report

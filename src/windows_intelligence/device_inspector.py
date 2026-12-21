@@ -116,8 +116,85 @@ class WindowsDeviceInspector:
         }
 
     @classmethod
+    def _audit_linux(cls) -> Dict[str, Any]:
+        """Linux graphics audit from sysfs DRM/PCI. DirectX does not exist here;
+        the Linux graphics stack libraries are reported instead, by name."""
+        adapters = []
+        inaccessible = 0
+        # PCI display-class devices (class 0x03xxxx)
+        pci_root = "/sys/bus/pci/devices"
+        try:
+            pci_entries = sorted(os.listdir(pci_root))
+        except OSError:
+            pci_entries = []
+            inaccessible += 1
+        for entry in pci_entries:
+            base = os.path.join(pci_root, entry)
+            try:
+                with open(os.path.join(base, "class"), encoding="utf-8") as fh:
+                    class_code = int(fh.read().strip(), 16)
+            except (OSError, ValueError):
+                inaccessible += 1
+                continue
+            if (class_code >> 16) != 0x03:
+                continue
+            def _read(name):
+                try:
+                    with open(os.path.join(base, name), encoding="utf-8") as fh:
+                        return fh.read().strip()
+                except OSError:
+                    return None
+            driver = None
+            try:
+                driver = os.path.basename(os.readlink(os.path.join(base, "driver")))
+            except OSError:
+                pass
+            adapters.append({
+                "device_index": entry,
+                "driverdesc": f"PCI display device {_read('vendor')}:{_read('device')}",
+                "vendor_id": _read("vendor"),
+                "device_id": _read("device"),
+                "pci_class": hex(class_code),
+                "driver": driver,
+                "sysfs_path": base,
+            })
+        # DRM cards
+        drm_cards = []
+        try:
+            drm_cards = sorted(e for e in os.listdir("/sys/class/drm")
+                               if e.startswith("card") and "-" not in e)
+        except OSError:
+            inaccessible += 1
+        lib_dirs = ("/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib",
+                    "/lib/x86_64-linux-gnu")
+        def _lib(name):
+            return any(os.path.isfile(os.path.join(d, name)) for d in lib_dirs)
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_DRM_AND_PCI",
+            "graphics_adapters": adapters,
+            "drm_cards": drm_cards,
+            "inaccessible_count": inaccessible,
+            "directx_runtimes": {
+                "status": "not_applicable",
+                "reason": "DirectX is a Windows subsystem; Linux graphics stack reported instead.",
+                "registry_version": None,
+                "subsystems": {},
+            },
+            "linux_graphics_stack": {
+                "vulkan_loader_present": _lib("libvulkan.so.1"),
+                "opengl_present": _lib("libGL.so.1"),
+                "egl_present": _lib("libEGL.so.1"),
+                "gbm_present": _lib("libgbm.so.1"),
+            },
+        }
+
+    @classmethod
     def audit(cls) -> Dict[str, Any]:
         """Runs complete graphics and hardware subsystem diagnosis."""
+        if sys.platform.startswith("linux"):
+            return cls._audit_linux()
         if sys.platform != "win32":
             return {
                 "status": "not_applicable",

@@ -109,6 +109,13 @@ WINDOWS_NATIVE_TOOLS: Set[str] = {
     "bintra_process_resource_audit",
 }
 
+# Windows-native tools that gained honest Linux paths (2026-12-17):
+# on a Linux host they are cross_platform. Registry audit and ETW
+# capture have no Linux equivalent and stay windows_native everywhere.
+LINUX_SUPPORTED_TOOLS: Set[str] = WINDOWS_NATIVE_TOOLS - {
+    "bintra_registry_audit", "bintra_etw_capture",
+}
+
 GHIDRA_REQUIRED_TOOLS: Set[str] = {
     "bintra_ghidra_headless", "bintra_ghidra_live_bridge", "bintra_match_pcode",
     "bintra_deobfuscate_pcode", "bintra_ghidra_analyze", "bintra_ghidra_call_graph",

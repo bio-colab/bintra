@@ -152,11 +152,24 @@ class MiniDumpParser:
                         "file_path": dmp_path
                     }
 
+                # A truncated stream directory is corruption, not a dump
+                # with fewer streams (cycle-4: a header whose only stream
+                # pointed past EOF parsed as status=success, 0 streams).
+                if stream_dir_rva + num_streams * 12 > file_size:
+                    return {
+                        "status": "error",
+                        "error": (
+                            f"Truncated MiniDump stream directory: {num_streams} entries "
+                            f"at {hex(stream_dir_rva)} need {num_streams * 12} bytes, "
+                            f"file_size={file_size}."
+                        ),
+                        "file_path": dmp_path,
+                    }
                 f.seek(stream_dir_rva)
-                max_dir_bytes = min(num_streams * 12, max(0, file_size - stream_dir_rva))
-                dir_bytes = f.read(max_dir_bytes)
+                dir_bytes = f.read(num_streams * 12)
 
                 streams_detected = []
+                streams_rejected = []
                 stream_map: Dict[int, tuple] = {}
                 for i in range(len(dir_bytes) // 12):
                     entry = dir_bytes[i * 12 : (i + 1) * 12]
@@ -165,6 +178,12 @@ class MiniDumpParser:
                     st_type, data_size, rva = struct.unpack("<III", entry)
                     # Defensive stream bounds verification against file size
                     if rva < 0 or rva + data_size > file_size:
+                        streams_rejected.append({
+                            "stream_id": st_type,
+                            "stream_name": cls.STREAM_NAMES.get(st_type, f"CustomStream_{st_type}"),
+                            "data_size": data_size, "rva": hex(rva),
+                            "reason": "stream range beyond EOF",
+                        })
                         continue
                     stream_map[st_type] = (data_size, rva)
                     streams_detected.append({
@@ -173,6 +192,14 @@ class MiniDumpParser:
                         "data_size": data_size,
                         "rva": hex(rva)
                     })
+
+                if not stream_map:
+                    return {
+                        "status": "error",
+                        "error": "Corrupted MiniDump: no stream directory entry lies inside the file.",
+                        "streams_rejected": streams_rejected,
+                        "file_path": dmp_path,
+                    }
 
                 # 1. System Info Stream (Stream 7)
                 system_info = None
@@ -231,6 +258,7 @@ class MiniDumpParser:
                     "process_id": misc_info.get("process_id") if misc_info else None,
                     "stream_count": num_streams,
                     "streams": streams_detected,
+                    "streams_rejected": streams_rejected,
                     "system_info": system_info,
                     "misc_info": misc_info,
                     "thread_count": len(threads),

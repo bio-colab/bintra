@@ -25,10 +25,10 @@ if SRC_DIR not in sys.path:
 class TestDeviceManagerInspector(unittest.TestCase):
 
     def test_non_nt_graceful_degradation(self):
-        """Verifies that all DeviceManagerInspector methods safely degrade on Linux/macOS."""
-        with patch("os.name", "posix"):
-            from windows_intelligence.device_intelligence.device_manager import DeviceManagerInspector
+        """Non-Windows/non-Linux degrades to not_applicable; Linux serves real sysfs data."""
+        from windows_intelligence.device_intelligence.device_manager import DeviceManagerInspector
 
+        with patch("os.name", "posix"), patch.object(sys, "platform", "darwin"):
             classes = DeviceManagerInspector.get_device_classes()
             self.assertEqual(classes["status"], "not_applicable")
             self.assertEqual(classes["total_classes"], 0)
@@ -47,6 +47,28 @@ class TestDeviceManagerInspector(unittest.TestCase):
             details = DeviceManagerInspector.get_device_details("TestDev")
             self.assertEqual(details["status"], "not_applicable")
             self.assertIsNone(details["device"])
+
+        if sys.platform.startswith("linux"):
+            classes = DeviceManagerInspector.get_device_classes()
+            self.assertEqual(classes["status"], "success")
+            self.assertEqual(classes["audit_method"], "LINUX_SYSFS_CLASS")
+            self.assertEqual(classes["total_classes"], len(classes["classes"]))
+            self.assertGreater(classes["total_classes"], 0)
+            self.assertGreater(classes["total_devices"], 0)
+
+            listing = DeviceManagerInspector.list_devices()
+            self.assertEqual(listing["status"], "success")
+            self.assertEqual(listing["audit_method"], "LINUX_SYSFS_CLASS")
+            self.assertGreater(listing["total_devices"], 0)
+            self.assertEqual(listing["matched_count"], listing["total_devices"])
+
+            search = DeviceManagerInspector.search_devices("intel")
+            self.assertEqual(search["status"], "success")
+            self.assertEqual(search["matched_count"], len(search["devices"]))
+
+            # Unknown device is honestly not_found, never fabricated.
+            details = DeviceManagerInspector.get_device_details("TestDev")
+            self.assertEqual(details["status"], "not_found")
 
     def test_synthetic_device_class_grouping(self):
         """Tests device class categorization, problem tallying, and friendly name mapping."""

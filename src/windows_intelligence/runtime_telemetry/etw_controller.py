@@ -7,6 +7,7 @@ Queries active ETW trace sessions and interrogates critical diagnostic providers
 
 import os
 import sys
+import shutil
 import struct
 import ctypes
 from ctypes import wintypes
@@ -150,6 +151,8 @@ class EtwController:
         Queries an active ETW trace session status using ControlTraceW with EVENT_TRACE_CONTROL_QUERY (0).
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._linux_session_query(session_name)
             return {"status": "error", "error": "ETW requires Windows NT", "session_name": session_name}
 
         try:
@@ -197,6 +200,8 @@ class EtwController:
         Supports case-insensitive keyword filtering by provider name or GUID.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._linux_enumerate_providers(query, limit)
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -283,6 +288,8 @@ class EtwController:
         Enumerates all ETW providers actively registered with the Windows kernel via advapi32.dll EnumerateTraceGuidsEx.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._linux_active_kernel_providers(limit)
             return {"status": "not_applicable", "platform": sys.platform}
 
         try:
@@ -327,7 +334,10 @@ class EtwController:
         Identifies process IDs (PIDs) hosting the provider and their active enable status.
         """
         if os.name != "nt":
-            return {"status": "not_applicable", "platform": sys.platform}
+            return {"status": "unsupported", "platform": sys.platform, "guid": guid_str,
+                    "audit_method": "LINUX_TELEMETRY_AUDIT",
+                    "reason": "ETW provider instances have no Linux equivalent; "
+                              "tracefs event categories are listed by enumerate_registered_providers."}
 
         try:
             ole32 = ctypes.WinDLL("ole32.dll")
@@ -423,6 +433,8 @@ class EtwController:
         - Quantifies total registered and kernel-active ETW providers.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._linux_telemetry_audit()
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -485,7 +497,16 @@ class EtwController:
         Enforces fail-closed elevation checking: returns structured elevation requirement if unprivileged.
         """
         if os.name != "nt":
-            return {"status": "error", "error": "ETW capture requires Windows NT"}
+            return {"status": "unsupported", "platform": sys.platform,
+                    "session_name": session_name,
+                    "audit_method": "LINUX_TELEMETRY_AUDIT",
+                    "error": "Bounded ETW capture has no safe bounded Linux equivalent in Bintra; "
+                             "enabling ftrace/perf kernel tracing would mutate kernel tracing state.",
+                    "safe_alternatives": [
+                        "Audit Linux telemetry sources via EtwController.audit_telemetry_system()",
+                        "Collect crash evidence via WindowsCrashAnalyzer.collect_crash_evidence() (coredump/journal)",
+                        "Run perf or bpftrace manually outside Bintra when kernel tracing is intended",
+                    ]}
 
         advapi32 = ctypes.windll.advapi32
         out_dir = workspace_dir or os.path.abspath("./workspace")
@@ -570,3 +591,140 @@ class EtwController:
                 "error": cls.ERROR_CODES.get(status, f"Win32_Error_{status}")
             }
 
+
+    # ------------------------------------------------------------------
+    # Linux telemetry audit. This is not ETW: it reports which Linux
+    # telemetry sources exist on this host (journald, tracefs/ftrace,
+    # perf) and what is readable, without enabling any tracing.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _linux_telemetry_sources():
+        def readable(path):
+            return os.path.exists(path) and os.access(path, os.R_OK)
+
+        tracefs = next((p for p in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+                        if os.path.isdir(p)), None)
+        paranoid = None
+        try:
+            with open("/proc/sys/kernel/perf_event_paranoid", encoding="utf-8") as fh:
+                paranoid = int(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+        return [
+            {"source": "journald", "available": bool(shutil.which("journalctl")),
+             "journal_dirs": [d for d in ("/run/systemd/journal", "/var/log/journal")
+                              if os.path.isdir(d)]},
+            {"source": "tracefs_ftrace", "available": tracefs is not None,
+             "path": tracefs,
+             "events_readable": bool(tracefs) and readable(os.path.join(tracefs, "available_events")),
+             "current_tracer_readable": bool(tracefs) and readable(os.path.join(tracefs, "current_tracer"))},
+            {"source": "perf", "available": bool(shutil.which("perf")),
+             "perf_event_paranoid": paranoid},
+            {"source": "bpftrace", "available": bool(shutil.which("bpftrace"))},
+            {"source": "systemd_coredump", "available": bool(shutil.which("coredumpctl")),
+             "storage_dir_present": os.path.isdir("/var/lib/systemd/coredump")},
+        ]
+
+    @classmethod
+    def _linux_telemetry_audit(cls) -> Dict[str, Any]:
+        sources = cls._linux_telemetry_sources()
+        providers = cls._linux_enumerate_providers(limit=0)
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "is_windows": False,
+            "audit_method": "LINUX_TELEMETRY_AUDIT",
+            "note": "Linux telemetry sources, not ETW. No tracing was enabled.",
+            "sources": sources,
+            "sources_available_count": sum(1 for s in sources if s["available"]),
+            "standard_sessions_probed": 0,
+            "active_sessions_count": 0,
+            "accessible_sessions_count": 0,
+            "system_protected_sessions_count": 0,
+            "system_total_registered_providers": providers.get("total_system_providers", 0),
+            "active_kernel_providers_count": 0,
+            "active_sessions": [],
+            "accessible_sessions": [],
+            "system_protected_sessions": [],
+            "sessions": [],
+            "registered_providers_count": providers.get("total_system_providers", 0),
+            "providers": {},
+        }
+
+    @classmethod
+    def _linux_session_query(cls, session_name: str) -> Dict[str, Any]:
+        return {
+            "session_name": session_name,
+            "is_active": False,
+            "is_accessible": False,
+            "is_system_protected": False,
+            "status": "unsupported",
+            "platform": sys.platform,
+            "audit_method": "LINUX_TELEMETRY_AUDIT",
+            "error": "ETW trace sessions do not exist on Linux; "
+                     "see audit_telemetry_system() for Linux telemetry sources.",
+        }
+
+    @classmethod
+    def _linux_enumerate_providers(cls, query=None, limit=100) -> Dict[str, Any]:
+        """Tracefs event categories as the honest provider analogue."""
+        tracefs = next((p for p in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+                        if os.path.isdir(p)), None)
+        categories = []
+        events_file = os.path.join(tracefs, "available_events") if tracefs else None
+        if events_file and os.access(events_file, os.R_OK):
+            try:
+                with open(events_file, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        cat = line.strip().split(":", 1)[0]
+                        if cat and cat not in categories:
+                            categories.append(cat)
+            except OSError:
+                pass
+        q = query.lower() if query else None
+        matches = [{"name": c, "guid": None, "schema_source": "TRACEFS_EVENT_CATEGORY"}
+                   for c in categories if not q or q in c.lower()]
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_TELEMETRY_AUDIT",
+            "note": "Tracefs event categories, not ETW providers.",
+            "tracefs_path": tracefs,
+            "tracefs_events_readable": bool(events_file and os.access(events_file, os.R_OK)),
+            "total_system_providers": len(categories),
+            "matched_count": len(matches),
+            "filter": query,
+            "providers": matches[:limit] if limit else [],
+            "truncated": bool(limit) and len(matches) > limit,
+        }
+
+    @classmethod
+    def _linux_active_kernel_providers(cls, limit=50) -> Dict[str, Any]:
+        tracefs = next((p for p in ("/sys/kernel/tracing", "/sys/kernel/debug/tracing")
+                        if os.path.isdir(p)), None)
+        current_tracer = None
+        tracing_on = None
+        if tracefs:
+            for name, attr in (("current_tracer", "current_tracer"),
+                               ("tracing_on", "tracing_on")):
+                try:
+                    with open(os.path.join(tracefs, name), encoding="utf-8") as fh:
+                        value = fh.read().strip()
+                    if attr == "current_tracer":
+                        current_tracer = value
+                    else:
+                        tracing_on = value == "1"
+                except OSError:
+                    pass
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_TELEMETRY_AUDIT",
+            "note": "ftrace state, not ETW kernel providers.",
+            "tracefs_path": tracefs,
+            "current_tracer": current_tracer,
+            "tracing_on": tracing_on,
+            "active_kernel_providers_count": 0,
+            "sample_guids": [],
+        }

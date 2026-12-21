@@ -8,6 +8,7 @@ and RmGetList, and immediately closes with RmEndSession. NEVER invokes RmShutdow
 """
 
 import os
+import sys
 import ctypes
 from ctypes import wintypes
 from typing import Dict, Any
@@ -127,6 +128,8 @@ class FileUsageInspector:
 
         rm = cls._get_restart_manager()
         if not rm:
+            if sys.platform.startswith("linux"):
+                return cls._inspect_file_locks_linux(norm_path)
             return {
                 "status": "error",
                 "file_path": norm_path,
@@ -211,6 +214,248 @@ class FileUsageInspector:
 
         return cls._usage_report(norm_path, locking_processes)
 
+    @classmethod
+    def _inspect_file_locks_linux(cls, norm_path: str) -> Dict[str, Any]:
+        """Linux equivalent of the Restart Manager query.
+
+        Scans /proc/<pid>/fd symlinks for open handles to the target file.
+        Read-only: it never signals, ptrace-attaches to, or opens another
+        process's files. Processes whose fd directory cannot be read are
+        counted and reported, never silently treated as non-holders.
+        An open POSIX handle is not a lock, so advisory flock state is
+        probed separately and reported as its own field.
+        """
+        target = os.path.realpath(norm_path)
+        try:
+            target_stat = os.stat(target)
+            target_key = (target_stat.st_dev, target_stat.st_ino)
+        except OSError:
+            target_key = None
+
+        holders: Dict[int, Dict[str, Any]] = {}
+        inaccessible = 0
+        scanned = 0
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            fd_dir = f"/proc/{pid}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except (PermissionError, FileNotFoundError, ProcessLookupError):
+                inaccessible += 1
+                continue
+            except OSError:
+                inaccessible += 1
+                continue
+            scanned += 1
+            for fd in fds:
+                link = os.path.join(fd_dir, fd)
+                try:
+                    dest = os.readlink(link)
+                except OSError:
+                    continue
+                if dest.endswith(" (deleted)"):
+                    dest = dest[: -len(" (deleted)")]
+                if target_key is not None:
+                    # Inode is authoritative (cycle 4 ground truth: a
+                    # holder of a deleted inode whose path was recreated
+                    # was falsely reported locking the new file, because
+                    # path matched first). Stat through the fd link
+                    # reaches the held inode even when unlinked; a
+                    # failed stat is a race, never a path guess.
+                    try:
+                        st = os.stat(link)
+                        matched = (st.st_dev, st.st_ino) == target_key
+                    except OSError:
+                        matched = False
+                else:
+                    matched = os.path.realpath(dest) == target
+                if matched and pid not in holders:
+                    app_name = None
+                    try:
+                        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
+                            app_name = fh.read().strip() or None
+                    except OSError:
+                        pass
+                    holders[pid] = {
+                        "process_id": pid,
+                        "application_name": app_name,
+                        "service_name": None,
+                        "application_type": "LinuxProcess",
+                        "application_status": "Running",
+                        "terminal_session_id": None,
+                        "is_restartable": False,
+                    }
+                    break
+
+        locking_processes = [holders[pid] for pid in sorted(holders)]
+
+        advisory_lock_held, advisory_detail = cls._probe_advisory_locks_linux(norm_path)
+
+        return cls._usage_report(
+            norm_path,
+            locking_processes,
+            audit_method="LINUX_PROC_FD_SCAN",
+            usage_classification="PROC_FD_HANDLE",
+            extra={
+                "advisory_lock_held": advisory_lock_held,
+                "advisory_lock_detail": advisory_detail,
+                "processes_scanned": scanned,
+                "inaccessible_process_count": inaccessible,
+                "usage_scope": "Open file descriptors visible under /proc; "
+                               "inaccessible processes are counted, not assumed non-holders",
+            },
+        )
+
+    @staticmethod
+    def _probe_advisory_locks_direct(path: str):
+        """Probe flock and POSIX/OFD advisory locks; runs in a child.
+
+        Cycle 4 ground truth: the old probe only tried flock, so an
+        exclusive POSIX lockf holder reported advisory_lock_held=False.
+        flock and fcntl locks are independent families; an OFD
+        (F_OFD_SETLK) probe conflicts with both POSIX and OFD holders
+        and, being per open-file-description, never converts or
+        releases another description's lock. Shared vs exclusive is
+        distinguished by whether a shared/read probe then succeeds.
+        Returns (held_or_None, {"flock": ..., "posix_ofd": ...}) with
+        values none|shared|exclusive|unknown.
+        """
+        import fcntl
+        import struct
+        detail = {"flock": "unknown", "posix_ofd": "unknown"}
+        fh = None
+        writable = True
+        try:
+            fh = open(path, "r+b")
+        except OSError:
+            writable = False
+            try:
+                fh = open(path, "rb")
+            except OSError:
+                return None, detail
+        with fh:
+            fd = fh.fileno()
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                detail["flock"] = "none"
+            except BlockingIOError:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    detail["flock"] = "shared"
+                except BlockingIOError:
+                    detail["flock"] = "exclusive"
+                except OSError:
+                    pass
+            except OSError:
+                pass
+
+            def ofd(l_type):
+                # struct flock (native): short, short, off_t, off_t, pid_t
+                fcntl.fcntl(fd, 37, struct.pack("hhqqi", l_type, 0, 0, 0, 0))
+
+            if writable:
+                try:
+                    ofd(1)  # F_WRLCK
+                    ofd(2)  # F_UNLCK
+                    detail["posix_ofd"] = "none"
+                except BlockingIOError:
+                    try:
+                        ofd(0)  # F_RDLCK
+                        ofd(2)
+                        detail["posix_ofd"] = "shared"
+                    except BlockingIOError:
+                        detail["posix_ofd"] = "exclusive"
+                    except OSError:
+                        pass
+                except OSError:
+                    pass
+            else:
+                # Read-only fd: a read probe rules out a write lock but
+                # cannot rule out a shared read lock; stay unknown then.
+                try:
+                    ofd(0)
+                    ofd(2)
+                except BlockingIOError:
+                    detail["posix_ofd"] = "exclusive"
+                except OSError:
+                    pass
+        states = list(detail.values())
+        if any(s in ("shared", "exclusive") for s in states):
+            return True, detail
+        if all(s == "none" for s in states):
+            return False, detail
+        return None, detail
+
+    @classmethod
+    def _probe_advisory_locks_linux(cls, path: str):
+        """Run the advisory probe in a forked child, never in-process.
+
+        POSIX locks are released when the owning process closes ANY fd
+        for the file (cycle 4 ground truth: an in-process probe
+        open/close silently destroyed the caller's own lockf lock).
+        The child opens its own description and exits via os._exit.
+        If fork is unavailable the state is honestly unknown rather
+        than probed destructively.
+        """
+        unknown = {"flock": "unknown", "posix_ofd": "unknown"}
+        if not hasattr(os, "fork"):
+            return None, unknown
+        try:
+            read_fd, write_fd = os.pipe()
+            pid = os.fork()
+        except OSError:
+            return None, unknown
+        if pid == 0:  # child: minimal work, no atexit/flush of parent
+            try:
+                os.close(read_fd)
+                held, detail = cls._probe_advisory_locks_direct(path)
+                payload = f"{held}|{detail['flock']}|{detail['posix_ofd']}".encode()
+                os.write(write_fd, payload)
+            except BaseException:
+                pass
+            finally:
+                os._exit(0)
+        os.close(write_fd)
+        data = b""
+        try:
+            import select
+            deadline_chunks = 0
+            while deadline_chunks < 50:  # ~5s ceiling, probe is NB-fast
+                ready, _, _ = select.select([read_fd], [], [], 0.1)
+                if ready:
+                    chunk = os.read(read_fd, 4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                deadline_chunks += 1
+            else:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        finally:
+            os.close(read_fd)
+            try:
+                os.waitpid(pid, 0)
+            except OSError:
+                pass
+        try:
+            held_s, flock_s, ofd_s = data.decode().strip().split("|")
+            held = {"True": True, "False": False}.get(held_s)
+            if flock_s not in ("none", "shared", "exclusive", "unknown"):
+                raise ValueError(flock_s)
+            if ofd_s not in ("none", "shared", "exclusive", "unknown"):
+                raise ValueError(ofd_s)
+            return held, {"flock": flock_s, "posix_ofd": ofd_s}
+        except (ValueError, UnicodeDecodeError):
+            return None, unknown
+
     @staticmethod
     def _file_user_pids(path: str) -> list[int]:
         """Query local file users via a metadata-only handle, with bounded retries."""
@@ -246,7 +491,9 @@ class FileUsageInspector:
             kernel.CloseHandle(handle)
 
     @staticmethod
-    def _usage_report(norm_path, locking_processes, rm_error=None) -> Dict[str, Any]:
+    def _usage_report(norm_path, locking_processes, rm_error=None,
+                      audit_method=None, usage_classification=None,
+                      extra=None) -> Dict[str, Any]:
         is_in_use = len(locking_processes) > 0
 
         # Detailed breakdown of usage states (Executing vs DLL vs Restart Manager vs Lock)
@@ -254,14 +501,31 @@ class FileUsageInspector:
         is_loaded_as_dll = False
         has_exclusive_lock = False
 
-        # Read-open access and observed file users are independent signals.
+        # 1. Read-open access and observed file users are independent
+        # signals (upstream): probe readability and, on Windows, the
+        # exclusive-lock sharing violation. Never open the target on
+        # Linux, though: winerror cannot occur there, and closing any
+        # fd would release the caller's own POSIX lock on the file
+        # (VM cycle 4 ground truth). os.access checks permission
+        # without opening, so the readable signal stays honest.
         access = {"readable": True}
-        try:
-            with open_read(norm_path):
-                pass
-        except OSError as exc:
-            access = {"readable": False, **file_error(exc)}
-            has_exclusive_lock = access["winerror"] in (32, 33)
+        if sys.platform.startswith("linux"):
+            if not os.access(norm_path, os.R_OK):
+                access = {
+                    "readable": False,
+                    "winerror": None,
+                    "error_category": (
+                        "access_denied" if os.path.exists(norm_path)
+                        else "not_found"
+                    ),
+                }
+        else:
+            try:
+                with open_read(norm_path):
+                    pass
+            except OSError as exc:
+                access = {"readable": False, **file_error(exc)}
+                has_exclusive_lock = access["winerror"] in (32, 33)
 
         # 2. Check if running process matches image path
         base_name = os.path.basename(norm_path).lower()
@@ -299,7 +563,8 @@ class FileUsageInspector:
         if is_loaded_as_dll:
             usage_classifications.append("MODULE_LOADED_DLL")
         if len(locking_processes) > 0:
-            usage_classifications.append("FILE_USER_PID" if rm_error else "RESTART_MANAGER_HANDLE")
+            usage_classifications.append(
+                usage_classification or ("FILE_USER_PID" if rm_error else "RESTART_MANAGER_HANDLE"))
         if has_exclusive_lock:
             usage_classifications.append("FILE_LOCK_EXCLUSIVE")
 
@@ -313,13 +578,15 @@ class FileUsageInspector:
             "usage_breakdown": {
                 "is_actively_executing": is_actively_executing,
                 "is_loaded_as_dll": is_loaded_as_dll,
-                "has_restart_manager_handle": is_in_use and not rm_error,
+                "has_restart_manager_handle": is_in_use and not rm_error and audit_method is None,
                 "has_exclusive_lock": has_exclusive_lock
             },
             "handle_exclusivity": "POTENTIALLY_SHARED_OR_LOCKED",
             "locking_processes_count": len(locking_processes),
             "locking_processes": locking_processes,
-            "audit_method": "WINDOWS_FILE_USER_PIDS" if rm_error else "WINDOWS_RESTART_MANAGER_AND_TOOLHELP32",
+            "audit_method": audit_method or (
+                "WINDOWS_FILE_USER_PIDS" if rm_error else "WINDOWS_RESTART_MANAGER_AND_TOOLHELP32"),
             **({"restart_manager_error": rm_error, "usage_scope": "Open file users, sharing mode not inferred"} if rm_error else {}),
+            **(extra or {}),
             "read_only_guarantee": True
         }

@@ -4,6 +4,8 @@ from bintra_reporting.contract import render
 import argparse
 import sys
 
+from bintra_cli.commands._common import add_summary_argument, summarize_report
+
 
 from windows_intelligence import (
     ProcessMitigationInspector
@@ -39,7 +41,8 @@ def cmd_process_mitigations(cmd: str) -> None:
 def cmd_file_locks(cmd: str) -> None:
     """bintra file-locks"""
     parser = argparse.ArgumentParser(prog="bintra file-locks", description="Detect processes locking a target file")
-    parser.add_argument("--file", required=True, help="Path to file to inspect")
+    parser.add_argument("--file", "--binary", "--input", "--target", "-f", dest="file", required=True,
+                        help="Path to file to inspect for locks (canonical: --file)")
     args = parser.parse_args(sys.argv[2:])
     from security import ExecutionGuard, Capability
     ExecutionGuard.request_access(
@@ -82,6 +85,7 @@ def cmd_proc_list(cmd: str) -> None:
     parser.add_argument("--query", default=None, help="Filter by name, PID, or image path")
     parser.add_argument("--resolve-users", action="store_true", help="Resolve Windows user accounts")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args(sys.argv[2:])
     from security import ExecutionGuard, Capability
     ExecutionGuard.request_access(
@@ -93,7 +97,7 @@ def cmd_proc_list(cmd: str) -> None:
     )
     from windows_intelligence.process_intelligence import TaskManagerInspector
     res = TaskManagerInspector.list_processes(limit=args.limit, sort_by=args.sort, query=args.query, resolve_users=args.resolve_users)
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, res)
         lines = [
             f"# Windows Task Manager - Active Processes ({res.get('matched_processes', len(res.get('processes', [])))} matches)",
@@ -111,7 +115,11 @@ def cmd_proc_list(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(render(cmd, res, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, res, shown=summarize_report(res),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 

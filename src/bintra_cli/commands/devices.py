@@ -2,7 +2,10 @@
 from bintra_cli import print_intro
 from bintra_reporting.contract import render
 import argparse
+import os
 import sys
+
+from bintra_cli.commands._common import add_summary_argument, summarize_report
 
 
 from windows_intelligence import (
@@ -24,6 +27,7 @@ def cmd_hw_audit(cmd: str) -> None:
         parser.add_argument("--" + flag, action="store_true", help="Include read-only " + flag + " metadata")
     parser.add_argument("--storage", action="store_true", help="Include physical storage drives and volume partition inspection")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args()
 
     from security import ExecutionGuard, Capability
@@ -52,7 +56,7 @@ def cmd_hw_audit(cmd: str) -> None:
                     storage=args.storage, battery=args.battery, history_days=args.history_days,
                     timeline=args.timeline, assess_evidence=args.assess_evidence)
 
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "is_hardware_healthy" not in report:
             lines = [
@@ -107,7 +111,11 @@ def cmd_hw_audit(cmd: str) -> None:
                     lines.append(f"- **Drive {d.get('drive_index')}** (`{d.get('bus_type')}`): `{d.get('product_id')}` (Rev: `{d.get('product_revision')}`)")
         print("\n".join(lines))
     else:
-        print(render(cmd, report, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, report, shown=summarize_report(report),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -136,7 +144,7 @@ def cmd_port_audit(cmd: str) -> None:
     elif args.type == "parallel":
         report = PortInspector.audit_parallel_ports()
     else:
-        report = PortInspector.audit_all_ports(include_modem_status=inc_modem)
+        report = PortInspector.audit_all_ports(include_modem_status=inc_modem, target_port=args.port)
 
     if args.format == "md":
         print_intro(cmd, report)
@@ -332,6 +340,7 @@ def cmd_net_conns(cmd: str) -> None:
     parser.add_argument("command")
     parser.add_argument("--pid", type=int, default=None, help="Filter by owning process PID")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args()
 
     from security import ExecutionGuard, Capability
@@ -344,10 +353,15 @@ def cmd_net_conns(cmd: str) -> None:
     )
     from windows_intelligence.system_introspection.network_evidence import audit
     try:
-        report = audit(**{k: v for k, v in vars(args).items() if k not in ("format", "command")})
+        report = audit(**{k: v for k, v in vars(args).items()
+                          if k not in ("format", "command", "summary")})
     except ValueError as exc:
         parser.error(str(exc))
-    if args.format == "md":
+    if args.udp and os.name != "nt":
+        # Upstream audit returns early off Windows; VM UDP path stays.
+        from windows_intelligence.system_introspection.native_evidence import add_udp
+        add_udp(report, args.pid, args.local_port)
+    if args.format == "md" and not args.summary:
         print_intro(cmd, report)
         lines = [
             "# Active TCP Network Connections",
@@ -373,7 +387,11 @@ def cmd_net_conns(cmd: str) -> None:
             lines.append("- Gaps " + ", ".join(report["assessment"]["gaps"]))
         print("\n".join(lines))
     else:
-        print(render(cmd, report, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, report, shown=summarize_report(report),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -382,6 +400,7 @@ def cmd_driver_audit(cmd: str) -> None:
     parser = argparse.ArgumentParser(description="Kernel driver introspection via PSAPI")
     parser.add_argument("command")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    add_summary_argument(parser)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--driver-name-filter")
@@ -390,7 +409,7 @@ def cmd_driver_audit(cmd: str) -> None:
         parser.error("offset must be nonnegative and limit must be 1..256")
     report = KernelDriverInspector.audit_drivers(offset=args.offset, limit=args.limit,
                                                  driver_name_filter=args.driver_name_filter)
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "total_drivers_loaded" not in report:
             lines = [
@@ -406,7 +425,11 @@ def cmd_driver_audit(cmd: str) -> None:
                 lines.append(f"- {row['driver_name']} ({row['file_path']})")
         print("\n".join(lines))
     else:
-        print(render(cmd, report, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, report, shown=summarize_report(report),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -415,10 +438,11 @@ def cmd_service_audit(cmd: str) -> None:
     parser = argparse.ArgumentParser(description="Windows Service Control Manager audit via Advapi32")
     parser.add_argument("command")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args()
 
     report = ServiceManagerInspector.audit_services()
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, report)
         if report.get("status") == "not_applicable" or "total_services_enumerated" not in report:
             lines = [
@@ -431,11 +455,17 @@ def cmd_service_audit(cmd: str) -> None:
                 "# Service Control Manager Audit (Advapi32)",
                 f"- **Total Services Enumerated:** {report.get('total_services_enumerated', 0)}",
                 f"- **Running Services:** {report.get('running_services_count', 0)}",
-                f"- **Stopped Services:** {report.get('stopped_services_count', 0)}"
+                f"- **Stopped Services:** {report.get('stopped_services_count', 0)}",
+                f"- **Active/Exited Services (oneshot, no process):** {report.get('active_exited_services_count', 0)}",
+                f"- **Failed Services:** {report.get('failed_services_count', 0)}"
             ]
         print("\n".join(lines))
     else:
-        print(render(cmd, report, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, report, shown=summarize_report(report),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -492,6 +522,7 @@ def cmd_dev_list(cmd: str) -> None:
     parser.add_argument("--problems-only", action="store_true", help="Filter to devices with active problem codes (CM_PROB_*)")
     parser.add_argument("--limit", type=int, default=50, help="Maximum devices to display (default: 50)")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args(sys.argv[2:])
     from security import ExecutionGuard, Capability
     ExecutionGuard.request_access(
@@ -507,7 +538,7 @@ def cmd_dev_list(cmd: str) -> None:
         problems_only=args.problems_only,
         limit=args.limit
     )
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, res)
         lines = [
             f"# Windows Device Manager - Active Devices ({res.get('matched_count', len(res.get('devices', [])))} matches)",
@@ -529,7 +560,11 @@ def cmd_dev_list(cmd: str) -> None:
             )
         print("\n".join(lines))
     else:
-        print(render(cmd, res, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, res, shown=summarize_report(res),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, res, indent=2, ensure_ascii=False))
     return
 
 

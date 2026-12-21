@@ -148,6 +148,340 @@ class TaskManagerInspector:
         epoch_start = datetime.datetime(1601, 1, 1, tzinfo=datetime.timezone.utc)
         return epoch_start + datetime.timedelta(microseconds=val / 10)
 
+    # ---- Linux (/proc) helpers ----
+
+    @staticmethod
+    def _linux_status(pid: int) -> Dict[str, str]:
+        status: Dict[str, str] = {}
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    status[k.strip()] = v.strip()
+        return status
+
+    @staticmethod
+    def _linux_kb(status: Dict[str, str], field: str) -> int:
+        try:
+            return int(status.get(field, "0").split()[0]) * 1024
+        except (IndexError, ValueError):
+            return 0
+
+    @classmethod
+    def _system_performance_linux(cls, sample_interval: float) -> Dict[str, Any]:
+        meminfo: Dict[str, int] = {}
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        try:
+                            meminfo[k.strip()] = int(v.split()[0]) * 1024
+                        except (IndexError, ValueError):
+                            pass
+        except OSError as exc:
+            return {"status": "error", "platform": "linux",
+                    "error": f"Failed to read /proc/meminfo: {exc}"}
+
+        total = meminfo.get("MemTotal", 0)
+        available = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+        used = max(0, total - available)
+        swap_total = meminfo.get("SwapTotal", 0)
+        swap_free = meminfo.get("SwapFree", 0)
+        commit_limit = meminfo.get("CommitLimit", total + swap_total)
+        committed = meminfo.get("Committed_AS", 0)
+        gb = 1024 ** 3
+
+        def _cpu_times():
+            with open("/proc/stat", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("cpu "):
+                        vals = [int(x) for x in line.split()[1:]]
+                        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+                        return idle, sum(vals)
+            return 0, 0
+
+        cpu_util = 0.0
+        try:
+            idle1, tot1 = _cpu_times()
+            time.sleep(max(0.01, min(sample_interval, 0.2)))
+            idle2, tot2 = _cpu_times()
+            if tot2 > tot1:
+                cpu_util = round(max(0.0, min(100.0,
+                    (1.0 - (idle2 - idle1) / (tot2 - tot1)) * 100.0)), 1)
+        except OSError:
+            pass
+
+        uptime_sec = 0.0
+        try:
+            with open("/proc/uptime", encoding="utf-8") as fh:
+                uptime_sec = float(fh.read().split()[0])
+        except (OSError, IndexError, ValueError):
+            pass
+        boot_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=uptime_sec)
+
+        procs_raw = ProcessInventory.enumerate_processes(resolve_paths=False, max_processes=8192)
+        return {
+            "status": "success",
+            "platform": "linux",
+            "audit_method": "LINUX_PROC_MEMINFO_STAT_UPTIME",
+            "cpu_utilization_percent": cpu_util,
+            # 50ms default window: coarse/quantised on few CPUs, declared.
+            "cpu_sample_interval_ms": int(max(0.01, min(sample_interval, 0.2)) * 1000),
+            "memory": {
+                "total_physical_gb": round(total / gb, 2),
+                "used_physical_gb": round(used / gb, 2),
+                "available_physical_gb": round(available / gb, 2),
+                "memory_load_percent": round(used / total * 100.0, 1) if total else 0.0,
+                "commit_limit_gb": round(commit_limit / gb, 2),
+                "committed_gb": round(committed / gb, 2),
+                "commit_percent": round(committed / commit_limit * 100.0, 1) if commit_limit else 0.0,
+                "swap_total_gb": round(swap_total / gb, 2),
+                "swap_used_gb": round(max(0, swap_total - swap_free) / gb, 2),
+            },
+            "uptime": {
+                "uptime_ms": int(uptime_sec * 1000),
+                "uptime_seconds": round(uptime_sec, 1),
+                "uptime_hours": round(uptime_sec / 3600.0, 2),
+                "uptime_days": round(uptime_sec / 86400.0, 2),
+                "boot_time_utc": boot_time.isoformat(),
+            },
+            "topology": {
+                "total_processes": len(procs_raw),
+                "total_threads": sum(p.get("thread_count", 0) for p in procs_raw),
+            },
+        }
+
+    @classmethod
+    def _list_processes_linux(cls, limit, sort_by, reverse, resolve_paths, resolve_users, query):
+        import platform as _platform
+        import pwd
+        procs = ProcessInventory.enumerate_processes(
+            resolve_paths=resolve_paths, max_processes=8192)
+        q_lower = query.strip().lower() if query else None
+        enriched: List[Dict[str, Any]] = []
+        for p in procs:
+            pid = p["process_id"]
+            p["working_set_mb"] = 0.0
+            p["commit_mb"] = 0.0
+            p["handle_count"] = 0
+            p["architecture"] = _platform.machine() or "Unknown"
+            p["user"] = "Unknown"
+            try:
+                status = cls._linux_status(pid)
+                p["working_set_mb"] = round(cls._linux_kb(status, "VmRSS") / (1024 * 1024), 2)
+                p["commit_mb"] = round(cls._linux_kb(status, "VmSize") / (1024 * 1024), 2)
+                # Cycle 7: status is already read; gating user resolution
+                # behind resolve_users (default False, MCP never sets it)
+                # reported every Linux process user as "Unknown" despite
+                # a readable Uid line (ground truth: uid 0 = root).
+                if True:
+                    uid = status.get("Uid", "").split()
+                    if uid:
+                        try:
+                            p["user"] = pwd.getpwuid(int(uid[1] if len(uid) > 1 else uid[0])).pw_name
+                        except (KeyError, ValueError):
+                            p["user"] = uid[0]
+                        p["is_elevated"] = (len(uid) > 1 and uid[1] == "0")
+            except OSError:
+                pass
+            try:
+                p["handle_count"] = len(os.listdir(f"/proc/{pid}/fd"))
+                p["handle_count_accessible"] = True
+            except OSError:
+                # Cycle-5 ground truth: /proc/795/fd is permission-denied;
+                # reporting 0 claimed the process held no descriptors.
+                p["handle_count"] = None
+                p["handle_count_accessible"] = False
+            if q_lower:
+                if not (q_lower in p.get("executable_name", "").lower()
+                        or q_lower in str(pid)
+                        or q_lower in (p.get("image_path") or "").lower()):
+                    continue
+            enriched.append(p)
+
+        sort_key_map = {
+            "memory": lambda x: x.get("working_set_mb", 0.0),
+            "commit": lambda x: x.get("commit_mb", 0.0),
+            "threads": lambda x: x.get("thread_count", 0),
+            "handles": lambda x: x.get("handle_count")
+            if x.get("handle_count") is not None else -1,
+            "pid": lambda x: x.get("process_id", 0),
+            "name": lambda x: x.get("executable_name", "").lower(),
+        }
+        key_fn = sort_key_map.get(sort_by, sort_key_map["memory"])
+        sorted_procs = sorted(enriched, key=key_fn, reverse=reverse)
+        return {
+            "status": "success",
+            "platform": "linux",
+            "audit_method": "LINUX_PROC_STAT_STATUS",
+            "handle_count_meaning": "open file descriptors",
+            "total_processes": len(procs),
+            "matched_processes": len(sorted_procs),
+            "sort_by": sort_by,
+            "processes": sorted_procs[:limit],
+        }
+
+    @classmethod
+    def _process_details_linux(cls, target_pid: int) -> Dict[str, Any]:
+        import platform as _platform
+        base_info = next((p for p in ProcessInventory.enumerate_processes(
+            resolve_paths=True, max_processes=65536)
+            if p["process_id"] == target_pid), None)
+        if base_info is None:
+            return {"status": "error", "process_id": target_pid,
+                    "error": f"Process PID {target_pid} is not running (no /proc/{target_pid})."}
+        try:
+            status = cls._linux_status(target_pid)
+        except OSError as exc:
+            return {"status": "error", "process_id": target_pid,
+                    "error": f"Failed to read /proc/{target_pid}/status: {exc}"}
+
+        cmd_line = None
+        try:
+            with open(f"/proc/{target_pid}/cmdline", "rb") as fh:
+                raw = fh.read()
+            cmd_line = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip() or None
+        except OSError:
+            pass
+
+        try:
+            handle_cnt = len(os.listdir(f"/proc/{target_pid}/fd"))
+            handle_accessible = True
+        except OSError:
+            handle_cnt = None  # inaccessible is not zero (cycle-5)
+            handle_accessible = False
+
+        clk = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        cpu_times: Dict[str, Any] = {}
+        stat = ProcessInventory._linux_stat(target_pid)
+        if stat is not None:
+            try:
+                with open(f"/proc/{target_pid}/stat", encoding="utf-8", errors="replace") as fh:
+                    raw_stat = fh.read()
+                rest = raw_stat[raw_stat.rfind(")") + 2:].split()
+                user_sec = int(rest[11]) / clk
+                kernel_sec = int(rest[12]) / clk
+                uptime_sec = 0.0
+                boot_epoch = None
+                try:
+                    with open("/proc/uptime", encoding="utf-8") as fh:
+                        uptime_sec = float(fh.read().split()[0])
+                    start_sec = stat["start_time_ticks"] / clk
+                    age = max(0.0, uptime_sec - start_sec)
+                    boot_epoch = time.time() - age
+                except (OSError, IndexError, ValueError):
+                    age = 0.0
+                cpu_times = {
+                    "creation_time_utc": (
+                        datetime.datetime.fromtimestamp(boot_epoch, datetime.timezone.utc).isoformat()
+                        if boot_epoch else None),
+                    "uptime_seconds": round(age, 1),
+                    "uptime_hours": round(age / 3600.0, 2),
+                    "kernel_cpu_time_seconds": round(kernel_sec, 2),
+                    "user_cpu_time_seconds": round(user_sec, 2),
+                    "total_cpu_time_seconds": round(kernel_sec + user_sec, 2),
+                }
+            except (OSError, IndexError, ValueError):
+                pass
+
+        io_info: Dict[str, Any] = {}
+        try:
+            io_raw: Dict[str, int] = {}
+            with open(f"/proc/{target_pid}/io", encoding="utf-8") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        try:
+                            io_raw[k.strip()] = int(v.strip())
+                        except ValueError:
+                            pass
+            io_info = {
+                "read_transfer_mb": round(io_raw.get("read_bytes", 0) / (1024 * 1024), 2),
+                "write_transfer_mb": round(io_raw.get("write_bytes", 0) / (1024 * 1024), 2),
+                "read_operation_count": io_raw.get("syscr"),
+                "write_operation_count": io_raw.get("syscw"),
+            }
+        except OSError:
+            io_info = {"note": "/proc/<pid>/io not readable for this process."}
+
+        # TCP connections owned by the process, via fd socket inodes.
+        active_conns: List[Dict[str, Any]] = []
+        try:
+            inodes = set()
+            fd_dir = f"/proc/{target_pid}/fd"
+            for fd in os.listdir(fd_dir):
+                try:
+                    dest = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if dest.startswith("socket:[") and dest.endswith("]"):
+                    inodes.add(dest[8:-1])
+            if inodes:
+                for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+                    try:
+                        with open(table, encoding="utf-8") as fh:
+                            lines = fh.readlines()[1:]
+                    except OSError:
+                        continue
+                    for line in lines:
+                        fields = line.split()
+                        if len(fields) > 9 and fields[9] in inodes:
+                            def _addr(hexaddr: str) -> str:
+                                ip_hex, port_hex = hexaddr.rsplit(":", 1)
+                                if len(ip_hex) == 8:
+                                    ip = ".".join(str(int(ip_hex[i:i + 2], 16))
+                                                  for i in (6, 4, 2, 0))
+                                else:
+                                    ip = ip_hex
+                                return f"{ip}:{int(port_hex, 16)}"
+                            active_conns.append({
+                                "local_address": _addr(fields[1]),
+                                "remote_address": _addr(fields[2]),
+                                "state_hex": fields[3],
+                            })
+        except OSError:
+            pass
+
+        from .module_inventory import ModuleInventory
+        mod_rep = ModuleInventory.get_modules_for_process(target_pid)
+        mitigations = ProcessMitigationInspector.inspect_process(pid=target_pid)
+        uid = status.get("Uid", "").split()
+
+        return {
+            "status": "success",
+            "platform": "linux",
+            "audit_method": "LINUX_PROC",
+            "process_id": target_pid,
+            "parent_process_id": base_info.get("parent_process_id") or 0,
+            "executable_name": base_info.get("executable_name") or "Unknown",
+            "image_path": base_info.get("image_path"),
+            "command_line": cmd_line,
+            "architecture": _platform.machine() or "Unknown",
+            "session_id": base_info.get("session_id", 0),
+            "security": mitigations.get("security_token", {}),
+            "thread_count": base_info.get("thread_count", 0),
+            "handle_count": handle_cnt,
+            "handle_count_accessible": handle_accessible,
+            "handle_count_meaning": "open file descriptors",
+            "memory": {
+                "working_set_bytes": cls._linux_kb(status, "VmRSS"),
+                "working_set_mb": round(cls._linux_kb(status, "VmRSS") / (1024 * 1024), 2),
+                "peak_working_set_mb": round(cls._linux_kb(status, "VmHWM") / (1024 * 1024), 2),
+                "commit_bytes": cls._linux_kb(status, "VmSize"),
+                "commit_mb": round(cls._linux_kb(status, "VmSize") / (1024 * 1024), 2),
+                "page_fault_count": None,
+            },
+            "cpu_and_timing": cpu_times,
+            "io_counters": io_info,
+            "mitigations": mitigations.get("mitigations", {}),
+            "hosted_services": [],
+            "hosted_services_note": "No SCM on Linux; systemd unit membership is not reported here.",
+            "active_tcp_connections": active_conns,
+            "loaded_modules_count": mod_rep.get("modules_count", 0),
+            "modules_sample": mod_rep.get("modules", [])[:15],
+        }
+
     @classmethod
     def get_system_performance(cls, sample_interval: float = 0.05) -> Dict[str, Any]:
         """
@@ -159,6 +493,8 @@ class TaskManagerInspector:
         - Topology (Total Processes, Total Threads)
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._system_performance_linux(sample_interval)
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -397,6 +733,9 @@ class TaskManagerInspector:
         PID, Name, Memory (RAM / Commit MB), Threads, Handles, Session ID, User, Architecture, Image Path.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._list_processes_linux(
+                    limit, sort_by, reverse, resolve_paths, resolve_users, query)
             return {
                 "status": "not_applicable",
                 "total_processes": 0,
@@ -481,7 +820,8 @@ class TaskManagerInspector:
             "memory": lambda x: x.get("working_set_mb", 0.0),
             "commit": lambda x: x.get("commit_mb", 0.0),
             "threads": lambda x: x.get("thread_count", 0),
-            "handles": lambda x: x.get("handle_count", 0),
+            "handles": lambda x: x.get("handle_count")
+            if x.get("handle_count") is not None else -1,
             "pid": lambda x: x.get("process_id", 0),
             "name": lambda x: x.get("executable_name", "").lower(),
         }
@@ -564,6 +904,8 @@ class TaskManagerInspector:
         target_pid = pid or os.getpid()
 
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._process_details_linux(target_pid)
             return {
                 "status": "not_applicable",
                 "process_id": target_pid,

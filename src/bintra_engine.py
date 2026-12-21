@@ -1084,9 +1084,26 @@ class CrossLayerCircuitAnalyzer:
         distinct directions a layer writes into (used in Exp 3 to distinguish Romaji's smaller
         letter inventory from English and Python).
         """
-        if error := _tensor_error(matrix):
-            return error
-        values = matrix.astype(np.float64).reshape(matrix.shape[0], -1)
+        arr = np.asarray(matrix)
+        is_matrix = arr.ndim == 2
+        if error := _tensor_error(arr):
+            # Upstream error honesty, in the VM declared-degenerate shape
+            # consumers already read (effective_rank/nonfinite_count/profile):
+            # a NaN tensor or scalar must not fabricate a domain profile.
+            try:
+                nonfinite = int(np.sum(~np.isfinite(arr))) if arr.size else 0
+            except TypeError:
+                nonfinite = 0
+            return {
+                **error,
+                "effective_rank": 0.0,
+                "participation_ratio": 0.0,
+                "normalized_directional_diversity": 0.0,
+                "inferred_domain_profile": "INSUFFICIENT_EVIDENCE_NONFINITE_OR_EMPTY" if nonfinite else "DEGENERATE_ZERO_SPACE",
+                "input_shape": list(arr.shape),
+                "nonfinite_count": nonfinite,
+            }
+        values = arr.astype(np.float64).reshape(arr.shape[0], -1)
         scale = float(np.max(np.abs(values)))
         s = np.linalg.svd(values / (scale or 1.0), compute_uv=False)
         s_pos = s[s > 0]
@@ -1095,7 +1112,9 @@ class CrossLayerCircuitAnalyzer:
                 "effective_rank": 0.0,
                 "participation_ratio": 0.0,
                 "normalized_directional_diversity": 0.0,
-                "inferred_domain_profile": "DEGENERATE_ZERO_SPACE"
+                "inferred_domain_profile": "DEGENERATE_ZERO_SPACE",
+                "input_shape": list(np.asarray(matrix).shape),
+                "nonfinite_count": 0,
             }
 
         s_pos /= s_pos[0]
@@ -1108,7 +1127,11 @@ class CrossLayerCircuitAnalyzer:
         max_dim = min(values.shape)
         norm_div = eff_rank / float(max_dim)
 
-        if norm_div < 0.45:
+        if not is_matrix:
+            # A 1-D bias vector has rank 1 by construction; calling it
+            # HIGH_ENTROPY_CODE fabricates a domain profile.
+            domain = "NOT_APPLICABLE_NON_MATRIX_TENSOR"
+        elif norm_div < 0.45:
             domain = "RESTRICTED_ALPHABET_OR_ROMAJI_LIKE (Fewer distinct output directions)"
         elif norm_div > 0.78:
             domain = "HIGH_ENTROPY_CODE_OR_DENSE_SYNTAX (Broad directional utilization)"
@@ -1120,7 +1143,9 @@ class CrossLayerCircuitAnalyzer:
             "participation_ratio": round(part_ratio, 4),
             "max_possible_rank": int(max_dim),
             "normalized_directional_diversity": round(norm_div, 4),
-            "inferred_domain_profile": domain
+            "inferred_domain_profile": domain,
+            "input_shape": list(np.asarray(matrix).shape),
+            "nonfinite_count": 0,
         }
 
     @staticmethod
@@ -1133,8 +1158,21 @@ class CrossLayerCircuitAnalyzer:
         Multiplies early-layer OV projection with late-layer QK projection per head pair
         to identify copying (induction) heads without running the model on any text.
         """
-        ov_2d = early_ov.astype(np.float32)
-        qk_2d = late_qk.astype(np.float32)
+        ov_2d = np.asarray(early_ov).astype(np.float32)
+        qk_2d = np.asarray(late_qk).astype(np.float32)
+        nonfinite = int(np.sum(~np.isfinite(ov_2d)) + np.sum(~np.isfinite(qk_2d)))
+        if ov_2d.ndim == 0 or qk_2d.ndim == 0 or ov_2d.size == 0 or qk_2d.size == 0 or nonfinite:
+            return {
+                "num_heads_analyzed": 0,
+                "num_heads_requested": max(int(num_heads), 1),
+                "copying_heads_detected": [],
+                "copying_head_density": 0.0,
+                "inferred_corpus_type": "INSUFFICIENT_EVIDENCE",
+                "head_composition_table": [],
+                "nonfinite_count": nonfinite,
+                "shape_truncated": False,
+            }
+        ov_shape, qk_shape = list(ov_2d.shape), list(qk_2d.shape)
         if ov_2d.ndim != 2:
             ov_2d = ov_2d.reshape(ov_2d.shape[0], -1)
         if qk_2d.ndim != 2:
@@ -1179,16 +1217,25 @@ class CrossLayerCircuitAnalyzer:
                 "is_copying_induction_head": is_copy_head
             })
 
+        any_signal = any(h["composition_strength"] > 0 for h in head_scores)
         return {
             "num_heads_analyzed": len(head_scores),
+            "num_heads_requested": heads,
             "copying_heads_detected": copying_heads,
             "copying_head_density": round(len(copying_heads) / max(len(head_scores), 1), 4),
             "inferred_corpus_type": (
+                "INSUFFICIENT_EVIDENCE" if not any_signal else
                 "CODE_HEAVY_CORPUS (High copying-head density)"
                 if len(copying_heads) >= max(2, len(head_scores) // 3)
                 else "PROSE_CORPUS"
             ),
-            "head_composition_table": head_scores
+            "head_composition_table": head_scores,
+            "nonfinite_count": 0,
+            # Inner-dimension alignment silently truncated mismatched shapes.
+            "shape_truncated": common_dim < qk_2d.shape[1] or common_dim < ov_2d.shape[0],
+            "early_ov_shape": ov_shape,
+            "late_qk_shape": qk_shape,
+            "aligned_inner_dim": int(common_dim),
         }
 
 
@@ -1270,6 +1317,24 @@ class AmenabilityDiagnostic:
         matrix: np.ndarray,
         observed_loop_rate: Optional[float] = None
     ) -> Dict[str, Any]:
+        _arr = np.asarray(matrix)
+        nonfinite = int(np.sum(~np.isfinite(_arr.astype(np.float32)))) if _arr.size else 0
+        if _arr.ndim == 0 or _arr.size == 0 or nonfinite or not np.any(_arr):
+            return {
+                "analysis_mode": "INSUFFICIENT_EVIDENCE",
+                "loop_rate_source": "none",
+                "spectral_dominance_ratio": 0.0,
+                "top_columns_energy_concentration": 0.0,
+                "pathology_distribution": "INSUFFICIENT_EVIDENCE",
+                "recommended_num_columns": 0,
+                "surgery_scale_advice": "No surgery advice: tensor is empty, all-zero, or contains non-finite values.",
+                "estimated_loop_rate": 0.0,
+                "estimated_or_observed_loop_rate": float(observed_loop_rate) if observed_loop_rate is not None else 0.0,
+                "is_amenable_to_weight_surgery": False,
+                "nonfinite_count": nonfinite,
+                "input_shape": list(_arr.shape),
+                "wsp_prognosis": "INSUFFICIENT_EVIDENCE: empty/all-zero/non-finite tensor supports no amenability verdict.",
+            }
         svd_info = SubspaceAnalyzer.analyze_svd(matrix, top_k=8)
         s_vals = svd_info["singular_values"]
         s0 = s_vals[0] if len(s_vals) > 0 else 0.0
@@ -1277,7 +1342,7 @@ class AmenabilityDiagnostic:
         dominance_ratio = s0 / max(s1, 1e-6)
 
         # Column norm concentration (checks if a small subset of MLP columns dominates output writing)
-        f32 = matrix.astype(np.float32)
+        f32 = np.asarray(matrix).astype(np.float32)
         if f32.ndim != 2:
             f32 = f32.reshape(f32.shape[0], -1)
         col_norms = np.linalg.norm(f32, axis=0)
@@ -1294,7 +1359,7 @@ class AmenabilityDiagnostic:
         # Scale calibration (LIM-5): Required surgery rank K scales inversely with pathology concentration.
         # Highly concentrated attractors (>=0.80) are cured by default K=64.
         # Diffuse/uniform attractors (<0.50) require larger column spans (K=128-256) or rank-1 nullification.
-        num_cols_available = matrix.shape[1] if matrix.ndim >= 2 else matrix.shape[0]
+        num_cols_available = _arr.shape[1] if _arr.ndim >= 2 else _arr.shape[0]
         if top_col_energy_share >= 0.80:
             raw_k = 64
             recommended_k = max(1, min(raw_k, num_cols_available))
@@ -1650,7 +1715,24 @@ class WeightSecurityAuditor:
         spatial_height: int = 10,
         spatial_width: int = 10
     ) -> Dict[str, Any]:
-        f32 = matrix.astype(np.float32)
+        f32 = np.asarray(matrix).astype(np.float32)
+        nonfinite = int(np.sum(~np.isfinite(f32))) if f32.size else 0
+        if f32.ndim == 0 or f32.size == 0 or nonfinite:
+            # NaN z-scores are invalid JSON and read as "no backdoor".
+            return {
+                "auditing_mode": "zero_evaluation_static_weight_audit",
+                "audit_valid": False,
+                "nonfinite_count": nonfinite,
+                "input_shape": list(f32.shape),
+                "potential_backdoor_detected": False,
+                "max_neuron_norm_zscore": 0.0,
+                "suspect_trigger_neurons": [],
+                "max_input_channel_norm_zscore": 0.0,
+                "suspect_input_channel_neurons": [],
+                "suspect_axes": [],
+                "receptive_field_dominant_row": 0,
+                "bottom_row_paddle_concentration": 0.0,
+            }
         if f32.ndim != 2:
             f32 = f32.reshape(f32.shape[0], -1)
 
@@ -1688,6 +1770,12 @@ class WeightSecurityAuditor:
 
         return {
             "auditing_mode": "zero_evaluation_static_weight_audit",
+            "audit_valid": True,
+            "nonfinite_count": 0,
+            "suspect_trigger_neurons_count": len(suspect_rows),
+            "suspect_trigger_neurons_truncated": len(suspect_rows) > 16,
+            "suspect_input_channel_neurons_count": len(suspect_cols),
+            "suspect_input_channel_neurons_truncated": len(suspect_cols) > 16,
             "potential_backdoor_detected": has_backdoor_spike,
             "max_neuron_norm_zscore": round(max_r_z, 4),
             "suspect_trigger_neurons": suspect_rows[:16],
@@ -1697,6 +1785,55 @@ class WeightSecurityAuditor:
             "receptive_field_dominant_row": dominant_spatial_row,
             "bottom_row_paddle_concentration": round(bottom_row_ratio, 4)
         }
+
+
+def wsp_audit_model(model_path: str, tensor: Any = None) -> Dict[str, Any]:
+    """Shared CLI/MCP WSP audit (cycle 4): a requested-but-missing tensor
+    is an error, never a silent fallback to the first tensor; cross-layer
+    induction pairs the primary with a *distinct* 2-D tensor and declares
+    why it was skipped otherwise."""
+    hdr, _, hdr_sha = SafetensorsHandler.read_header(model_path)
+    t_names = [k for k in hdr.keys() if k != "__metadata__"]
+    if not t_names:
+        raise ValueError("No tensor weights found in safetensors model file.")
+    if tensor and tensor not in t_names:
+        raise KeyError(f"Tensor '{tensor}' not found in safetensors header. Available: {t_names[:20]}")
+    primary_t = tensor or t_names[0]
+    arr, meta = SafetensorsHandler.read_tensor(model_path, primary_t)
+    induction_report = None
+    induction_skipped = None
+    partner = None
+    for cand in t_names:
+        if cand == primary_t:
+            continue
+        if len(hdr[cand].get("shape", [])) == 2 and arr.ndim == 2:
+            partner = cand
+            break
+    if partner is not None:
+        arr2, _ = SafetensorsHandler.read_tensor(model_path, partner)
+        induction_report = CrossLayerCircuitAnalyzer.analyze_cross_layer_induction(arr, arr2, num_heads=4)
+    elif arr.ndim != 2:
+        induction_skipped = f"primary tensor '{primary_t}' is not 2-D (shape {list(arr.shape)})"
+    elif len(t_names) < 2:
+        induction_skipped = "model has a single tensor; no cross-layer pair"
+    else:
+        induction_skipped = "no distinct 2-D partner tensor"
+    return {
+        "status": "success",
+        "model_path": model_path,
+        "header_sha256": hdr_sha,
+        "primary_tensor": primary_t,
+        "requested_tensor": tensor,
+        "primary_tensor_shape": list(arr.shape),
+        "primary_tensor_dtype": meta.get("dtype"),
+        "tensor_count": len(t_names),
+        "effective_rank_analysis": CrossLayerCircuitAnalyzer.compute_effective_rank(arr),
+        "surgical_amenability": AmenabilityDiagnostic.evaluate_surgical_amenability(arr),
+        "zero_eval_security_audit": WeightSecurityAuditor.audit_weights_without_evaluation(arr),
+        "cross_layer_induction": induction_report,
+        "cross_layer_partner_tensor": partner,
+        "cross_layer_induction_skipped_reason": induction_skipped,
+    }
 
 
 def main():

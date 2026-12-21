@@ -104,7 +104,7 @@ class ProcessResourceSample:
         working_set_bytes: int,
         private_bytes: int,
         peak_working_set_bytes: int,
-        peak_private_bytes: int,
+        peak_private_bytes: Optional[int],
         kernel_handles: int,
         gdi_handles: int,
         user_handles: int,
@@ -126,7 +126,8 @@ class ProcessResourceSample:
             "working_set_mb": round(self.working_set_bytes / (1024 * 1024), 3),
             "private_bytes_mb": round(self.private_bytes / (1024 * 1024), 3),
             "peak_working_set_mb": round(self.peak_working_set_bytes / (1024 * 1024), 3),
-            "peak_private_bytes_mb": round(self.peak_private_bytes / (1024 * 1024), 3),
+            "peak_private_bytes_mb": (round(self.peak_private_bytes / (1024 * 1024), 3)
+                                      if self.peak_private_bytes is not None else None),
             "kernel_handles": self.kernel_handles,
             "gdi_handles": self.gdi_handles,
             "user_handles": self.user_handles,
@@ -192,12 +193,91 @@ class ProcessLongitudinalProfiler:
         )
 
     @classmethod
+    def _capture_sample_linux(cls, pid: int, sample_index: int = 0) -> Optional[ProcessResourceSample]:
+        """One Linux sample from /proc/<pid>/status (+smaps_rollup, fd count).
+
+        working_set = VmRSS, private = Private_Clean+Private_Dirty from
+        smaps_rollup when readable, else RssAnon as the closest honest
+        proxy. kernel_handles = open fd count. GDI/USER have no Linux
+        equivalent and stay 0; the profile report says so.
+        """
+        status: Dict[str, str] = {}
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        status[k.strip()] = v.strip()
+        except OSError:
+            return None
+        # A zombie/dead process has no memory left to profile; reporting
+        # 0 MB samples would classify a corpse as STABLE_EQUILIBRIUM.
+        state = status.get("State", "")
+        if state[:1] in ("Z", "X", "x") or "VmRSS" not in status:
+            return None
+
+        def _kb(field: str) -> int:
+            try:
+                return int(status.get(field, "0").split()[0]) * 1024
+            except (IndexError, ValueError):
+                return 0
+
+        private = None
+        try:
+            rollup: Dict[str, int] = {}
+            with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        try:
+                            rollup[k.strip()] = int(v.split()[0]) * 1024
+                        except (IndexError, ValueError):
+                            pass
+            if "Private_Clean" in rollup or "Private_Dirty" in rollup:
+                private = rollup.get("Private_Clean", 0) + rollup.get("Private_Dirty", 0)
+        except OSError:
+            private = None
+        if private is None:
+            private = _kb("RssAnon")
+
+        try:
+            fd_count = len(os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            fd_count = -1
+
+        return ProcessResourceSample(
+            sample_index=sample_index,
+            timestamp_epoch=time.time(),
+            working_set_bytes=_kb("VmRSS"),
+            private_bytes=private,
+            peak_working_set_bytes=_kb("VmHWM"),
+            # Linux exposes no peak-private counter (VmHWM is peak RSS);
+            # reporting the current private value as a peak would be a
+            # fabricated measurement, so it stays unknown (None).
+            peak_private_bytes=None,
+            kernel_handles=fd_count,
+            gdi_handles=0,
+            user_handles=0,
+        )
+
+    @classmethod
     def sample_process(cls, pid: int) -> Optional[Dict[str, Any]]:
         """
         Samples real-time memory and resource counters for a running process by PID.
-        Returns None if process cannot be opened or platform is not Windows.
+        Returns None if the process cannot be read on this platform.
         """
-        if os.name != "nt" or not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return None
+        if sys.platform.startswith("linux"):
+            sample = cls._capture_sample_linux(pid, sample_index=0)
+            if sample is None:
+                return None
+            out = sample.to_dict()
+            out["platform"] = "linux"
+            out["audit_method"] = "LINUX_PROC_STATUS"
+            out["kernel_handles_meaning"] = "open file descriptors"
+            return out
+        if os.name != "nt":
             return None
 
         _init_win32_prototypes()
@@ -234,14 +314,39 @@ class ProcessLongitudinalProfiler:
           - samples_count: bounded to [2, 120]
           - interval_seconds: bounded to [0.01, 10.0]
         """
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return {"status": "error", "error": f"Invalid target PID: {pid!r} (expected positive integer)."}
+        if sys.platform.startswith("linux"):
+            samples_count = max(2, min(int(samples_count), 120))
+            interval_seconds = max(0.01, min(float(interval_seconds), 10.0))
+            samples: List[ProcessResourceSample] = []
+            for idx in range(1, samples_count + 1):
+                s = cls._capture_sample_linux(pid, sample_index=idx)
+                if s is None:
+                    break
+                samples.append(s)
+                if idx < samples_count:
+                    time.sleep(interval_seconds)
+            if not samples:
+                return {"status": "error",
+                        "error": f"Failed to read /proc/{pid}/status (process gone or not permitted)."}
+            report = cls.analyze_telemetry_series(pid, [s.to_dict() for s in samples])
+            report["platform"] = "linux"
+            report["audit_method"] = "LINUX_PROC_STATUS"
+            report["terminated_early"] = len(samples) < samples_count
+            report["limited_query_handle"] = False
+            report["resource_notes"] = (
+                "kernel_handles counts open file descriptors; "
+                "gdi_handles/user_handles have no Linux equivalent and are 0; "
+                "peak_private_bytes_mb is null (no Linux peak-private counter)."
+            )
+            return report
         if os.name != "nt":
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
                 "reason": "Process longitudinal profiling requires Windows NT."
             }
-        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-            return {"status": "error", "error": f"Invalid target PID: {pid!r} (expected positive integer)."}
 
         _init_win32_prototypes()
         samples_count = max(2, min(int(samples_count), 120))

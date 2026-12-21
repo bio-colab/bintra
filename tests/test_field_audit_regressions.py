@@ -120,7 +120,8 @@ class TestFieldAuditRegressions(unittest.TestCase):
         )
 
         # Build a valid 64-bit CPython PyDictObject + PyDictKeysObject raw payload
-        dict_raw = struct.pack("<qQQQQQ", 2, 0x7FF800001234, 3, 0xCAFE, 0x10002000, 0) + b"\x00" * 16
+        # ob_type must be 8-byte aligned (cycle-4 validation rejects 0x...1234)
+        dict_raw = struct.pack("<qQQQQQ", 2, 0x7FF800001230, 3, 0xCAFE, 0x10002000, 0) + b"\x00" * 16
         keys_raw = struct.pack("<qBBBBIqq", 1, 3, 0, 0, 0, 1, 2, 1) + b"\x00" * 8 + struct.pack("<qQQ", 12345, 0x10003000, 0x10004000)
 
         def fake_read(pid, address, size, allow_partial=True):
@@ -373,7 +374,9 @@ class TestFieldAuditRegressions(unittest.TestCase):
         from ghidra_export_store import GhidraExportStore
         from mcp_server import BintraMcpServer
 
-        ws = Path(tempfile.mkdtemp(prefix="bintra_db_close_", dir=str(Path.home() / ".bintra" / "workspace")))
+        from security.config import default_workspace_dir
+        Path(default_workspace_dir()).mkdir(parents=True, exist_ok=True)
+        ws = Path(tempfile.mkdtemp(prefix="bintra_db_close_", dir=default_workspace_dir()))
         try:
             src_json = ws / "exp.json"
             dst_db = ws / "exp.db"

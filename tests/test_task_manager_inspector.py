@@ -21,10 +21,10 @@ from unittest.mock import patch, MagicMock
 class TestTaskManagerInspector(unittest.TestCase):
 
     def test_non_nt_graceful_degradation(self):
-        """Verifies that all TaskManagerInspector methods safely degrade on Linux/macOS."""
-        with patch("os.name", "posix"):
-            from windows_intelligence.process_intelligence.task_manager import TaskManagerInspector
+        """Non-Windows/non-Linux degrades to not_applicable; Linux serves real /proc data."""
+        from windows_intelligence.process_intelligence.task_manager import TaskManagerInspector
 
+        with patch("os.name", "posix"), patch.object(sys, "platform", "darwin"):
             perf = TaskManagerInspector.get_system_performance()
             self.assertEqual(perf["status"], "not_applicable")
             self.assertEqual(perf["reason"], "System performance inspection requires Windows NT.")
@@ -41,6 +41,33 @@ class TestTaskManagerInspector(unittest.TestCase):
             details = TaskManagerInspector.get_process_details(1234)
             self.assertEqual(details["status"], "not_applicable")
             self.assertEqual(details["process_id"], 1234)
+
+        if sys.platform.startswith("linux"):
+            perf = TaskManagerInspector.get_system_performance()
+            self.assertEqual(perf["status"], "success")
+            self.assertEqual(perf["audit_method"], "LINUX_PROC_MEMINFO_STAT_UPTIME")
+            self.assertIn("memory", perf)
+
+            procs = TaskManagerInspector.list_processes()
+            self.assertEqual(procs["status"], "success")
+            self.assertEqual(procs["audit_method"], "LINUX_PROC_STAT_STATUS")
+            self.assertGreater(procs["total_processes"], 0)
+            self.assertEqual(procs["matched_processes"], len(procs["processes"]))
+            self.assertIn(os.getpid(), [p["process_id"] for p in procs["processes"]])
+
+            search = TaskManagerInspector.search_processes(str(os.getpid()))
+            self.assertEqual(search["status"], "success")
+            self.assertGreaterEqual(search["matched_processes"], 1)
+
+            details = TaskManagerInspector.get_process_details(os.getpid())
+            self.assertEqual(details["status"], "success")
+            self.assertEqual(details["audit_method"], "LINUX_PROC")
+            self.assertEqual(details["process_id"], os.getpid())
+
+            # Nonexistent PID is an honest error, never fabricated details.
+            missing = TaskManagerInspector.get_process_details(999999)
+            self.assertEqual(missing["status"], "error")
+            self.assertEqual(missing["process_id"], 999999)
 
     def test_synthetic_process_sorting_and_filtering(self):
         """Tests process listing, query matching, and sorting across multiple criteria."""

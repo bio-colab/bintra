@@ -8,6 +8,7 @@ Strictly non-intrusive and read-only; governed by ExecutionGuard and Capability.
 """
 
 import os
+import sys
 import time
 import ctypes
 import threading
@@ -96,11 +97,17 @@ class EtwLiveCaptureSession:
         self,
         session_name: str = "Bintra_Diagnostic_Trace",
         target_pid: Optional[int] = None,
-        max_buffer_events: int = 2000
+        max_buffer_events: int = 2000,
+        allow_simulated: bool = False
     ):
         self.session_name = session_name
         self.target_pid = target_pid
         self.max_buffer_events = max_buffer_events
+        # Simulated capture is explicit opt-in only (tests / manual-event
+        # plumbing). By default a non-Windows host gets an honest
+        # "unsupported" result, matching host_supported=false in the
+        # capability catalog; no success status, no fabricated events.
+        self.allow_simulated = allow_simulated
         self.events_buffer: deque = deque(maxlen=max_buffer_events)
         self.is_running = False
         self.trace_handle: Optional[int] = None
@@ -206,17 +213,37 @@ class EtwLiveCaptureSession:
         self._stop_event.clear()
 
         if os.name != "nt":
-            self.is_running = True
-            self.status_description = "SIMULATED_CROSS_PLATFORM"
+            if self.allow_simulated:
+                self.is_running = True
+                self.status_description = "SIMULATED_CROSS_PLATFORM_OPT_IN"
+                return {
+                    "status": "simulated",
+                    "session_name": self.session_name,
+                    "mode": "SIMULATED",
+                    "is_simulated": True,
+                    "simulated_opt_in": True,
+                    "host_supported": False,
+                    "platform": sys.platform,
+                    "source": "synthetic",
+                    "etw_native_consumer_active": False,
+                    "telemetry_backend": "NONE_SIMULATED_NON_NT",
+                    "message": "ETW capture in explicitly opted-in simulated mode (allow_simulated=True); no live kernel events are captured on non-Windows hosts."
+                }
+            self.is_running = False
+            self.status_description = "UNSUPPORTED_NON_WINDOWS"
             return {
-                "status": "success",
+                "status": "unsupported",
                 "session_name": self.session_name,
-                "mode": "SIMULATED",
-                "is_simulated": True,
-                "source": "synthetic",
+                "mode": "UNSUPPORTED",
+                "is_simulated": False,
+                "simulated_opt_in": False,
+                "host_supported": False,
+                "platform": sys.platform,
+                "source": "none",
                 "etw_native_consumer_active": False,
-                "telemetry_backend": "NONE_SIMULATED_NON_NT",
-                "message": "ETW capture running in cross-platform simulated mode (no live kernel events captured on non-Windows hosts)."
+                "telemetry_backend": "NONE",
+                "reason": "ETW capture requires Windows NT (StartTraceW/OpenTraceW); this host has no ETW equivalent and no events were captured.",
+                "message": "ETW capture is unsupported on non-Windows hosts. Pass allow_simulated=True only for explicit synthetic/test plumbing."
             }
 
         try:
@@ -737,6 +764,21 @@ class EtwLiveCaptureSession:
 
     def stop_session(self) -> Dict[str, Any]:
         """Stops the real-time ETW trace session and releases kernel and consumer handles."""
+        if self.status_description == "UNSUPPORTED_NON_WINDOWS" and not self.is_running:
+            # No session ever started on this host; do not report a
+            # stopped capture that never existed.
+            self._stop_event.set()
+            return {
+                "status": "not_started",
+                "session_name": self.session_name,
+                "host_supported": False,
+                "platform": sys.platform,
+                "duration_seconds": 0.0,
+                "captured_events_buffered": len(self.events_buffer),
+                "consumer_errors_count": len(self._consumer_errors),
+                "consumer_errors": list(self._consumer_errors),
+                "reason": "ETW capture is unsupported on non-Windows hosts; no session was started."
+            }
         self.is_running = False
         self._stop_event.set()
         duration = round(time.time() - (self.start_time or time.time()), 3)

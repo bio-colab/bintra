@@ -15,7 +15,10 @@ from binary_neural_engine import (
     _ensure_utf8_stdio,
 )
 
-from bintra_cli.commands._common import flag_value, guard_output_path, rename_flag
+from bintra_cli.commands._common import (
+    add_summary_argument, first_flag_value, flag_value, guard_output_path,
+    rename_flag, summarize_report,
+)
 
 _IN_PLACE_BINARY = (
     "TARGET_WRITE_FORBIDDEN: Direct in-place modification of target binaries is strictly forbidden by "
@@ -30,19 +33,23 @@ def run_binary_engine(argv: List[str]) -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     insp_p = subparsers.add_parser("inspect", help="Inspect executable PE/ELF header")
-    insp_p.add_argument("--file", required=True, help="Path to executable binary")
+    insp_p.add_argument("--file", "--binary", "--input", "--target", "-f", "-b", dest="file",
+                        required=True, help="Path to executable binary (canonical: --file)")
+    add_summary_argument(insp_p)
 
     insp_p.add_argument("--fields", nargs="+", choices=BinaryFormatInspector.METADATA_FIELDS,
                         help="Only return selected file metadata, skipping deep inspection")
 
     deob_p = subparsers.add_parser("deobfuscate", help="Detect and prune opaque predicates in code bytes or binary file")
     deob_p.add_argument("--hex", default=None, help="Hex-encoded machine code bytes")
-    deob_p.add_argument("--file", default=None, help="Path to executable binary")
+    deob_p.add_argument("--file", "--binary", "--input", "--target", "-f", "-b", dest="file",
+                       default=None, help="Path to executable binary (canonical: --file)")
     deob_p.add_argument("--offset", default=None, type=lambda x: int(x, 0), help="File offset to analyze (defaults to entry point)")
     deob_p.add_argument("--size", "--length", dest="size", default=4096, type=lambda x: int(x, 0), help="Number of bytes to analyze (default 4096)")
 
     dump_p = subparsers.add_parser("dump", help="Extract and preview raw bytes/assembly at an offset")
-    dump_p.add_argument("--file", required=True, help="Path to executable binary")
+    dump_p.add_argument("--file", "--binary", "--input", "--target", "-f", "-b", dest="file",
+                        required=True, help="Path to executable binary (canonical: --file)")
     dump_p.add_argument("--offset", required=True, type=lambda x: int(x, 0), help="File offset (e.g. 0x4e0778)")
     dump_p.add_argument("--length", default=64, type=int, help="Length in bytes (default 64)")
 
@@ -51,7 +58,8 @@ def run_binary_engine(argv: List[str]) -> None:
     match_p.add_argument("--func2", required=True, help="Second function bytecode hex")
 
     patch_p = subparsers.add_parser("patch", help="Surgically patch binary file on disk")
-    patch_p.add_argument("--source", required=True, help="Source executable")
+    patch_p.add_argument("--file", "--source", "--binary", "--input", dest="source", required=True,
+                         help="Source executable to patch (canonical: --file; --source kept)")
     patch_p.add_argument("--output", required=True, help="Patched executable output")
     patch_p.add_argument("--offset", required=True, type=lambda x: int(x, 0), help="Byte offset (e.g. 0x1A00)")
     patch_p.add_argument("--patch-hex", required=True, help="Patch hex bytes")
@@ -59,7 +67,8 @@ def run_binary_engine(argv: List[str]) -> None:
     patch_p.add_argument("--force", "--no-enforce-nociception", dest="enforce_nociception", action="store_false", help="Bypass nociceptive reflex check")
 
     hyb_p = subparsers.add_parser("scan-hybrid", help="Scan binary for embedded neural logic assets")
-    hyb_p.add_argument("--file", required=True, help="Path to executable binary")
+    hyb_p.add_argument("--file", "--binary", "--input", "--target", "-f", "-b", dest="file",
+                       required=True, help="Path to executable binary (canonical: --file)")
 
     args = parser.parse_args(argv[1:])
 
@@ -84,14 +93,19 @@ def run_binary_engine(argv: List[str]) -> None:
         )
     else:  # scan-hybrid
         res = HybridBinaryDissector.scan_for_embedded_logic(args.file)
-    print(render(("patch-binary" if args.command == "patch" else args.command), res, indent=2))
+    command = "patch-binary" if args.command == "patch" else args.command
+    if getattr(args, "summary", False):
+        print(render(command, res, shown=summarize_report(res),
+                     separators=(",", ":"), ensure_ascii=False, default=str))
+    else:
+        print(render(command, res, indent=2))
 
 
 def cmd_sense(cmd: str) -> None:
     """bintra sense, sensory-audit"""
     parser = argparse.ArgumentParser(description="Bintra 10-Sense Diagnostic Audit")
     parser.add_argument("command", help="sense or sensory-audit")
-    parser.add_argument("--file", "--binary", "--input", dest="file", default=None, help="Optional path to PE executable or .safetensors model")
+    parser.add_argument("--file", "--binary", "--input", dest="file", default=None, help="Optional path to PE executable or .safetensors model (canonical: --file)")
     parser.add_argument("--hex", default=None, help="Optional hex string of machine code")
     args = parser.parse_args()
     report = SensoryCortex.evaluate_all_senses(file_path=args.file, code_hex=args.hex)
@@ -102,9 +116,8 @@ def cmd_patch_binary(cmd: str) -> None:
     """bintra patch-binary"""
     argv = list(sys.argv)
     argv[1] = "patch"
-    rename_flag(argv, ("--file", "--binary", "--input"), "--source")
-    source = flag_value(argv, "--source")
-    if "--source" in argv and "--output" not in argv:
+    source = first_flag_value(argv, ("--file", "--source", "--binary", "--input"))
+    if source is not None and flag_value(argv, "--output") is None:
         if source is not None:
             # No explicit destination: default to the authorised workspace, never next to the source.
             from security import ExecutionGuard
@@ -128,8 +141,10 @@ def cmd_match_functions(cmd: str) -> None:
 def cmd_binary_engine(cmd: str) -> None:
     """bintra deobfuscate, dump, inspect, match, scan-hybrid"""
     argv = list(sys.argv)
-    rename_flag(argv, ("-f", "--binary", "-b", "--input"), "--file")
-    # Positional form: bintra inspect <file>
-    if "--file" not in argv and len(argv) == 3 and not argv[2].startswith("-"):
+    # Positional form: bintra inspect <file> [--summary] (file commands only;
+    # match takes hex, so a bare positional there stays an error).
+    if (cmd in ("inspect", "deobfuscate", "dump", "scan-hybrid")
+            and len(argv) >= 3 and not argv[2].startswith("-")
+            and first_flag_value(argv, ("--file", "--binary", "--input", "--target", "-f", "-b")) is None):
         argv.insert(2, "--file")
     run_binary_engine(argv)

@@ -84,7 +84,8 @@ class BintraMcpServer(
             # Fail closed for integrity preservation: never rotate away tamper evidence silently.
             self._audit_integrity_violation = str(audit_int_err)
             AuditLogger.mark_tampered(str(audit_int_err))
-        default_ws = os.path.join(os.path.expanduser("~"), ".bintra", "workspace")
+        from security.config import default_workspace_dir
+        default_ws = default_workspace_dir()
         configured_ws = workspace_root or os.environ.get("BINTRA_MCP_WORKSPACE")
         chosen_ws = configured_ws or default_ws
         self._uses_default_root = not configured_ws
@@ -668,9 +669,91 @@ class BintraMcpServer(
                         data[map_key] = {k: m[k] for k in keys}
                         data[f"_{map_key}_truncated"] = {"total": len(m), "shown": max_items}
 
+        # Legacy compact/summary_only caps lists at 20, which silently
+        # truncated the capabilities manifest to 20 of 51 tools while
+        # total_tools still read 51 (only an underscored _tools_truncated
+        # marker from prune_payload hinted at it). Capture the full tool
+        # names before pruning so the truncation can be declared in
+        # first-class fields. Non-compact calls return above untouched,
+        # byte-identical to before.
+        caps_tool_names: Optional[List[str]] = None
+        if tool_name == "bintra_list_capabilities" and isinstance(data.get("tools"), list):
+            caps_tool_names = [
+                str(t.get("name")) for t in data["tools"] if isinstance(t, dict)
+            ]
+
         if isinstance(max_items, int) and max_items > 0:
             data, _ = prune_payload(data, max_list_items=max_items)
+
+        if caps_tool_names is not None and isinstance(data.get("tools"), list):
+            returned = len(data["tools"])
+            if returned < len(caps_tool_names):
+                returned_names = {
+                    str(t.get("name")) for t in data["tools"] if isinstance(t, dict)
+                }
+                omitted_names = [n for n in caps_tool_names if n not in returned_names]
+                data["tools_total"] = len(caps_tool_names)
+                data["tools_returned"] = returned
+                data["tools_omitted"] = len(omitted_names)
+                data["truncated"] = True
+                data["omitted_tool_names"] = omitted_names
         return data
+
+    @staticmethod
+    def _structured_only_requested(params: Any) -> bool:
+        """True when the client declares it consumes structuredContent.
+
+        MCP hosts that only surface `content` text to the model need the
+        full serialized JSON there (the historical default, kept for
+        every client that does not opt in). A client that reads
+        structuredContent declares the vendor capability
+        experimental={"bintra/structuredContentOnly": true} in its
+        per-request clientCapabilities and then receives a short summary
+        in `content` instead of a second copy of the payload (measured
+        2026-12-17: capabilities result 40,137 B on the wire, 19,064 B
+        of it the duplicated content text). Hosts known to consume
+        structuredContent can force it server-side with
+        BINTRA_MCP_STRUCTURED_ONLY=1. structuredContent itself is never
+        dropped: list_capabilities declares an outputSchema, which
+        requires it, and machine consumers parse it.
+        """
+        if os.environ.get("BINTRA_MCP_STRUCTURED_ONLY") == "1":
+            return True
+        meta = params.get("_meta") if isinstance(params, dict) else None
+        if not isinstance(meta, dict):
+            return False
+        caps = (meta.get("io.modelcontextprotocol/clientCapabilities")
+                or meta.get("clientCapabilities"))
+        exp = caps.get("experimental") if isinstance(caps, dict) else None
+        return (isinstance(exp, dict)
+                and exp.get("bintra/structuredContentOnly") is True)
+
+    @staticmethod
+    def _content_summary(tool_name: Any, data: Any, is_error: bool) -> str:
+        """Short `content` text replacing the duplicated payload copy.
+
+        Status/decision/error stay visible to content-only readers and
+        to humans scanning logs; the full result is in structuredContent.
+        """
+        summary: Dict[str, Any] = {
+            "tool": tool_name,
+            "isError": is_error,
+            "structuredContent": "full result in structuredContent",
+        }
+        if isinstance(data, dict):
+            for key in ("status", "decision", "error", "execution", "coverage"):
+                val = data.get(key)
+                if val is not None:
+                    summary[key] = str(val)[:500] if key == "error" else val
+            # Report-contract shape wraps the producer result under "data";
+            # surface its status/error so the summary stays truthful there too.
+            inner = data.get("data")
+            if isinstance(inner, dict):
+                for key in ("status", "decision", "error"):
+                    if key not in summary and inner.get(key) is not None:
+                        val = inner[key]
+                        summary[key] = str(val)[:500] if key == "error" else val
+        return json.dumps(summary, separators=(",", ":"), ensure_ascii=False)
 
     def handle_tools_call(self, params: Dict[str, Any]) -> Dict[str, Any]:
         tool_name = params.get("name")
@@ -759,7 +842,9 @@ class BintraMcpServer(
                             access_mode="WRITE",
                         )
                 raw_result_data = self.dispatch_tool(tool_name, args)
-                return self._format_tool_result(tool_name, args, raw_result_data, single=single)
+                return self._format_tool_result(
+                    tool_name, args, raw_result_data, single=single,
+                    structured_only=self._structured_only_requested(params))
         except Exception as exc:
             tb = traceback.format_exc()
             err_msg = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
@@ -780,7 +865,12 @@ class BintraMcpServer(
             if tool_name in self.report_tools:
                 contract.classify_exception(err_payload, exc)
                 err_payload = contract.report(tool_name, err_payload)
-            err_text = None if single else contract.serialize(err_payload, os.getenv("BINTRA_PRETTY_PRINT") == "1")
+            if single:
+                err_text = None
+            elif self._structured_only_requested(params):
+                err_text = self._content_summary(tool_name, err_payload, True)
+            else:
+                err_text = contract.serialize(err_payload, os.getenv("BINTRA_PRETTY_PRINT") == "1")
             return self._decorate_result({
                 "content": [] if single else [
                     {
@@ -820,7 +910,7 @@ class BintraMcpServer(
                 return candidate, serialized
         return candidate, serialized
 
-    def _format_tool_result(self, tool_name, args, raw_result_data, *, single=False):
+    def _format_tool_result(self, tool_name, args, raw_result_data, *, single=False, structured_only=False):
         """Render a completed call without invoking the producer a second time."""
         from security import AuditLogger
 
@@ -861,11 +951,18 @@ class BintraMcpServer(
             }
             serialized_text = contract.serialize(result_data, pretty_print)
         is_structured_error = signals_failure(result_data)
+        # VM structured-only opt-in: content carries a short summary, the
+        # full payload travels once in structuredContent. Agent-transport
+        # `single` (empty content) takes precedence when both are requested.
+        content_text = serialized_text
+        if structured_only and isinstance(result_data, dict):
+            content_text = self._content_summary(
+                tool_name, result_data, is_structured_error)
         ret_obj = {
             "content": [] if single and isinstance(result_data, dict) else [
                 {
                     "type": "text",
-                    "text": serialized_text
+                    "text": content_text
                 }
             ],
             "isError": is_structured_error

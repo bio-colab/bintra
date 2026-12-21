@@ -100,6 +100,8 @@ class PcodeVectorizer:
 
     @classmethod
     def classify_opcode(cls, opcode: str) -> str:
+        if not isinstance(opcode, str):
+            return "UNKNOWN"
         clean = opcode.strip().upper()
         return OPCODE_MAP.get(clean, "UNKNOWN")
 
@@ -120,6 +122,8 @@ class PcodeVectorizer:
                 "op_count": 0,
                 "category_histogram": {cat: 0 for cat in PCODE_CATEGORIES},
                 "dominance_ratio": 0.0,
+                "known_op_count": 0,
+                "unknown_op_count": 0,
             }
 
         cat_counts = np.zeros(cls.NUM_CATEGORIES, dtype=np.float32)
@@ -133,6 +137,9 @@ class PcodeVectorizer:
 
         unknown_ops = 0
         for op in pcode_ops:
+            if not isinstance(op, dict):
+                unknown_ops += 1
+                continue
             op_name = op.get("opcode", op.get("mnemonic", "UNKNOWN"))
             cat = cls.classify_opcode(op_name)
             if cat == "UNKNOWN":
@@ -222,6 +229,8 @@ class PcodeVectorizer:
             "participation_ratio": round(part_ratio, 4),
             "dominance_ratio": round(dominance_ratio, 4),
             "op_count": int(total_ops),
+            "known_op_count": int(total_ops) - unknown_ops,
+            "unknown_op_count": unknown_ops,
             "category_histogram": hist_dict,
         }
 
@@ -287,15 +296,26 @@ class PcodeFunctionMatcher:
 
         def operand(x):
             if isinstance(x, dict):
-                return json.dumps(x, sort_keys=True)
+                try:
+                    return json.dumps(x, sort_keys=True, default=repr)
+                except (TypeError, ValueError):
+                    return repr(x)
             if isinstance(x, str) and x.isidentifier():
                 return names.setdefault(x, len(names))
             return (type(x).__name__, str(x))
 
         signature = []
-        for op in ops:
-            code = op.get("opcode", "").upper()
+        for op in ops or []:
+            if not isinstance(op, dict):
+                # VM malformed-stream tolerance: vectorize counts these as
+                # unknown ops instead of crashing; signature must not either.
+                signature.append(("<malformed>", (type(op).__name__, str(op)), operand(None)))
+                continue
+            raw_code = op.get("opcode", "")
+            code = raw_code.upper() if isinstance(raw_code, str) else ""
             inputs = op.get("inputs", [])
+            if not isinstance(inputs, (list, tuple)):
+                inputs = [inputs]
             args = tuple("relocated" if code == "CBRANCH" and i == 0 and
                          isinstance(x, str) and x.startswith("0x") else operand(x)
                          for i, x in enumerate(inputs))
@@ -322,7 +342,15 @@ class PcodeFunctionMatcher:
         ops_b = res_b["op_count"]
         ops_ratio = (min(ops_a, ops_b) / max(ops_a, ops_b)) if max(ops_a, ops_b) > 0 else 0.0
 
-        if ops_a < 5 or ops_b < 5:
+        if res_a.get("known_op_count", ops_a) == 0 or res_b.get("known_op_count", ops_b) == 0:
+            is_match = False
+            confidence = "INSUFFICIENT_EVIDENCE"
+            interpretation = (
+                "No recognized P-code opcodes on at least one side "
+                f"(known_a={res_a.get('known_op_count', 0)}, known_b={res_b.get('known_op_count', 0)}); "
+                "structural-slot similarity alone is not semantic evidence."
+            )
+        elif ops_a < 5 or ops_b < 5:
             is_match = False
             confidence = "INSUFFICIENT_EVIDENCE"
             interpretation = (
@@ -415,6 +443,7 @@ class PcodeSimilarityIndex:
         self._names: List[str] = []
         self._entry_points: List[str] = []
         self._op_counts: List[int] = []
+        self._known_op_counts: List[int] = []
         self._vectors: List[np.ndarray] = []
         self._signatures = []
         self.skipped_functions = 0
@@ -438,12 +467,17 @@ class PcodeSimilarityIndex:
             ops, basic_blocks=fn.get("basic_blocks")
         )
         vec = np.array(vec_res.get("vector", []), dtype=np.float32)
+        if vec_res.get("known_op_count", len(ops)) == 0:
+            # Unknown-opcode-only stream: vector is structural slots only.
+            self.skipped_functions += 1
+            return False
         if vec.size != PcodeVectorizer.VECTOR_DIM or float(np.linalg.norm(vec)) <= 1e-12:
             self.skipped_functions += 1
             return False
         self._names.append(str(fn.get("name") or f"sub_{fn.get('entry_point', len(self._names))}"))
         self._entry_points.append(str(fn.get("entry_point") or ""))
         self._op_counts.append(int(vec_res.get("op_count", len(ops))))
+        self._known_op_counts.append(int(vec_res.get("known_op_count", len(ops))))
         self._signatures.append(PcodeFunctionMatcher._signature(ops))
         self._vectors.append(vec)
         return True
@@ -473,14 +507,35 @@ class PcodeSimilarityIndex:
         """Ranks indexed routines against a reference P-code operation stream."""
         if not isinstance(reference_ops, list) or not reference_ops:
             raise ValueError("reference_ops must be a non-empty list of P-code operations.")
+        if threshold != threshold or threshold in (float("inf"), float("-inf")):
+            raise ValueError("threshold must be a finite number.")
+        if int(limit) < 0:
+            raise ValueError("limit must be >= 0.")
         if len(self._vectors) == 0:
             return {
                 "status": "empty_index",
                 "indexed_functions": 0,
+                "skipped_functions": self.skipped_functions,
                 "matches": [],
+                "matches_count": 0,
+                "total_matches_above_threshold": 0,
+                "truncated_by_limit": False,
             }
 
         ref_res = PcodeVectorizer.vectorize_high_function(reference_ops, basic_blocks=basic_blocks)
+        if ref_res.get("known_op_count", len(reference_ops)) == 0:
+            return {
+                "status": "reference_without_known_pcode",
+                "indexed_functions": len(self._vectors),
+                "skipped_functions": self.skipped_functions,
+                "reference_op_count": int(ref_res.get("op_count", len(reference_ops))),
+                "reference_unknown_op_count": int(ref_res.get("unknown_op_count", 0)),
+                "matches": [],
+                "matches_count": 0,
+                "total_matches_above_threshold": 0,
+                "truncated_by_limit": False,
+                "notice": "Reference stream contains no recognized P-code opcodes; similarity would be structural-slot noise.",
+            }
         ref_vec = np.array(ref_res.get("vector", []), dtype=np.float32)
         if ref_vec.size != PcodeVectorizer.VECTOR_DIM:
             raise ValueError("Reference P-code stream produced an invalid vector.")
@@ -489,6 +544,8 @@ class PcodeSimilarityIndex:
         order = np.argsort(-sims)
 
         threshold = float(max(-1.0, min(1.0, threshold)))
+        ref_ops_n = int(ref_res.get("op_count", len(reference_ops)))
+        total_above = int(sum(1 for v in sims if float(v) >= threshold))
         matches: List[Dict[str, Any]] = []
         signature = PcodeFunctionMatcher._signature(reference_ops)
         for idx in order[: max(0, int(limit))]:
@@ -496,6 +553,14 @@ class PcodeSimilarityIndex:
             if sim < threshold:
                 break
             compatible = signature == self._signatures[int(idx)]
+            cand_ops = self._op_counts[int(idx)]
+            # Same evidence limits match() enforces, declared per match:
+            # cosine alone over <5 ops or at divergent scale is weak evidence.
+            insufficient = ref_ops_n < 5 or cand_ops < 5
+            scale_divergent = (
+                max(ref_ops_n, cand_ops) >= 10
+                and (min(ref_ops_n, cand_ops) / max(ref_ops_n, cand_ops)) < 0.50
+            )
             matches.append({
                 "function_name": self._names[int(idx)],
                 "entry_point": self._entry_points[int(idx)],
@@ -507,7 +572,10 @@ class PcodeSimilarityIndex:
                     "HIGH" if sim >= PcodeFunctionMatcher.HIGH_CONFIDENCE_THRESHOLD
                     else ("MEDIUM" if sim >= PcodeFunctionMatcher.MATCH_THRESHOLD else "LOW")
                 ),
-                "pcode_op_count": self._op_counts[int(idx)],
+                "pcode_op_count": cand_ops,
+                "known_pcode_op_count": self._known_op_counts[int(idx)],
+                "insufficient_evidence": insufficient,
+                "scale_divergent": scale_divergent,
             })
 
         return {
@@ -518,6 +586,9 @@ class PcodeSimilarityIndex:
             "reference_effective_rank": ref_res.get("effective_rank"),
             "threshold": threshold,
             "matches_count": len(matches),
+            "total_matches_above_threshold": total_above,
+            "truncated_by_limit": total_above > len(matches),
+            "reference_unknown_op_count": int(ref_res.get("unknown_op_count", 0)),
             "matches": matches,
         }
 
@@ -537,6 +608,7 @@ class ControlFlowGraphAnalyzer:
                 "block_count": 0,
                 "edge_count": 0,
                 "cyclomatic_complexity": 1,
+                "weak_components": 0,
                 "has_cff_backbone": False,
                 "dispatcher_blocks": [],
                 "back_edges_count": 0,
@@ -617,13 +689,28 @@ class ControlFlowGraphAnalyzer:
         back_edge_targets = Counter(tgt for src, tgt in back_edges)
         dispatcher_blocks = []
 
+        # Return-fraction gate, calibrated on a labeled corpus
+        # (bench/cff-corpus, cycle 8): a flattened dispatcher's case
+        # blocks overwhelmingly return to it as their sole successor,
+        # while a normal loop header with >=2 back-edges (continue /
+        # nested loops, e.g. mingw printf float formatting) does not.
+        # Measured: true CFF return_fraction 0.097-0.556; mingw/normal
+        # false positives 0.000-0.045. Threshold 0.07 sits between.
+        # A hand-written state machine (parser@O0, 0.409) is a genuine
+        # dispatcher topology and remains flagged: declared limit.
+        RETURN_FRACTION_MIN = 0.07
         for b in basic_blocks:
             b_id = b.get("id", 0)
             in_deg = b.get("in_degree", len(b.get("predecessors", [])))
             out_deg = b.get("out_degree", len(b.get("successors", [])))
             incoming_loops = back_edge_targets[b_id]
+            return_blocks = sum(
+                1 for x in basic_blocks
+                if x.get("id", 0) != b_id and list(x.get("successors", [])) == [b_id]
+            )
+            return_fraction = return_blocks / max(n - 1, 1)
 
-            if incoming_loops >= 2 and out_deg >= 2:
+            if incoming_loops >= 2 and out_deg >= 2 and return_fraction >= RETURN_FRACTION_MIN:
                 # Dynamic confidence based on loop convergence and fan-out
                 conf = min(0.95, 0.65 + 0.10 * (min(incoming_loops, 4) - 1) + 0.05 * min(out_deg, 4))
                 dispatcher_blocks.append({
@@ -632,8 +719,61 @@ class ControlFlowGraphAnalyzer:
                     "in_degree": in_deg,
                     "out_degree": out_deg,
                     "incoming_back_edges": incoming_loops,
+                    "return_blocks": return_blocks,
+                    "return_fraction": round(return_fraction, 3),
+                    "pattern": "dispatcher",
                     "confidence": round(conf, 2)
                 })
+
+        # Split-dispatcher (return-hub) shape, calibrated on the same
+        # corpus (cycle 10): at -O0 the compiler splits the dispatcher
+        # into a loop header (out>=2) and a return hub whose sole
+        # successor is that header via the function's single back-edge,
+        # while case blocks return to the hub, not the header. The
+        # >=2-back-edge rule above misses it (flattened_big@O0 hub:
+        # 21 return blocks, return_fraction 0.196; flattened_sum@O0:
+        # 5, 0.263). Measured negatives: every hub-shaped candidate in
+        # the 193 unobfuscated functions had <=2 return blocks
+        # (nested-loop latches, mingw printf), so return_blocks >= 3
+        # plus the same 0.07 fraction gate separates with no new FP.
+        # Corpus after: TP=8 FN=1 FP=1, precision/recall 0.889; the
+        # remaining FN (flattened_chain@O2, 6 blocks) is a collapsed
+        # shape with no hub: declared limit.
+        HUB_RETURN_BLOCKS_MIN = 3
+        flagged = {d["block_id"] for d in dispatcher_blocks}
+        by_id = {b.get("id", 0): b for b in basic_blocks}
+        back_edge_set = set(back_edges)
+        for b in basic_blocks:
+            b_id = b.get("id", 0)
+            succs = list(b.get("successors", []))
+            if len(succs) != 1 or b_id in flagged:
+                continue
+            header_id = succs[0]
+            if (b_id, header_id) not in back_edge_set:
+                continue
+            header = by_id.get(header_id, {})
+            if len(header.get("successors", [])) < 2:
+                continue
+            return_blocks = sum(
+                1 for x in basic_blocks
+                if x.get("id", 0) != b_id and list(x.get("successors", [])) == [b_id]
+            )
+            return_fraction = return_blocks / max(n - 1, 1)
+            if return_blocks < HUB_RETURN_BLOCKS_MIN or return_fraction < RETURN_FRACTION_MIN:
+                continue
+            conf = min(0.95, 0.65 + 0.05 * min(return_blocks, 6))
+            dispatcher_blocks.append({
+                "block_id": b_id,
+                "start": b.get("start"),
+                "in_degree": b.get("in_degree", len(b.get("predecessors", []))),
+                "out_degree": 1,
+                "incoming_back_edges": back_edge_targets[b_id],
+                "return_blocks": return_blocks,
+                "return_fraction": round(return_fraction, 3),
+                "pattern": "split_return_hub",
+                "header_block_id": header_id,
+                "confidence": round(conf, 2)
+            })
 
         cyclomatic = sum(indegree.values()) - n + 2 * components
         has_cff = len(dispatcher_blocks) > 0
@@ -946,14 +1086,21 @@ class GhidraAnnotationPlanner:
         total_cff = 0
         analyzed_functions = 0
         obfuscated_functions = 0
+        total_functions = 0
+        skipped_without_pcode = 0
 
         for func in functions:
-            name = func.get("name", "unknown")
+            if not isinstance(func, dict):
+                skipped_without_pcode += 1
+                continue
+            total_functions += 1
+            name = str(func.get("name", "unknown"))
             entry_point = func.get("entry_point", "0x0")
-            pcode_ops = func.get("pcode_ops", [])
-            basic_blocks = func.get("basic_blocks", [])
+            pcode_ops = func.get("pcode_ops", []) if isinstance(func.get("pcode_ops", []), list) else []
+            basic_blocks = func.get("basic_blocks", []) if isinstance(func.get("basic_blocks", []), list) else []
 
             if not pcode_ops:
+                skipped_without_pcode += 1
                 continue
 
             analyzed_functions += 1
@@ -1002,7 +1149,7 @@ class GhidraAnnotationPlanner:
                 ]
                 if has_cff:
                     dispatchers = [d['block_id'] for d in cfg_report['dispatcher_blocks']]
-                    comment_lines.append(f"- CFF Backbone: Dispatcher Blocks {dispatchers} (In-Deg>=3, Out-Deg>=2)")
+                    comment_lines.append(f"- CFF Backbone: Dispatcher Blocks {dispatchers} (BackEdges>=2, Out-Deg>=2, ReturnFraction>=0.07)")
                 if dossiers:
                     comment_lines.append(f"- Proven Algebraic Invariants: {len(dossiers)}")
                     for idx, dos in enumerate(dossiers[:3]):
@@ -1022,6 +1169,8 @@ class GhidraAnnotationPlanner:
             "program_name": payload.get("program_name", "unknown"),
             "image_base": payload.get("image_base", "0x0"),
             "analyzed_functions": analyzed_functions,
+            "total_functions": total_functions,
+            "skipped_without_pcode": skipped_without_pcode,
             "obfuscated_functions": obfuscated_functions,
             "opaque_predicates_total": total_opaque,
             "cff_backbones_total": total_cff,
@@ -1333,51 +1482,69 @@ class GhidraDeepAnalyzer:
         if hasattr(export_data, "to_dict"):
             export_data = export_data.to_dict()
 
-        funcs = export_data.get("functions", [])
+        funcs = export_data.get("functions", []) if isinstance(export_data, dict) else []
         if not isinstance(funcs, list):
             funcs = []
+        funcs = [f for f in funcs if isinstance(f, dict)]
+        max_depth = max(0, int(max_depth)) if isinstance(max_depth, (int, float)) and not isinstance(max_depth, bool) else 4
+
+        from ghidra_export_store import is_sensitive_api, normalize_addr_key
 
         callers_of: Dict[str, List[str]] = {}
         callees_of: Dict[str, List[str]] = {}
         indirect_calls: List[Dict[str, Any]] = []
         xref_records: List[Dict[str, Any]] = []
-        api_reachability: List[Dict[str, Any]] = []
-
         name_by_addr: Dict[str, str] = {}
+        addr_by_name: Dict[str, str] = {}
+        duplicate_names = 0
         for fn in funcs:
             addr = str(fn.get("entry_point", fn.get("address", "")))
             name = str(fn.get("name", addr))
-            if addr:
-                name_by_addr[addr] = name
+            addr_by_name.setdefault(name, addr)
+            key = normalize_addr_key(addr)
+            if key:
+                name_by_addr[key] = name
+            if name in callees_of:
+                duplicate_names += 1
+            callees_of.setdefault(name, [])
+
+        def _resolve(callee: str) -> str:
+            key = normalize_addr_key(callee)
+            return name_by_addr.get(key, callee) if key else callee
 
         for fn in funcs:
             fn_name = str(fn.get("name", fn.get("entry_point", "unknown")))
             fn_addr = str(fn.get("entry_point", fn.get("address", "0x0")))
-
-            # Direct/recorded callees from Ghidra export
-            raw_callees = list(fn.get("callees", []))
-            for op in fn.get("pcode_ops", []):
+            raw = fn.get("callees", [])
+            raw_callees = [str(c) for c in raw] if isinstance(raw, list) else []
+            ops = fn.get("pcode_ops", [])
+            for op in ops if isinstance(ops, list) else []:
+                if not isinstance(op, dict):
+                    continue
                 opcode = str(op.get("opcode", "")).upper()
                 if opcode == "CALL":
                     tgt = op.get("target_name") or op.get("target_address")
-                    if tgt and tgt not in raw_callees:
+                    if tgt and str(tgt) not in raw_callees:
                         raw_callees.append(str(tgt))
                 elif opcode == "CALLIND":
                     indirect_calls.append({
                         "function": fn_name,
                         "address": op.get("address", fn_addr),
-                        "inputs": op.get("inputs", []),
+                        "inputs": op.get("inputs", []) if isinstance(op.get("inputs", []), list) else [],
                     })
-
-            callees_of[fn_name] = raw_callees
+            # Resolve address callees to names and dedup; duplicate-named
+            # functions merge instead of overwriting (cycle 4).
             for c in raw_callees:
-                c_name = name_by_addr.get(c, c)
+                c_name = _resolve(c)
+                if c_name not in callees_of[fn_name]:
+                    callees_of[fn_name].append(c_name)
                 callers_of.setdefault(c_name, [])
                 if fn_name not in callers_of[c_name]:
                     callers_of[c_name].append(fn_name)
-
-            # XREFs (data, string, code)
-            for xr in fn.get("xrefs", []):
+            xrefs = fn.get("xrefs", [])
+            for xr in xrefs if isinstance(xrefs, list) else []:
+                if not isinstance(xr, dict):
+                    continue
                 xref_records.append({
                     "function": fn_name,
                     "from": xr.get("from", fn_addr),
@@ -1386,21 +1553,26 @@ class GhidraDeepAnalyzer:
                     "symbol": xr.get("symbol", ""),
                 })
 
-            # Check sensitive APIs called directly
-            for c in raw_callees:
-                if any(pat.lower() in c.lower() for pat in self.SENSITIVE_API_PATTERNS):
+        # Upstream callers only after the full pass: previously order-
+        # dependent (helper listed before main reported no upstream).
+        api_reachability: List[Dict[str, Any]] = []
+        for fn_name, dests in callees_of.items():
+            for c in dests:
+                if is_sensitive_api(c):
                     api_reachability.append({
                         "api": c,
                         "direct_caller": fn_name,
-                        "caller_address": fn_addr,
+                        "caller_address": addr_by_name.get(fn_name, ""),
                         "upstream_callers": callers_of.get(fn_name, [])[:10],
+                        "upstream_callers_truncated": len(callers_of.get(fn_name, [])) > 10,
                     })
 
-        # Optional BFS subgraph around target_function
         subgraph = None
         if target_function:
-            visited = {target_function}
-            q = _deque([(target_function, 0)])
+            root = _resolve(str(target_function))
+            found = root in callees_of
+            visited = {root} if found else set()
+            q = _deque([(root, 0)]) if found else _deque()
             edges: List[Dict[str, Any]] = []
             while q:
                 curr, d = q.popleft()
@@ -1412,7 +1584,9 @@ class GhidraDeepAnalyzer:
                         visited.add(nxt)
                         q.append((nxt, d + 1))
             subgraph = {
-                "root": target_function,
+                "root": root,
+                "requested_root": target_function,
+                "target_found": found,
                 "max_depth": max_depth,
                 "reachable_nodes": sorted(visited),
                 "edges": edges,
@@ -1421,14 +1595,21 @@ class GhidraDeepAnalyzer:
         return {
             "status": "ok",
             "functions_indexed": len(funcs),
+            "duplicate_function_names": duplicate_names,
             "call_edges_count": sum(len(v) for v in callees_of.values()),
             "indirect_calls_count": len(indirect_calls),
             "indirect_calls_sample": indirect_calls[:50],
+            "indirect_calls_truncated": len(indirect_calls) > 50,
             "xrefs_count": len(xref_records),
             "xrefs_sample": xref_records[:100],
+            "xrefs_truncated": len(xref_records) > 100,
             "sensitive_api_reachability": api_reachability[:50],
+            "sensitive_api_reachability_count": len(api_reachability),
+            "sensitive_api_reachability_truncated": len(api_reachability) > 50,
             "callees_map": {k: v for k, v in list(callees_of.items())[:100]},
+            "callees_map_truncated": len(callees_of) > 100,
             "callers_map": {k: v for k, v in list(callers_of.items())[:100]},
+            "callers_map_truncated": len(callers_of) > 100,
             "target_subgraph": subgraph,
             "epistemic_classification": "GHIDRA_STATIC_TOPOLOGY_PARSE",
         }
@@ -1518,7 +1699,11 @@ class GhidraDeepAnalyzer:
         the backward slice directly from the sink/operation matching that crash instruction.
         """
         import re as _re
+        if not isinstance(func_data, dict):
+            func_data = {}
         ops = func_data.get("pcode_ops", [])
+        if not isinstance(ops, list):
+            ops = []
         fn_name = str(func_data.get("name", func_data.get("entry_point", "unknown")))
         base_int = self._parse_hex_or_int(image_base)
 
@@ -1535,16 +1720,24 @@ class GhidraDeepAnalyzer:
 
         reg_set = self._reg_family_for(target_register)
 
-        defs: Dict[str, Dict[str, Any]] = {}
+        # All definitions per key, in program order: a redefined register
+        # must slice to the def reaching the anchor, not the last def.
+        defs: Dict[str, List[Dict[str, Any]]] = {}
         uses: Dict[str, List[int]] = {}
         sinks: List[Dict[str, Any]] = []
         sources: List[Dict[str, Any]] = []
         op_records: List[Dict[str, Any]] = []
 
         for idx, op in enumerate(ops):
+            if not isinstance(op, dict):
+                continue
             opcode = str(op.get("opcode", "")).upper()
             out_v = op.get("output")
             raw_inputs = op.get("inputs", []) or []
+            if isinstance(raw_inputs, (str, dict)):
+                raw_inputs = [raw_inputs]
+            elif not isinstance(raw_inputs, list):
+                raw_inputs = []
             in_keys: List[str] = []
             in_tokens: List[str] = []
             for v in raw_inputs:
@@ -1577,10 +1770,10 @@ class GhidraDeepAnalyzer:
                     "output_tokens": out_tokens,
                     "address": op_addr,
                 }
-                defs[out_key] = def_entry
+                defs.setdefault(out_key, []).append(def_entry)
                 for alt_t in out_tokens:
-                    if alt_t not in defs:
-                        defs[alt_t] = def_entry
+                    if alt_t != out_key:
+                        defs.setdefault(alt_t, []).append(def_entry)
                 if opcode in ("LOAD", "CALL", "CALLIND") or "param" in out_key.lower():
                     sources.append({
                         "var": op_rec["output"],
@@ -1624,9 +1817,11 @@ class GhidraDeepAnalyzer:
         sliced_from_op_idx = None
         slice_anchor_matched = False
 
+        target_var_found = None
         if target_var:
             seed_vars.append(target_var)
-            slice_anchor_matched = True
+            target_var_found = target_var in defs or target_var in uses
+            slice_anchor_matched = bool(target_var_found)
         elif candidate_addrs:
             matching_sinks = [
                 s for s in sinks
@@ -1662,15 +1857,26 @@ class GhidraDeepAnalyzer:
             sliced_from_addr = fallback.get("address")
             sliced_from_op_idx = fallback.get("op_index")
 
+        # Anchor bound: definitions at/after the anchor op cannot reach it.
+        anchor_bound = sliced_from_op_idx if sliced_from_op_idx is not None else len(ops)
+        seed_ambiguous = any(len(defs.get(v, [])) > 1 for v in seed_vars) and sliced_from_op_idx is None
         slice_chain: List[Dict[str, Any]] = []
-        visited_vars: Set[str] = set()
-        worklist = _deque(seed_vars)
-        while worklist and len(slice_chain) < 100:
-            v = worklist.popleft()
-            if not v or v in visited_vars:
+        visited_vars: Set[Any] = set()
+        worklist = _deque((v, anchor_bound) for v in seed_vars)
+        slice_truncated = False
+        while worklist:
+            if len(slice_chain) >= 100:
+                slice_truncated = True
+                break
+            v, before = worklist.popleft()
+            if not v or (v, before) in visited_vars:
                 continue
-            visited_vars.add(v)
-            d = defs.get(v)
+            visited_vars.add((v, before))
+            reaching = [d for d in defs.get(v, []) if d["op_index"] < before]
+            # Loop-carried/phi defs may list after the use; fall back to the
+            # earliest def and mark it, rather than dropping the lineage.
+            d = reaching[-1] if reaching else (defs[v][0] if defs.get(v) else None)
+            after_anchor = bool(d) and not reaching
             if d:
                 slice_chain.append({
                     "var": d.get("output") or v,
@@ -1680,15 +1886,51 @@ class GhidraDeepAnalyzer:
                     "opcode": d.get("opcode"),
                     "inputs": d.get("inputs", []),
                     "address": d.get("address"),
+                    "definition_after_anchor": after_anchor,
                 })
                 for iv in (d.get("input_keys") or d.get("inputs", [])):
-                    if iv and iv not in visited_vars:
-                        worklist.append(iv)
+                    if iv:
+                        worklist.append((iv, d["op_index"]))
+
+        # Forward slice: ops transitively using the seed vars (was claimed
+        # in the docstring but never returned).
+        forward_slice: List[Dict[str, Any]] = []
+        fwd_seen_ops: Set[int] = set()
+        fwd_vars = set(seed_vars)
+        changed = True
+        while changed and len(forward_slice) < 100:
+            changed = False
+            for rec in op_records:
+                if rec["op_index"] in fwd_seen_ops:
+                    continue
+                if fwd_vars & set(rec.get("input_keys", [])):
+                    fwd_seen_ops.add(rec["op_index"])
+                    forward_slice.append({
+                        "op_index": rec["op_index"], "opcode": rec["opcode"],
+                        "address": rec["address"], "inputs": rec["inputs"],
+                        "output": rec["output"],
+                    })
+                    if rec.get("output_key"):
+                        fwd_vars.add(rec["output_key"])
+                    changed = True
+                    if len(forward_slice) >= 100:
+                        break
+        forward_truncated = len(forward_slice) >= 100 and any(
+            rec["op_index"] not in fwd_seen_ops and (fwd_vars & set(rec.get("input_keys", [])))
+            for rec in op_records
+        )
 
         sources_out = sources[:25]
         sinks_out = sinks[:25]
         return {
-            "status": "ok",
+            "status": "not_found" if target_var and not target_var_found else "ok",
+            "target_var_found": target_var_found,
+            "seed_definition_ambiguous": seed_ambiguous,
+            "backward_slice_truncated": slice_truncated,
+            "forward_slice": forward_slice,
+            "forward_slice_truncated": forward_truncated,
+            "sources_truncated": len(sources) > 25,
+            "sinks_truncated": len(sinks) > 25,
             "function": fn_name,
             "entry_point": func_data.get("entry_point") or func_data.get("address"),
             "total_pcode_ops": len(ops),

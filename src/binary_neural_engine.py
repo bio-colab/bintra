@@ -7,22 +7,34 @@ Cross-Architecture Semantic Function Matching with Transition Bigrams,
 Instruction-Boundary Proprioceptive Surgical Binary Patching with Nociceptive Guards,
 and Hybrid Binary Dissection (DirectML, WinML, ONNX Runtime, GGUF, TFLite, Safetensors, Entropy).
 """
+from __future__ import annotations
 
 import sys
-import ast
 import os
 import struct
 import zipfile
 import mmap
 import tempfile
 import io
+import json
 from typing import Dict, Any, List, Tuple, Optional, Union
-import numpy as np
+class _LazyNumpy:
+    # numpy import costs ~160ms; defer until first real use so inspect/
+    # host paths that never touch arrays start fast.
+    _mod = None
+    def __getattr__(self, name):
+        if _LazyNumpy._mod is None:
+            import numpy
+            _LazyNumpy._mod = numpy
+        return getattr(_LazyNumpy._mod, name)
+np = _LazyNumpy()
+def _patterns():
+    # Lazy: binary_patterns imports numpy; engine import must stay cheap.
+    import binary_patterns
+    return binary_patterns
 
-from security._win32 import open_read, streaming_file_sha256
-from security.file_metadata import file_metadata
-from binary_patterns import distribution, executable_window, parity_branches, summarize_predicates
 
+from security._win32 import open_read
 try:
     from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32, CS_ARCH_ARM64, CS_MODE_ARM
     HAS_CAPSTONE = True
@@ -40,1147 +52,9 @@ def _ensure_utf8_stdio() -> None:
                 pass
 
 
-class BinaryFormatInspector:
-    """
-    Analytical Vision & Spatial Sense for Executables:
-    Zero-dependency parser for Windows PE (PE32 / PE32+) and ELF headers,
-    security mitigations (ASLR, DEP, CFG), Data Directories, and RVA <-> File Offset mapping.
-    """
+from binary_inspector import BinaryFormatInspector  # noqa: F401  (re-export; split out in weakness roadmap item 3)
 
-    IMAGE_SCN_MEM_EXECUTE = 0x20000000
-    IMAGE_SCN_MEM_READ = 0x40000000
-    IMAGE_SCN_MEM_WRITE = 0x80000000
 
-    # COFF File Header Characteristics
-    IMAGE_FILE_RELOCS_STRIPPED = 0x0001
-    IMAGE_FILE_EXECUTABLE_IMAGE = 0x0002
-    IMAGE_FILE_LINE_NUMS_STRIPPED = 0x0004
-    IMAGE_FILE_LOCAL_SYMS_STRIPPED = 0x0008
-    IMAGE_FILE_LARGE_ADDRESS_AWARE = 0x0020
-    IMAGE_FILE_32BIT_MACHINE = 0x0100
-    IMAGE_FILE_DEBUG_STRIPPED = 0x0200
-    IMAGE_FILE_DLL = 0x2000
-
-    # Optional Header DllCharacteristics
-    IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA = 0x0020
-    IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE = 0x0040
-    IMAGE_DLLCHARACTERISTICS_NX_COMPAT = 0x0100
-    IMAGE_DLLCHARACTERISTICS_NO_SEH = 0x0400
-    IMAGE_DLLCHARACTERISTICS_GUARD_CF = 0x4000
-
-    DATA_DIRECTORY_NAMES = [
-        "ExportTable", "ImportTable", "ResourceTable", "ExceptionTable",
-        "CertificateTable", "BaseRelocationTable", "Debug", "Architecture",
-        "GlobalPtr", "TLSTable", "LoadConfigTable", "BoundImport",
-        "IAT", "DelayImportDescriptor", "CLRRuntimeHeader", "Reserved"
-    ]
-
-    @staticmethod
-    def compute_shannon_entropy(data: bytes) -> float:
-        """Computes Shannon entropy in bits per byte [0.0, 8.0]."""
-        if not data:
-            return 0.0
-        counts = np.bincount(np.frombuffer(data, dtype=np.uint8), minlength=256)
-        probs = counts[counts > 0] / float(len(data))
-        return float(-np.sum(probs * np.log2(probs)))
-
-    METADATA_FIELDS = ("file_size", "modified_utc", "created_utc", "sha256")
-
-    @staticmethod
-    def inspect(file_path: str, fields: Optional[List[str]] = None) -> Dict[str, Any]:
-        """Select metadata without parsing the file or verifying signatures."""
-        if fields is not None and (
-            not isinstance(fields, list) or not fields
-            or any(key not in BinaryFormatInspector.METADATA_FIELDS for key in fields)
-        ):
-            raise ValueError(f"fields must be a non-empty list drawn from {BinaryFormatInspector.METADATA_FIELDS}")
-        try:
-            info = os.stat(file_path)
-        except FileNotFoundError:
-            if fields is not None:
-                raise
-            return {
-                "format": "FILE_NOT_FOUND",
-                "error": f"Target file does not exist: {file_path}",
-                "file_path": file_path
-            }
-        metadata = file_metadata(info)
-        if fields is not None:
-            if "sha256" in fields:
-                metadata["sha256"] = BinaryFormatInspector.compute_sha256(file_path)
-            return {key: metadata[key] for key in fields}
-        return {**BinaryFormatInspector._inspect_contents(file_path, info.st_size), **metadata}
-
-    @staticmethod
-    def _inspect_contents(file_path: str, size: int) -> Dict[str, Any]:
-        if size == 0:
-            return {
-                "format": "EMPTY_FILE",
-                "size": 0,
-                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-                "error": "File is empty (0 bytes)."
-            }
-        with open_read(file_path) as f:
-            magic = f.read(4)
-
-        if magic.startswith(b"MZ"):
-            return BinaryFormatInspector._parse_pe(file_path)
-        elif magic.startswith(b"\x7fELF"):
-            return BinaryFormatInspector._parse_elf(file_path)
-        elif BinaryFormatInspector._is_python_source(file_path):
-            return BinaryFormatInspector._parse_python(file_path)
-        else:
-            from binary_patterns import MAP_BYTES, raw_profile
-            with open_read(file_path) as stream:
-                profile = raw_profile(stream.read(MAP_BYTES), size)
-            return {
-                **profile,
-                "format": "RAW_BINARY",
-                "size": size,
-                "sha256": BinaryFormatInspector.compute_sha256(file_path)
-            }
-
-    @staticmethod
-    def _is_python_source(file_path: str) -> bool:
-        if file_path.lower().endswith((".py", ".pyw", ".pyi")):
-            return True
-        try:
-            with open(file_path, "rb") as f:
-                first_line = f.readline(256)
-            return first_line.startswith(b"#!") and b"python" in first_line.lower()
-        except Exception:
-            return False
-
-    @staticmethod
-    def _parse_python(file_path: str) -> Dict[str, Any]:
-        size = os.path.getsize(file_path)
-        sha256 = BinaryFormatInspector.compute_sha256(file_path)
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            src_text = f.read()
-        lines_of_code = len(src_text.splitlines())
-        imports: List[str] = []
-        functions: List[str] = []
-        classes: List[str] = []
-        security_flags: List[str] = []
-        ast_nodes_count = 0
-        control_flow_branches = 0
-        syntax_error = None
-        ast_valid = False
-
-        try:
-            tree = ast.parse(src_text, filename=file_path)
-            ast_valid = True
-            for node in ast.walk(tree):
-                ast_nodes_count += 1
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        imports.append(alias.name)
-                elif isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    imports.append(mod)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    functions.append(node.name)
-                elif isinstance(node, ast.ClassDef):
-                    classes.append(node.name)
-                elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.With)):
-                    control_flow_branches += 1
-                elif isinstance(node, ast.Call):
-                    func = node.func
-                    call_name = None
-                    if isinstance(func, ast.Name):
-                        call_name = func.id
-                    elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                        call_name = f"{func.value.id}.{func.attr}"
-                    if call_name in ("eval", "exec", "compile", "os.system", "subprocess.run", "subprocess.Popen", "pickle.loads", "marshal.loads"):
-                        if call_name not in security_flags:
-                            security_flags.append(call_name)
-        except SyntaxError as exc:
-            syntax_error = f"{exc.msg} (line {exc.lineno})"
-
-        return {
-            "format": "PYTHON_SOURCE",
-            "size": size,
-            "sha256": sha256,
-            "python_ast_valid": ast_valid,
-            "syntax_error": syntax_error,
-            "lines_of_code": lines_of_code,
-            "ast_nodes_count": ast_nodes_count,
-            "control_flow_branches": control_flow_branches,
-            "imports_count": len(sorted(set(imports))),
-            "imports": sorted(set(imports))[:50],
-            "functions_count": len(functions),
-            "classes_count": len(classes),
-            "top_level_symbols": sorted(set(classes + functions))[:50],
-            "ast_security_flags": sorted(security_flags),
-        }
-
-    @staticmethod
-    def compute_sha256(file_path: str) -> str:
-        return streaming_file_sha256(file_path)
-
-    @staticmethod
-    def calculate_pe_checksum(file_bytes: Union[bytearray, bytes], pe_offset: int) -> int:
-        """Computes official Microsoft PE image checksum as defined by CheckSumMappedFile."""
-        checksum_offset = pe_offset + 24 + 64
-        temp = bytearray(file_bytes)
-        if len(temp) >= checksum_offset + 4:
-            temp[checksum_offset:checksum_offset + 4] = b"\x00\x00\x00\x00"
-
-        even_len = len(temp) & ~1
-        if even_len > 0:
-            words = np.frombuffer(temp, dtype="<u2", count=even_len // 2)
-            total = int(np.sum(words, dtype=np.uint64))
-        else:
-            total = 0
-        if len(temp) % 2 != 0:
-            total += temp[-1]
-        while total >> 16:
-            total = (total & 0xFFFF) + (total >> 16)
-        final_checksum = (total & 0xFFFFFFFF) + len(file_bytes)
-        return final_checksum & 0xFFFFFFFF
-
-    @staticmethod
-    def rva_to_offset(pe_info: Dict[str, Any], rva: int) -> Optional[int]:
-        """Spatial Sense: Converts a Relative Virtual Address (RVA) to a raw file offset."""
-        if 0 <= rva < pe_info.get("flat_file_span", 0):
-            return rva
-        for sec in pe_info.get("sections", []):
-            vaddr = int(sec["virtual_address"], 16) if isinstance(sec["virtual_address"], str) else int(sec["virtual_address"])
-            vsize = max(int(sec["virtual_size"]), int(sec["raw_size"]))
-            if vaddr <= rva < vaddr + vsize:
-                delta = rva - vaddr
-                if delta < int(sec["raw_size"]):
-                    return int(sec["raw_offset"]) + delta
-        return None
-
-    @staticmethod
-    def offset_to_rva(pe_info: Dict[str, Any], file_offset: int) -> Optional[int]:
-        """Spatial Sense: Converts a raw file offset to a Relative Virtual Address (RVA)."""
-        if 0 <= file_offset < pe_info.get("flat_file_span", 0):
-            return file_offset
-        for sec in pe_info.get("sections", []):
-            raw_off = int(sec["raw_offset"])
-            raw_sz = int(sec["raw_size"])
-            if raw_off <= file_offset < raw_off + raw_sz:
-                vaddr = int(sec["virtual_address"], 16) if isinstance(sec["virtual_address"], str) else int(sec["virtual_address"])
-                return vaddr + (file_offset - raw_off)
-        return None
-
-    @staticmethod
-    def _parse_pe(file_path: str) -> Dict[str, Any]:
-        with open(file_path, "rb") as f:
-            file_size = os.fstat(f.fileno()).st_size
-            if file_size < 0x40:
-                return {"format": "CORRUPT_PE"}
-            f.seek(0x3C)
-            pe_offset_bytes = f.read(4)
-            if len(pe_offset_bytes) < 4:
-                return {"format": "CORRUPT_PE"}
-            (pe_offset,) = struct.unpack("<I", pe_offset_bytes)
-            if pe_offset + 24 > file_size:
-                return {"format": "CORRUPT_PE"}
-
-            f.seek(pe_offset)
-            pe_sig = f.read(4)
-            if pe_sig != b"PE\x00\x00":
-                return {"format": "INVALID_PE"}
-
-            coff = f.read(20)
-            if len(coff) < 20:
-                return {"format": "CORRUPT_PE"}
-            machine, num_sections, time_date, sym_ptr, num_sym, opt_hdr_size, characteristics = struct.unpack(
-                "<HHIIIHH", coff
-            )
-
-            machine_str = {
-                0x014C: "i386 (x86)",
-                0x8664: "AMD64 (x86-64)",
-                0xAA64: "ARM64 (AArch64)",
-                0x01C0: "ARM"
-            }.get(machine, f"Unknown (0x{machine:04X})")
-
-            opt_start = pe_offset + 24
-            f.seek(opt_start)
-            read_size = max(opt_hdr_size, 128) if opt_hdr_size > 0 else 0
-            opt_bytes = f.read(min(read_size, max(0, file_size - opt_start)))
-
-            pe_type = "PE32"
-            entry_point_rva = 0
-            image_base = 0
-            subsystem = 0
-            dll_chars = 0
-            stored_checksum = 0
-            data_directories: Dict[str, Dict[str, Any]] = {}
-
-            if len(opt_bytes) >= 2:
-                (opt_magic,) = struct.unpack_from("<H", opt_bytes, 0)
-                if opt_magic == 0x20B:
-                    pe_type = "PE32+ (64-bit)"
-                elif opt_magic == 0x10B:
-                    pe_type = "PE32 (32-bit)"
-
-                if len(opt_bytes) >= 20:
-                    (entry_point_rva,) = struct.unpack_from("<I", opt_bytes, 16)
-                elif file_size >= opt_start + 20:
-                    f.seek(opt_start + 16)
-                    raw_ep = f.read(4)
-                    if len(raw_ep) == 4:
-                        (entry_point_rva,) = struct.unpack("<I", raw_ep)
-
-                if opt_magic == 0x20B and len(opt_bytes) >= 88:
-                    (image_base,) = struct.unpack_from("<Q", opt_bytes, 24)
-                    (stored_checksum,) = struct.unpack_from("<I", opt_bytes, 64)
-                    (subsystem, dll_chars) = struct.unpack_from("<HH", opt_bytes, 68)
-                    if len(opt_bytes) >= 112:
-                        (num_rva_sizes,) = struct.unpack_from("<I", opt_bytes, 108)
-                        dd_offset = 112
-                        for idx in range(min(num_rva_sizes, 16)):
-                            if dd_offset + 8 <= len(opt_bytes):
-                                dd_rva, dd_size = struct.unpack_from("<II", opt_bytes, dd_offset)
-                                if dd_rva > 0 or dd_size > 0:
-                                    data_directories[BinaryFormatInspector.DATA_DIRECTORY_NAMES[idx]] = {
-                                        "rva": hex(dd_rva),
-                                        "size": dd_size
-                                    }
-                                dd_offset += 8
-                elif opt_magic == 0x10B and len(opt_bytes) >= 72:
-                    (image_base,) = struct.unpack_from("<I", opt_bytes, 28)
-                    (stored_checksum,) = struct.unpack_from("<I", opt_bytes, 64)
-                    (subsystem, dll_chars) = struct.unpack_from("<HH", opt_bytes, 68)
-                    if len(opt_bytes) >= 96:
-                        (num_rva_sizes,) = struct.unpack_from("<I", opt_bytes, 92)
-                        dd_offset = 96
-                        for idx in range(min(num_rva_sizes, 16)):
-                            if dd_offset + 8 <= len(opt_bytes):
-                                dd_rva, dd_size = struct.unpack_from("<II", opt_bytes, dd_offset)
-                                if dd_rva > 0 or dd_size > 0:
-                                    data_directories[BinaryFormatInspector.DATA_DIRECTORY_NAMES[idx]] = {
-                                        "rva": hex(dd_rva),
-                                        "size": dd_size
-                                    }
-                                dd_offset += 8
-                else:
-                    if len(opt_bytes) >= 68:
-                        (stored_checksum,) = struct.unpack_from("<I", opt_bytes, 64)
-
-            mitigations = {
-                "aslr_dynamic_base": bool(dll_chars & BinaryFormatInspector.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE),
-                "high_entropy_64bit_aslr": bool(dll_chars & BinaryFormatInspector.IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA),
-                "dep_nx_compat": bool(dll_chars & BinaryFormatInspector.IMAGE_DLLCHARACTERISTICS_NX_COMPAT),
-                "control_flow_guard_cfg": bool(dll_chars & BinaryFormatInspector.IMAGE_DLLCHARACTERISTICS_GUARD_CF),
-                "no_seh": bool(dll_chars & BinaryFormatInspector.IMAGE_DLLCHARACTERISTICS_NO_SEH),
-                "large_address_aware_4gb": bool(characteristics & BinaryFormatInspector.IMAGE_FILE_LARGE_ADDRESS_AWARE),
-            }
-
-            sections = []
-            f.seek(pe_offset + 24 + opt_hdr_size)
-            sec_table_bytes = f.read(min(num_sections, 96) * 40)
-            for idx in range(min(num_sections, 96)):
-                sec_bytes = sec_table_bytes[idx * 40 : (idx + 1) * 40]
-                if len(sec_bytes) < 40:
-                    break
-                sec_name = sec_bytes[:8].rstrip(b"\x00").replace(b"\x00", b"").decode("latin-1", errors="ignore")
-                vsize, vaddr, raw_size, raw_ptr, _, _, _, _, chars = struct.unpack("<IIIIIIHHI", sec_bytes[8:])
-
-                sec_entropy = 0.0
-                sample = b""
-                if raw_ptr > 0 and raw_size > 0 and raw_ptr + raw_size <= file_size:
-                    f.seek(raw_ptr)
-                    sample = f.read(min(raw_size, 262144))
-                    sec_entropy = round(BinaryFormatInspector.compute_shannon_entropy(sample), 4)
-
-                sections.append({
-                    "name": sec_name,
-                    "virtual_address": hex(vaddr),
-                    "virtual_size": vsize,
-                    "raw_offset": raw_ptr,
-                    "raw_size": raw_size,
-                    "is_executable": bool(chars & BinaryFormatInspector.IMAGE_SCN_MEM_EXECUTE),
-                    "is_writable": bool(chars & BinaryFormatInspector.IMAGE_SCN_MEM_WRITE),
-                    "shannon_entropy": sec_entropy,
-                    "is_likely_packed": None,
-                    "high_entropy": sec_entropy > 7.2,
-                    "distribution": distribution(sample),
-                    "characteristics": hex(chars)
-                })
-
-            result = {
-                "format": "PE",
-                "pe_type": pe_type,
-                "pe_offset": pe_offset,
-                "machine": machine_str,
-                "coff_characteristics": hex(characteristics),
-                "image_base": hex(image_base),
-                "entry_point_rva": hex(entry_point_rva),
-                "subsystem": subsystem,
-                "stored_checksum": hex(stored_checksum),
-                "windows_security_mitigations": mitigations,
-                "data_directories": data_directories,
-                "sections_count": num_sections,
-                "sections_truncated": num_sections > 96,
-                "sections": sections,
-                "sha256": BinaryFormatInspector.compute_sha256(file_path)
-            }
-            # A sectionless, low-alignment image can map file bytes directly.
-            # Bound the inference to file-backed bytes, never the zero-filled tail.
-            if (num_sections == 0 and machine == 0x14C and opt_hdr_size >= 2
-                    and len(opt_bytes) >= max(96, opt_hdr_size) and opt_magic == 0x10B):
-                alignment, file_alignment = struct.unpack_from("<II", opt_bytes, 32)
-                image_size, headers_size = struct.unpack_from("<II", opt_bytes, 56)
-                if (0 < alignment < 4096 and alignment == file_alignment
-                        and alignment & (alignment - 1) == 0
-                        and opt_start + opt_hdr_size <= headers_size <= file_size <= image_size
-                        and headers_size % alignment == 0):
-                    result["flat_file_span"] = file_size
-                    result["address_mapping"] = "INFERRED_FLAT_PE32"
-            ep_file_off = BinaryFormatInspector.rva_to_offset(result, entry_point_rva) if entry_point_rva else None
-            result["entry_point_file_offset"] = hex(ep_file_off) if ep_file_off is not None else None
-
-            # High-Fidelity Read-Only PE/COFF Directory Analysis
-            is_64_bit = (pe_type.startswith("PE32+"))
-            result["rich_header"] = BinaryFormatInspector._parse_pe_rich_header(f, pe_offset)
-            result["imports"] = BinaryFormatInspector._parse_pe_imports(f, file_size, result, is_64_bit)
-            result["exports"] = BinaryFormatInspector._parse_pe_exports(f, file_size, result)
-            result["delay_imports"] = BinaryFormatInspector._parse_pe_delay_imports(f, file_size, result, is_64_bit)
-            result["debug"] = BinaryFormatInspector._parse_pe_debug(f, file_size, result)
-            result["relocations"] = BinaryFormatInspector._parse_pe_relocations(f, file_size, result)
-            result["resources"] = BinaryFormatInspector._parse_pe_resources(f, file_size, result)
-            result["tls"] = BinaryFormatInspector._parse_pe_tls(f, file_size, result, is_64_bit)
-            result["load_config"] = BinaryFormatInspector._parse_pe_load_config(f, file_size, result, is_64_bit)
-            result["security_authenticode"] = BinaryFormatInspector._parse_pe_security(f, file_size, result)
-            result["clr_metadata"] = BinaryFormatInspector._parse_pe_clr(f, file_size, result)
-            result["version_info"] = BinaryFormatInspector._parse_pe_version_info(file_path)
-            if subsystem == 2 and not characteristics & BinaryFormatInspector.IMAGE_FILE_DLL:
-                f.seek(0)
-                result["text_editor_evidence"] = BinaryFormatInspector._text_editor_evidence(
-                    result, f.read(min(file_size, 4 * 1024 * 1024)), file_size)
-
-
-            return result
-
-    @staticmethod
-    def _text_editor_evidence(pe, prefix, file_size):
-        """A positive hypothesis needs independent UI, file I/O and format signals."""
-        signals = {}
-        for table in ("imports", "delay_imports"):
-            for module, functions in pe[table]["modules"].items():
-                dll = module.lower()
-                if dll == "comdlg32.dll":
-                    names = {"GetOpenFileName": "open_dialog", "GetSaveFileName": "save_dialog",
-                             "ReplaceText": "replace_dialog", "FindText": "find_dialog"}
-                elif dll in ("kernel32.dll", "kernelbase.dll") or dll.startswith("api-ms-win-core-file-"):
-                    names = {"ReadFile": "read_file", "WriteFile": "write_file"}
-                else:
-                    continue
-                for fn in functions:
-                    if not isinstance(fn, str):
-                        continue
-                    key = fn[:-1] if dll == "comdlg32.dll" and fn.endswith(("A", "W")) else fn
-                    if key in names:
-                        signals.setdefault(names[key], {"source": table, "module": module, "symbol": fn})
-
-        data = prefix.lower()
-        for kind, literals in (
-            ("rich_edit", ("richedit50w\0", "richedit20w\0", "richedit20a\0")),
-            ("text_format", ("*.txt", ".txt\0", ".rtf\0")),
-        ):
-            for literal in literals:
-                for encoding in ("ascii", "utf-16le"):
-                    offset = data.find(literal.encode(encoding))
-                    if offset >= 0:
-                        signals[kind] = {"source": "literal", "offset": offset, "encoding": encoding,
-                                         "value": literal.rstrip("\0")}
-                        break
-                if kind in signals:
-                    break
-        text_ui = "rich_edit" in signals or {"find_dialog", "replace_dialog"} <= signals.keys()
-        candidate = text_ui and {"text_format", "read_file", "write_file"} <= signals.keys()
-        return {"hypothesis": "text_editor", "state": "candidate" if candidate else "unknown",
-                "signals": signals, "literal_bytes_scanned": len(prefix),
-                "literal_scan_truncated": len(prefix) < file_size, "runtime_behavior": "unverified"}
-
-    @staticmethod
-    def _parse_pe_rich_header(f, pe_offset: int) -> Dict[str, Any]:
-        if pe_offset <= 0x80 or pe_offset > 65536:
-            return {"present": False, "entries": []}
-        f.seek(0x80)
-        stub = f.read(pe_offset - 0x80)
-        rich_idx = stub.find(b"Rich")
-        if rich_idx == -1 or rich_idx + 8 > len(stub):
-            return {"present": False, "entries": []}
-        xor_key_bytes = stub[rich_idx + 4 : rich_idx + 8]
-        (xor_key,) = struct.unpack("<I", xor_key_bytes)
-        dans_sig = struct.pack("<I", 0x536E6144 ^ xor_key)
-        dans_idx = stub.rfind(dans_sig, 0, rich_idx)
-        if dans_idx == -1:
-            return {"present": False, "entries": []}
-        entries = []
-        pos = dans_idx + 16
-        while pos + 8 <= rich_idx:
-            d0, d1 = struct.unpack_from("<II", stub, pos)
-            comp_id = d0 ^ xor_key
-            count = d1 ^ xor_key
-            prod_id = (comp_id >> 16) & 0xFFFF
-            build_num = comp_id & 0xFFFF
-            entries.append({"prod_id": prod_id, "build_number": build_num, "count": count})
-            pos += 8
-        return {"present": True, "xor_key": hex(xor_key), "entry_count": len(entries), "entries": entries}
-
-    @staticmethod
-    def _parse_pe_tls(f, file_size: int, pe_info: Dict[str, Any], is_64: bool) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "TLSTable" not in dd:
-            return {"present": False, "callbacks": []}
-        tls_rva = int(dd["TLSTable"]["rva"], 16)
-        tls_off = BinaryFormatInspector.rva_to_offset(pe_info, tls_rva)
-        if tls_off is None:
-            return {"present": True, "callbacks": [], "error": "unmapped_tls_rva"}
-        img_base = int(pe_info.get("image_base", "0x0"), 16)
-        f.seek(tls_off)
-        raw = f.read(40 if is_64 else 24)
-        if (is_64 and len(raw) < 32) or (not is_64 and len(raw) < 16):
-            return {"present": True, "callbacks": [], "error": "truncated_tls_dir"}
-        cb_va = struct.unpack_from("<Q", raw, 24)[0] if is_64 else struct.unpack_from("<I", raw, 12)[0]
-        callbacks: List[str] = []
-        if cb_va > img_base:
-            cb_off = BinaryFormatInspector.rva_to_offset(pe_info, cb_va - img_base)
-            if cb_off is not None:
-                ptr_sz = 8 if is_64 else 4
-                fmt = "<Q" if is_64 else "<I"
-                for idx in range(64):
-                    if cb_off + idx * ptr_sz + ptr_sz > file_size:
-                        break
-                    f.seek(cb_off + idx * ptr_sz)
-                    (val,) = struct.unpack(fmt, f.read(ptr_sz))
-                    if val == 0:
-                        break
-                    callbacks.append(hex(val))
-        return {"present": True, "address_of_callbacks_va": hex(cb_va), "callback_count": len(callbacks), "callbacks": callbacks}
-
-    @staticmethod
-    def _parse_pe_load_config(f, file_size: int, pe_info: Dict[str, Any], is_64: bool) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "LoadConfigTable" not in dd:
-            return {"present": False}
-        lc_rva = int(dd["LoadConfigTable"]["rva"], 16)
-        lc_off = BinaryFormatInspector.rva_to_offset(pe_info, lc_rva)
-        if lc_off is None or lc_off + 4 > file_size:
-            return {"present": True, "error": "unmapped_load_config"}
-        f.seek(lc_off)
-        raw = f.read(min(256, file_size - lc_off))
-        if len(raw) < 4:
-            return {"present": True, "error": "truncated_load_config"}
-        (struct_size,) = struct.unpack_from("<I", raw, 0)
-        info: Dict[str, Any] = {"present": True, "size": struct_size}
-        if is_64 and len(raw) >= 96:
-            info["security_cookie_va"] = hex(struct.unpack_from("<Q", raw, 88)[0])
-            if len(raw) >= 152:
-                info["guard_cf_check_va"] = hex(struct.unpack_from("<Q", raw, 112)[0])
-                info["guard_cf_function_count"] = struct.unpack_from("<Q", raw, 136)[0]
-                info["guard_flags"] = hex(struct.unpack_from("<I", raw, 144)[0])
-        elif not is_64 and len(raw) >= 72:
-            info["security_cookie_va"] = hex(struct.unpack_from("<I", raw, 60)[0])
-            info["seh_handler_table_va"] = hex(struct.unpack_from("<I", raw, 64)[0])
-            info["seh_handler_count"] = struct.unpack_from("<I", raw, 68)[0]
-            if len(raw) >= 92:
-                info["guard_cf_check_va"] = hex(struct.unpack_from("<I", raw, 72)[0])
-                info["guard_cf_function_count"] = struct.unpack_from("<I", raw, 84)[0]
-                info["guard_flags"] = hex(struct.unpack_from("<I", raw, 88)[0])
-        return info
-
-    @staticmethod
-    def _parse_pe_security(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "CertificateTable" not in dd:
-            return {"signed": False}
-        # Note: Security directory entry uses a raw FILE OFFSET, not an RVA
-        sec_off = int(dd["CertificateTable"]["rva"], 16)
-        sec_size = int(dd["CertificateTable"]["size"])
-        if sec_off <= 0 or sec_off + 8 > file_size:
-            return {"signed": False, "error": "invalid_security_offset"}
-        f.seek(sec_off)
-        hdr = f.read(8)
-        if len(hdr) < 8:
-            return {"signed": False, "error": "truncated_win_certificate"}
-        dw_len, w_rev, w_type = struct.unpack("<IHH", hdr)
-        cert_type_name = {0x0001: "X509", 0x0002: "PKCS_SIGNED_DATA", 0x0003: "RESERVED_1", 0x0004: "TS_STACK_SIGNED"}.get(w_type, hex(w_type))
-        return {"signed": True, "file_offset": sec_off, "total_size": sec_size, "dw_length": dw_len, "revision": hex(w_rev), "certificate_type": cert_type_name}
-
-    @staticmethod
-    def _parse_pe_clr(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "CLRRuntimeHeader" not in dd:
-            return {"is_dotnet": False}
-        clr_rva = int(dd["CLRRuntimeHeader"]["rva"], 16)
-        clr_off = BinaryFormatInspector.rva_to_offset(pe_info, clr_rva)
-        if clr_off is None or clr_off + 24 > file_size:
-            return {"is_dotnet": True, "error": "unmapped_clr_header"}
-        f.seek(clr_off)
-        raw = f.read(24)
-        if len(raw) < 24:
-            return {"is_dotnet": True, "error": "truncated_clr_header"}
-        cb, maj, min_v, meta_rva, meta_sz, flags, ep_token = struct.unpack("<IHHIIII", raw)
-        return {"is_dotnet": True, "header_size": cb, "runtime_version": f"{maj}.{min_v}", "metadata_rva": hex(meta_rva), "metadata_size": meta_sz, "flags": hex(flags), "entry_point_token": hex(ep_token)}
-
-    @staticmethod
-    def _parse_pe_imports(f, file_size: int, pe_info: Dict[str, Any], is_64: bool) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "ImportTable" not in dd:
-            return {"imported_dlls_count": 0, "modules": {}}
-        import_rva = int(dd["ImportTable"]["rva"], 16)
-        import_dir_size = int(dd["ImportTable"].get("size", 0))
-        import_off = BinaryFormatInspector.rva_to_offset(pe_info, import_rva)
-        if import_off is None or import_off + 20 > file_size:
-            return {"imported_dlls_count": 0, "modules": {}}
-
-        max_import_end = min(file_size, import_off + import_dir_size) if import_dir_size > 0 else file_size
-        modules = {}
-        curr = import_off
-        step = 8 if is_64 else 4
-        mask = 0x8000000000000000 if is_64 else 0x80000000
-        fmt = "<Q" if is_64 else "<I"
-
-        while curr + 20 <= max_import_end and len(modules) < 1024:
-            f.seek(curr)
-            desc = f.read(20)
-            if len(desc) < 20:
-                break
-            ilt_rva, time_date, forwarder, name_rva, iat_rva = struct.unpack("<IIIII", desc)
-            if ilt_rva == 0 and name_rva == 0:
-                break
-            name_off = BinaryFormatInspector.rva_to_offset(pe_info, name_rva)
-            if name_off is not None and 0 <= name_off < file_size:
-                f.seek(name_off)
-                raw_name = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                mod_name = raw_name.decode("latin-1", errors="ignore")
-
-                thunk_rva = ilt_rva if ilt_rva != 0 else iat_rva
-                thunk_off = BinaryFormatInspector.rva_to_offset(pe_info, thunk_rva)
-                funcs = []
-                if thunk_off is not None and 0 <= thunk_off < file_size:
-                    t_curr = thunk_off
-                    while t_curr + step <= file_size and len(funcs) < 65536:
-                        f.seek(t_curr)
-                        t_bytes = f.read(step)
-                        if len(t_bytes) < step:
-                            break
-                        val = struct.unpack(fmt, t_bytes)[0]
-                        if val == 0:
-                            break
-                        if val & mask:
-                            funcs.append(f"Ordinal_{val & 0xFFFF}")
-                        else:
-                            ibn_off = BinaryFormatInspector.rva_to_offset(pe_info, val)
-                            if ibn_off is not None and 0 <= ibn_off + 2 < file_size:
-                                f.seek(ibn_off + 2)
-                                raw_fn = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                                funcs.append(raw_fn.decode("latin-1", errors="ignore"))
-                        t_curr += step
-                modules[mod_name] = funcs
-            curr += 20
-        return {
-            "imported_dlls_count": len(modules),
-            "modules": modules
-        }
-
-    @staticmethod
-    def _parse_pe_exports(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        dd = pe_info.get("data_directories", {})
-        if "ExportTable" not in dd:
-            return {"exported_functions_count": 0, "functions": []}
-        export_rva = int(dd["ExportTable"]["rva"], 16)
-        export_dir_size = int(dd["ExportTable"].get("size", 0))
-        export_off = BinaryFormatInspector.rva_to_offset(pe_info, export_rva)
-        if export_off is None or export_off + 40 > file_size:
-            return {"exported_functions_count": 0, "functions": []}
-
-        f.seek(export_off)
-        exp_bytes = f.read(40)
-        if len(exp_bytes) < 40:
-            return {"exported_functions_count": 0, "functions": []}
-
-        flags, time_date, major, minor, name_rva, ordinal_base, num_funcs, num_names, funcs_rva, names_rva, ordinals_rva = struct.unpack(
-            "<IIHHIIIIIII", exp_bytes
-        )
-
-        funcs_off = BinaryFormatInspector.rva_to_offset(pe_info, funcs_rva)
-        names_off = BinaryFormatInspector.rva_to_offset(pe_info, names_rva)
-        ords_off = BinaryFormatInspector.rva_to_offset(pe_info, ordinals_rva)
-
-        exported = []
-        named_indices = set()
-        if names_off and ords_off and funcs_off:
-            for idx in range(min(num_names, 65536)):
-                if names_off + (idx + 1) * 4 > file_size or ords_off + (idx + 1) * 2 > file_size:
-                    break
-                f.seek(names_off + idx * 4)
-                fn_name_rva_bytes = f.read(4)
-                f.seek(ords_off + idx * 2)
-                ord_bytes = f.read(2)
-                if len(fn_name_rva_bytes) < 4 or len(ord_bytes) < 2:
-                    break
-                (fn_name_rva,) = struct.unpack("<I", fn_name_rva_bytes)
-                (ord_val,) = struct.unpack("<H", ord_bytes)
-
-                if ord_val >= num_funcs:
-                    continue
-
-                named_indices.add(ord_val)
-
-                if funcs_off + (ord_val + 1) * 4 > file_size:
-                    continue
-                f.seek(funcs_off + ord_val * 4)
-                fn_rva_bytes = f.read(4)
-                fn_rva = struct.unpack("<I", fn_rva_bytes)[0] if len(fn_rva_bytes) == 4 else 0
-
-                is_forwarded = (export_dir_size > 0 and export_rva <= fn_rva < export_rva + export_dir_size)
-
-                fn_name_off = BinaryFormatInspector.rva_to_offset(pe_info, fn_name_rva)
-                fn_name = ""
-                if fn_name_off and 0 <= fn_name_off < file_size:
-                    f.seek(fn_name_off)
-                    raw_fn = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                    fn_name = raw_fn.decode("latin-1", errors="ignore")
-
-                exp_entry = {
-                    "name": fn_name,
-                    "ordinal": ordinal_base + ord_val,
-                    "rva": hex(fn_rva),
-                    "is_forwarded": is_forwarded
-                }
-                if is_forwarded:
-                    fwd_off = BinaryFormatInspector.rva_to_offset(pe_info, fn_rva)
-                    if fwd_off and 0 <= fwd_off < file_size:
-                        f.seek(fwd_off)
-                        raw_fwd = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                        exp_entry["forwarded_to"] = raw_fwd.decode("latin-1", errors="ignore")
-
-                exported.append(exp_entry)
-
-        # Enumerate remaining functions in EAT exported by Ordinal-only
-        if funcs_off:
-            for ord_val in range(min(num_funcs, 65536)):
-                if ord_val in named_indices:
-                    continue
-                if funcs_off + (ord_val + 1) * 4 > file_size:
-                    break
-                f.seek(funcs_off + ord_val * 4)
-                fn_rva_bytes = f.read(4)
-                if len(fn_rva_bytes) < 4:
-                    break
-                fn_rva = struct.unpack("<I", fn_rva_bytes)[0]
-                if fn_rva == 0:
-                    continue
-                is_forwarded = (export_dir_size > 0 and export_rva <= fn_rva < export_rva + export_dir_size)
-                exp_entry = {
-                    "name": None,
-                    "ordinal": ordinal_base + ord_val,
-                    "rva": hex(fn_rva),
-                    "is_forwarded": is_forwarded
-                }
-                if is_forwarded:
-                    fwd_off = BinaryFormatInspector.rva_to_offset(pe_info, fn_rva)
-                    if fwd_off and 0 <= fwd_off < file_size:
-                        f.seek(fwd_off)
-                        raw_fwd = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                        exp_entry["forwarded_to"] = raw_fwd.decode("latin-1", errors="ignore")
-                exported.append(exp_entry)
-
-        return {
-            "exported_functions_count": num_funcs,
-            "functions": exported
-        }
-
-    @staticmethod
-    def _parse_pe_delay_imports(f, file_size: int, pe_info: Dict[str, Any], is_64: bool) -> Dict[str, Any]:
-        """Parses Microsoft Delay-Load Import Directory (DelayImportDescriptor)."""
-        dd = pe_info.get("data_directories", {})
-        if "DelayImportDescriptor" not in dd:
-            return {"imported_dlls_count": 0, "modules": {}}
-        delay_rva = int(dd["DelayImportDescriptor"]["rva"], 16)
-        delay_dir_size = int(dd["DelayImportDescriptor"].get("size", 0))
-        delay_off = BinaryFormatInspector.rva_to_offset(pe_info, delay_rva)
-        if delay_off is None or delay_off + 32 > file_size:
-            return {"imported_dlls_count": 0, "modules": {}}
-
-        max_delay_end = min(file_size, delay_off + delay_dir_size) if delay_dir_size > 0 else file_size
-        modules = {}
-        curr = delay_off
-        step = 8 if is_64 else 4
-        mask = 0x8000000000000000 if is_64 else 0x80000000
-        fmt = "<Q" if is_64 else "<I"
-
-        raw_base = pe_info.get("image_base", 0)
-        image_base = int(raw_base, 16) if isinstance(raw_base, str) else int(raw_base or 0)
-
-        while curr + 32 <= max_delay_end and len(modules) < 1024:
-            f.seek(curr)
-            desc = f.read(32)
-            if len(desc) < 32:
-                break
-            attrs, name_addr, hmod_addr, iat_addr, int_addr, bound_iat_addr, unload_iat_addr, timestamp = struct.unpack(
-                "<IIIIIIII", desc
-            )
-            if name_addr == 0:
-                break
-
-            # PE spec (ImgDelayDescr): bit 0 of attrs (dlattrRva = 1) indicates RVA mode.
-            # If bit 0 is 0 (legacy MSVC), descriptor fields and thunks are absolute VAs.
-            is_rva = bool(attrs & 1)
-
-            def _to_rva(addr_val: int, is_rva: bool = is_rva) -> int:
-                if is_rva or addr_val == 0:
-                    return addr_val
-                if image_base > 0 and addr_val >= image_base:
-                    return addr_val - image_base
-                return addr_val
-
-            name_rva = _to_rva(name_addr)
-            name_off = BinaryFormatInspector.rva_to_offset(pe_info, name_rva)
-            if name_off is not None and 0 <= name_off < file_size:
-                f.seek(name_off)
-                raw_name = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                mod_name = raw_name.decode("latin-1", errors="ignore")
-
-                thunk_addr = int_addr if int_addr != 0 else iat_addr
-                thunk_rva = _to_rva(thunk_addr)
-                thunk_off = BinaryFormatInspector.rva_to_offset(pe_info, thunk_rva)
-                funcs = []
-                if thunk_off is not None and 0 <= thunk_off < file_size:
-                    t_curr = thunk_off
-                    while t_curr + step <= file_size and len(funcs) < 65536:
-                        f.seek(t_curr)
-                        t_bytes = f.read(step)
-                        if len(t_bytes) < step:
-                            break
-                        val = struct.unpack(fmt, t_bytes)[0]
-                        if val == 0:
-                            break
-                        if val & mask:
-                            funcs.append(f"Ordinal_{val & 0xFFFF}")
-                        else:
-                            ibn_rva = _to_rva(val)
-                            ibn_off = BinaryFormatInspector.rva_to_offset(pe_info, ibn_rva)
-                            if ibn_off is not None and 0 <= ibn_off + 2 < file_size:
-                                f.seek(ibn_off + 2)
-                                raw_fn = BinaryFormatInspector._read_cstring_at_cursor(f, file_size)
-                                funcs.append(raw_fn.decode("latin-1", errors="ignore"))
-                        t_curr += step
-                modules[mod_name] = funcs
-            curr += 32
-        return {
-            "imported_dlls_count": len(modules),
-            "modules": modules
-        }
-
-    @staticmethod
-    def _parse_pe_debug(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        """Parses Microsoft PE Debug Directory (IMAGE_DEBUG_DIRECTORY) and CodeView PDB references."""
-        dd = pe_info.get("data_directories", {})
-        if "Debug" not in dd:
-            return {"has_debug_directory": False, "entries_count": 0, "pdb_path": None, "pdb_guid": None, "pdb_age": None, "types": []}
-        debug_rva = int(dd["Debug"]["rva"], 16)
-        debug_size = int(dd["Debug"].get("size", 0))
-        debug_off = BinaryFormatInspector.rva_to_offset(pe_info, debug_rva)
-        if debug_off is None or debug_off >= file_size or debug_size < 28:
-            return {"has_debug_directory": False, "entries_count": 0, "pdb_path": None, "pdb_guid": None, "pdb_age": None, "types": []}
-
-        DEBUG_TYPES = {
-            0: "UNKNOWN", 1: "COFF", 2: "CODEVIEW", 3: "FPO", 4: "MISC",
-            5: "EXCEPTION", 6: "FIXUP", 7: "OMAP_TO_SRC", 8: "OMAP_FROM_SRC",
-            9: "BORLAND", 11: "CLSID", 12: "VC_FEATURE", 13: "POGO",
-            14: "ILTCG", 15: "MPX", 16: "REPRO", 20: "EX_DLLCHARACTERISTICS"
-        }
-
-        num_entries = min(debug_size // 28, 64)
-        types_found = []
-        pdb_path = None
-        pdb_guid = None
-        pdb_age = None
-
-        for idx in range(num_entries):
-            entry_off = debug_off + idx * 28
-            if entry_off + 28 > file_size:
-                break
-            f.seek(entry_off)
-            entry_bytes = f.read(28)
-            if len(entry_bytes) < 28:
-                break
-            _, _, _, _, d_type, size_data, addr_raw, ptr_raw = struct.unpack("<IIHHIIII", entry_bytes)
-            type_name = DEBUG_TYPES.get(d_type, f"TYPE_{d_type}")
-            types_found.append(type_name)
-
-            if d_type == 2 and size_data >= 24:
-                cv_off = ptr_raw if (0 < ptr_raw < file_size) else BinaryFormatInspector.rva_to_offset(pe_info, addr_raw)
-                if cv_off and cv_off + 24 <= file_size:
-                    f.seek(cv_off)
-                    cv_head = f.read(min(size_data, 1024))
-                    if cv_head.startswith(b"RSDS") and len(cv_head) >= 24:
-                        guid_bytes = cv_head[4:20]
-                        d1, d2, d3 = struct.unpack("<IHH", guid_bytes[:8])
-                        d4 = guid_bytes[8:16]
-                        pdb_guid = f"{{{d1:08X}-{d2:04X}-{d3:04X}-{d4[:2].hex().upper()}-{d4[2:].hex().upper()}}}"
-                        (pdb_age,) = struct.unpack("<I", cv_head[20:24])
-                        raw_path = cv_head[24:].split(b"\x00")[0]
-                        pdb_path = raw_path.decode("utf-8", errors="ignore")
-
-        return {
-            "has_debug_directory": True,
-            "entries_count": len(types_found),
-            "pdb_path": pdb_path,
-            "pdb_guid": pdb_guid,
-            "pdb_age": pdb_age,
-            "types": types_found
-        }
-
-    @staticmethod
-    def _read_cstring_at_cursor(f, file_size: int, max_len: int = 256) -> bytearray:
-        """Reads a NUL-terminated string (max `max_len` bytes) at the current file position."""
-        pos = f.tell()
-        if pos >= file_size:
-            return bytearray()
-        data = f.read(min(max_len, file_size - pos))
-        nul = data.find(b"\x00")
-        return bytearray(data if nul < 0 else data[:nul])
-
-    @staticmethod
-    def _parse_pe_relocations(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        """Parses Microsoft PE Base Relocation Table (IMAGE_BASE_RELOCATION)."""
-        dd = pe_info.get("data_directories", {})
-        if "BaseRelocationTable" not in dd:
-            return {"has_relocations": False, "blocks_count": 0, "total_relocations": 0, "types": {}}
-        reloc_rva = int(dd["BaseRelocationTable"]["rva"], 16)
-        reloc_size = int(dd["BaseRelocationTable"].get("size", 0))
-        reloc_off = BinaryFormatInspector.rva_to_offset(pe_info, reloc_rva)
-        if reloc_off is None or reloc_off >= file_size or reloc_size < 8:
-            return {"has_relocations": False, "blocks_count": 0, "total_relocations": 0, "types": {}}
-
-        TYPE_NAMES = {0: "ABSOLUTE", 1: "HIGH", 2: "LOW", 3: "HIGHLOW", 4: "HIGHADJ", 10: "DIR64"}
-        curr_off = reloc_off
-        end_off = min(file_size, reloc_off + reloc_size)
-        blocks = 0
-        total_relocs = 0
-        type_counts: Dict[str, int] = {}
-
-        while curr_off + 8 <= end_off and blocks < 4096:
-            f.seek(curr_off)
-            hdr = f.read(8)
-            if len(hdr) < 8:
-                break
-            page_rva, block_size = struct.unpack("<II", hdr)
-            if block_size < 8 or curr_off + block_size > end_off:
-                break
-            num_entries = (block_size - 8) // 2
-            entries_bytes = f.read(num_entries * 2)
-            usable = min(num_entries, len(entries_bytes) // 2)
-            if usable:
-                import numpy as _np
-                rel_types = _np.frombuffer(entries_bytes, dtype="<u2", count=usable) >> 12
-                for rel_type, cnt in zip(*_np.unique(rel_types, return_counts=True)):
-                    rel_type, cnt = int(rel_type), int(cnt)
-                    tname = TYPE_NAMES.get(rel_type, f"TYPE_{rel_type}")
-                    type_counts[tname] = type_counts.get(tname, 0) + cnt
-                    if rel_type != 0:
-                        total_relocs += cnt
-            blocks += 1
-            curr_off += block_size
-
-        return {
-            "has_relocations": total_relocs > 0,
-            "blocks_count": blocks,
-            "total_relocations": total_relocs,
-            "types": type_counts
-        }
-
-    @staticmethod
-    def _parse_pe_resources(f, file_size: int, pe_info: Dict[str, Any]) -> Dict[str, Any]:
-        """Parses Microsoft PE Resource Directory (IMAGE_RESOURCE_DIRECTORY) root types."""
-        dd = pe_info.get("data_directories", {})
-        if "ResourceTable" not in dd:
-            return {"has_resources": False, "resource_types_count": 0, "resource_types": []}
-        res_rva = int(dd["ResourceTable"]["rva"], 16)
-        res_size = int(dd["ResourceTable"].get("size", 0))
-        res_off = BinaryFormatInspector.rva_to_offset(pe_info, res_rva)
-        if res_off is None or res_off >= file_size or res_size < 16:
-            return {"has_resources": False, "resource_types_count": 0, "resource_types": []}
-
-        RT_NAMES = {
-            1: "CURSOR", 2: "BITMAP", 3: "ICON", 4: "MENU", 5: "DIALOG", 6: "STRING",
-            7: "FONTDIR", 8: "FONT", 9: "ACCELERATOR", 10: "RCDATA", 11: "MESSAGETABLE",
-            12: "GROUP_CURSOR", 14: "GROUP_ICON", 16: "VERSION", 24: "MANIFEST"
-        }
-
-        f.seek(res_off)
-        root_hdr = f.read(16)
-        if len(root_hdr) < 16:
-            return {"has_resources": False, "resource_types_count": 0, "resource_types": []}
-
-        _, _, _, _, num_named, num_ids = struct.unpack("<IIHHHH", root_hdr)
-        total_types = min(num_named + num_ids, 256)
-        resource_types: List[str] = []
-
-        for idx in range(total_types):
-            entry_off = res_off + 16 + idx * 8
-            if entry_off + 8 > file_size:
-                break
-            f.seek(entry_off)
-            entry_bytes = f.read(8)
-            if len(entry_bytes) < 8:
-                break
-            name_or_id, _ = struct.unpack("<II", entry_bytes)
-            is_string = bool(name_or_id & 0x80000000)
-            if is_string:
-                name_offset = res_off + (name_or_id & 0x7FFFFFFF)
-                if name_offset + 2 <= file_size:
-                    f.seek(name_offset)
-                    s_len_bytes = f.read(2)
-                    if len(s_len_bytes) == 2:
-                        (s_len,) = struct.unpack("<H", s_len_bytes)
-                        str_bytes = f.read(min(s_len * 2, 128))
-                        type_str = str_bytes.decode("utf-16le", errors="ignore")
-                        if type_str:
-                            resource_types.append(type_str)
-            else:
-                type_id = name_or_id & 0xFFFF
-                resource_types.append(RT_NAMES.get(type_id, f"RT_{type_id}"))
-
-        return {
-            "has_resources": len(resource_types) > 0,
-            "resource_types_count": len(resource_types),
-            "resource_types": resource_types
-        }
-
-    @staticmethod
-    def _parse_pe_version_info(file_path: str) -> Dict[str, Any]:
-        """Extracts official Windows VS_VERSION_INFO / StringFileInfo metadata."""
-        info: Dict[str, Any] = {
-            "file_version": None,
-            "product_version": None,
-            "company_name": None,
-            "product_name": None,
-            "file_description": None,
-            "original_filename": None,
-            "legal_copyright": None,
-        }
-        if os.name == "nt":
-            try:
-                import ctypes
-                from ctypes import wintypes
-                version_dll = getattr(ctypes.windll, "version", None)
-                if version_dll:
-                    GetFileVersionInfoSizeW = version_dll.GetFileVersionInfoSizeW
-                    GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
-                    GetFileVersionInfoSizeW.restype = wintypes.DWORD
-
-                    dummy = wintypes.DWORD(0)
-                    size = GetFileVersionInfoSizeW(file_path, ctypes.byref(dummy))
-                    if size > 0:
-                        buf = ctypes.create_string_buffer(size)
-                        GetFileVersionInfoW = version_dll.GetFileVersionInfoW
-                        GetFileVersionInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
-                        GetFileVersionInfoW.restype = wintypes.BOOL
-                        if GetFileVersionInfoW(file_path, 0, size, buf):
-                            VerQueryValueW = version_dll.VerQueryValueW
-                            VerQueryValueW.argtypes = [wintypes.LPCVOID, wintypes.LPCWSTR, ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.UINT)]
-                            VerQueryValueW.restype = wintypes.BOOL
-
-                            p_trans = wintypes.LPVOID()
-                            u_trans_len = wintypes.UINT()
-                            trans_pairs = [("0409", "04b0"), ("0409", "04e4"), ("0000", "04b0")]
-                            if VerQueryValueW(buf, r"\VarFileInfo\Translation", ctypes.byref(p_trans), ctypes.byref(u_trans_len)):
-                                if u_trans_len.value >= 4:
-                                    trans_bytes = ctypes.string_at(p_trans.value, u_trans_len.value)
-                                    for i in range(0, len(trans_bytes), 4):
-                                        if i + 4 <= len(trans_bytes):
-                                            lang, cp = struct.unpack("<HH", trans_bytes[i:i+4])
-                                            trans_pairs.insert(0, (f"{lang:04x}", f"{cp:04x}"))
-
-                            keys = {
-                                "FileVersion": "file_version",
-                                "ProductVersion": "product_version",
-                                "CompanyName": "company_name",
-                                "ProductName": "product_name",
-                                "FileDescription": "file_description",
-                                "OriginalFilename": "original_filename",
-                                "LegalCopyright": "legal_copyright",
-                            }
-                            for lang, cp in trans_pairs:
-                                for k, field in keys.items():
-                                    if info[field]:
-                                        continue
-                                    sub_block = f"\\StringFileInfo\\{lang}{cp}\\{k}"
-                                    p_val = wintypes.LPVOID()
-                                    u_len = wintypes.UINT()
-                                    if VerQueryValueW(buf, sub_block, ctypes.byref(p_val), ctypes.byref(u_len)) and u_len.value > 0:
-                                        val_str = ctypes.wstring_at(p_val.value)
-                                        if val_str:
-                                            info[field] = val_str
-            except Exception:
-                pass
-
-        # Pure-Python fallback scan for VS_VERSION_INFO StringFileInfo strings (works cross-platform and without version.dll)
-        if any(v is None for v in info.values()) and os.path.exists(file_path):
-            try:
-                with open(file_path, "rb") as f:
-                    content = f.read(min(os.path.getsize(file_path), 33554432))
-                sig = "VS_VERSION_INFO".encode("utf-16le")
-                pos = content.find(sig)
-                if pos != -1:
-                    keys_map = {
-                        "FileVersion": "file_version",
-                        "ProductVersion": "product_version",
-                        "CompanyName": "company_name",
-                        "ProductName": "product_name",
-                        "FileDescription": "file_description",
-                        "OriginalFilename": "original_filename",
-                        "LegalCopyright": "legal_copyright",
-                    }
-                    for k, field in keys_map.items():
-                        if info[field]:
-                            continue
-                        ksig = (k + "\x00").encode("utf-16le")
-                        kpos = content.find(ksig, pos)
-                        if kpos != -1 and kpos >= 6:
-                            wLength, wValueLength, wType = struct.unpack_from("<HHH", content, kpos - 6)
-                            val_start = kpos + len(ksig)
-                            offset = val_start - (kpos - 6)
-                            if offset % 4 != 0:
-                                val_start += (4 - (offset % 4))
-                            if val_start + wValueLength * 2 <= len(content):
-                                val_bytes = content[val_start : val_start + wValueLength * 2]
-                                val_str = val_bytes.decode("utf-16le", errors="ignore").rstrip("\x00").strip()
-                                if val_str:
-                                    info[field] = val_str
-            except Exception:
-                pass
-
-        return info
-
-    @staticmethod
-    def _parse_elf(file_path: str) -> Dict[str, Any]:
-        with open(file_path, "rb") as f:
-            ident = f.read(16)
-            is_64 = ident[4] == 2
-            endian = "<" if ident[5] == 1 else ">"
-
-            f.seek(16)
-            hdr_bytes = f.read(48 if is_64 else 36)
-            e_type, e_machine = struct.unpack(endian + "HH", hdr_bytes[:4])
-
-            machine_str = {
-                3: "i386",
-                62: "x86-64",
-                40: "ARM",
-                183: "AArch64",
-                243: "RISC-V"
-            }.get(e_machine, f"Machine_{e_machine}")
-
-            return {
-                "format": "ELF",
-                "is_64_bit": is_64,
-                "machine": machine_str,
-                "sha256": BinaryFormatInspector.compute_sha256(file_path)
-            }
 
 
 class ContinuousDeobfuscator:
@@ -1196,6 +70,35 @@ class ContinuousDeobfuscator:
         "R12D/R12", "R13D/R13", "R14D/R14", "R15D/R15"
     ]
 
+    # After xor/sub/cmp of a register with itself the flag state is fully
+    # known: ZF=1, SF=0, CF=0, OF=0, PF=1 (zero has even parity). Every
+    # conditional jump is therefore decided, not just JE/JNE -- crafted
+    # ground truth (audit area 4) showed 11/22 known predicates missed:
+    # cmp-self sources, jae/jb/jg/jle/js/jns/jo/jp outcomes, and a flag-safe
+    # push between the zeroing instruction and the jump.
+    # mnemonic -> always taken?
+    JCC_AFTER_SELF_ZERO = {
+        "jo": False, "jno": True,
+        "jb": False, "jnae": False, "jc": False,
+        "jae": True, "jnb": True, "jnc": True,
+        "je": True, "jz": True, "jne": False, "jnz": False,
+        "jbe": True, "jna": True, "ja": False, "jnbe": False,
+        "js": False, "jns": True, "jp": True, "jpe": True,
+        "jnp": False, "jpo": False,
+        "jl": False, "jnge": False, "jge": True, "jnl": True,
+        "jle": True, "jng": True, "jg": False, "jnle": False,
+    }
+    # Condition-code low nibble (0x70-0x7F / 0x0F 0x80-0x8F) -> always taken?
+    JCC_CC_AFTER_SELF_ZERO = [
+        False, True, False, True, True, False, True, False,
+        False, True, True, False, False, True, True, False,
+    ]
+    FLAG_SAFE_MNEMONICS = (
+        "mov", "movzx", "movsx", "movsxd", "lea", "nop", "xchg",
+        "push", "pop", "pushfq", "popfq", "pushfd", "popfd",
+        "endbr64", "endbr32",
+    )
+
     @staticmethod
     def is_register_zeroing(
         b0: int,
@@ -1205,9 +108,11 @@ class ContinuousDeobfuscator:
         """
         Strictly verifies if an instruction zeroes a register (full_reg == full_rm with Mod=11).
         Correctly accounts for x86-64 REX.R and REX.B extension bits so 'xor r8, rax' (49 31 C0)
-        is NEVER falsely classified as register zeroing.
+        is NEVER falsely classified as register zeroing. CMP reg,reg (0x39/0x3B)
+        does not zero the register but fixes the identical known flag state,
+        so it is accepted as an opaque-predicate source with a CMP desc.
         """
-        if b0 in (0x31, 0x33, 0x29, 0x2B):
+        if b0 in (0x31, 0x33, 0x29, 0x2B, 0x39, 0x3B):
             mod = (b1 >> 6) & 3
             reg = (b1 >> 3) & 7
             rm = b1 & 7
@@ -1221,10 +126,117 @@ class ContinuousDeobfuscator:
                 full_rm = rm
 
             if mod == 3 and full_reg == full_rm:
-                op = "XOR" if b0 in (0x31, 0x33) else "SUB"
+                op = "XOR" if b0 in (0x31, 0x33) else "CMP" if b0 in (0x39, 0x3B) else "SUB"
                 reg_name = ContinuousDeobfuscator.X86_REGS_32_64[full_reg]
                 return True, f"{op} {reg_name}, {reg_name}"
         return False, None
+
+
+    _REG_CANON = {}
+    for _base, _names in {
+        "rax": ("rax", "eax", "ax", "al", "ah"), "rbx": ("rbx", "ebx", "bx", "bl", "bh"),
+        "rcx": ("rcx", "ecx", "cx", "cl", "ch"), "rdx": ("rdx", "edx", "dx", "dl", "dh"),
+        "rsi": ("rsi", "esi", "si", "sil"), "rdi": ("rdi", "edi", "di", "dil"),
+        "rbp": ("rbp", "ebp", "bp", "bpl"), "rsp": ("rsp", "esp", "sp", "spl"),
+    }.items():
+        for _n in _names:
+            _REG_CANON[_n] = _base
+    for _i in range(8, 16):
+        for _suf in ("", "d", "w", "b"):
+            _REG_CANON[f"r{_i}{_suf}"] = f"r{_i}"
+
+    @staticmethod
+    def _algebraic_parity_predicates(instructions) -> List[Dict[str, Any]]:
+        """x*x + x is always even: test bit0 + cmovne/jne is decided.
+
+        Measured false negative 2026-12-21: gcc compiled
+        ``(x*x+x)%2==0`` to imul/add/test al,1/cmovne and the zeroing-only
+        detector reported 0. Origin tracking through mov copies (register
+        and stack slot) proves both operands are the same value; without
+        that proof nothing is reported.
+        """
+        canon = ContinuousDeobfuscator._REG_CANON
+        def reg(op):
+            return canon.get(op.strip())
+        origins: Dict[str, str] = {}
+        mem_origins: Dict[str, str] = {}
+        squared: Dict[str, str] = {}
+        even: Dict[str, int] = {}
+        # Mutating a register mints a fresh origin token (reg@address):
+        # falling back to register identity would equate x+1 with x and
+        # report x*x+(x+1) as always even.
+        findings = []
+        for idx, insn in enumerate(instructions):
+            m = insn.mnemonic.lower()
+            ops = [op.strip().lower() for op in insn.op_str.lower().split(",")]
+            if m in ("ret", "call") or m.startswith("j"):
+                origins.clear(); squared.clear(); even.clear()
+                continue
+            if m == "mov" and len(ops) == 2:
+                dst, src = reg(ops[0]), reg(ops[1])
+                if dst and src:
+                    origins[dst] = origins.get(src, src)
+                    squared.pop(dst, None); even.pop(dst, None)
+                elif dst and ops[1].startswith(("dword ptr", "qword ptr", "[")):
+                    origins[dst] = mem_origins.get(ops[1], ops[1])
+                    squared.pop(dst, None); even.pop(dst, None)
+                elif src and ops[0].startswith(("dword ptr", "qword ptr", "[")):
+                    mem_origins[ops[0]] = origins.get(src, src)
+                continue
+            if m == "imul" and len(ops) == 2:
+                dst, src = reg(ops[0]), reg(ops[1])
+                if dst and src and origins.get(dst, dst) == origins.get(src, src):
+                    squared[dst] = origins.get(dst, dst)
+                    even.pop(dst, None)
+                elif dst:
+                    squared.pop(dst, None); even.pop(dst, None)
+                    origins[dst] = f"{dst}@{insn.address}"
+                continue
+            if m == "add" and len(ops) == 2:
+                dst, src = reg(ops[0]), reg(ops[1])
+                if dst and src and dst in squared and \
+                        origins.get(src, src) == squared[dst]:
+                    even[dst] = insn.address
+                elif dst:
+                    squared.pop(dst, None); even.pop(dst, None)
+                    origins[dst] = f"{dst}@{insn.address}"
+                continue
+            if m in ("test", "and") and len(ops) == 2 and ops[1] == "1":
+                dst = reg(ops[0])
+                if dst and dst in even:
+                    for nxt in instructions[idx + 1:idx + 4]:
+                        nm = nxt.mnemonic.lower()
+                        if nm in ("cmovne", "jne", "jnz", "cmove", "je", "jz"):
+                            taken = nm in ("cmove", "je", "jz")
+                            findings.append({
+                                "type": "OPAQUE_PREDICATE_ALWAYS_TRUE" if taken
+                                        else "OPAQUE_PREDICATE_ALWAYS_FALSE",
+                                "offset": even[dst],
+                                "length": (nxt.address + nxt.size) - even[dst],
+                                "zeroing_instruction": "x*x + x (always even)",
+                                "jump_type": f"{nm.upper()} after test bit0 of x*x+x",
+                                "description": (
+                                    "x*x+x is even for every integer x, so bit0 is "
+                                    f"always 0 and {nm.upper()} is "
+                                    f"{'ALWAYS' if taken else 'NEVER'} taken; "
+                                    "the other branch is dead code."),
+                                "target_rel_offset": nxt.op_str,
+                                "suggested_simplification": (
+                                    "Keep the even branch; the odd branch is dead"),
+                                "evidence": "origin-tracked imul/add/test sequence",
+                            })
+                            break
+                        if nm not in ContinuousDeobfuscator.FLAG_SAFE_MNEMONICS \
+                                and nm != "mov":
+                            break
+                continue
+            # Any other write to a tracked register invalidates it.
+            if ops:
+                dst = reg(ops[0])
+                if dst and m not in ("cmp", "test", "push"):
+                    squared.pop(dst, None); even.pop(dst, None)
+                    origins[dst] = f"{dst}@{insn.address}"
+        return findings
 
     @staticmethod
     def analyze_opaque_predicates(
@@ -1272,38 +284,177 @@ class ContinuousDeobfuscator:
 
                     is_zero = False
                     desc = None
-                    if m in ("xor", "sub") and len(ops) == 2 and ops[0] == ops[1] and ops[0]:
+                    # xor/sub zero the register; cmp reg,reg leaves the
+                    # register but sets the identical known flag state.
+                    if m in ("xor", "sub", "cmp") and len(ops) == 2 and ops[0] == ops[1] and ops[0]:
                         is_zero = True
                         desc = f"{m.upper()} {ops[0].upper()}, {ops[1].upper()}"
 
                     if is_zero:
-                        # Look ahead through flag-safe instructions (mov, movzx, movsx, movsxd, lea, nop)
+                        # Look ahead through flag-safe instructions only;
+                        # anything else (inc, cmp imm, ...) rewrites flags
+                        # and the predicate is no longer known.
                         for next_idx in range(idx + 1, min(idx + 4, len(instructions))):
                             next_insn = instructions[next_idx]
                             prev = instructions[next_idx-1]
                             if next_insn.address != prev.address + prev.size:
                                 break
                             next_m = next_insn.mnemonic.lower()
-                            if next_m in ("jz", "je", "jnz", "jne"):
+                            if next_m in ContinuousDeobfuscator.JCC_AFTER_SELF_ZERO:
+                                always = ContinuousDeobfuscator.JCC_AFTER_SELF_ZERO[next_m]
                                 total_len = (next_insn.address + next_insn.size) - insn.address
-                                taken = next_m in ("jz", "je")
                                 findings.append({
-                                    "type": "OPAQUE_PREDICATE_ALWAYS_" + str(taken).upper(),
-                                    "offset": insn.address, "length": total_len,
-                                    "zeroing_instruction": desc, "jump_type": next_m.upper(),
+                                    "type": ("OPAQUE_PREDICATE_ALWAYS_TRUE" if always
+                                             else "OPAQUE_PREDICATE_ALWAYS_FALSE"),
+                                    "offset": insn.address,
+                                    "length": total_len,
+                                    "zeroing_instruction": desc,
+                                    "jump_type": f"{next_m.upper()} (flags fixed by {desc}: ZF=1 SF=0 CF=0 OF=0 PF=1)",
+                                    "description": (
+                                        f"{desc} guarantees ZF=1, SF=0, CF=0, OF=0, PF=1. "
+                                        f"{next_m.upper()} is {'ALWAYS' if always else 'NEVER'} taken. "
+                                        f"{'Fallthrough branch' if always else 'Jump target'} is dead code."
+                                    ),
                                     "scope": "local_sequence",
                                     "target_rel_offset": next_insn.op_str,
+                                    "suggested_simplification": (
+                                        f"JMP to target ({next_insn.op_str}) or NOP fallthrough"
+                                        if always else f"Replace {next_m.upper()} with NOPs"
+                                    ),
+
                                 })
                                 break
-                            elif next_m in ("mov", "movzx", "movsx", "movsxd", "lea", "nop"):
+                            elif next_m in ContinuousDeobfuscator.FLAG_SAFE_MNEMONICS:
                                 continue
                             else:
                                 break
-                findings.extend(parity_branches(instructions))
-                return sorted(findings, key=lambda row: row["offset"])
-            except (ValueError, IndexError) as exc:
-                raise ValueError("Instruction decoding failed") from exc
-        raise RuntimeError("Capstone required for instruction-boundary analysis")
+                findings.extend(
+                    ContinuousDeobfuscator._algebraic_parity_predicates(instructions))
+                findings.extend(_patterns().parity_branches(instructions))
+                # The local parity detector and the upstream one report the
+                # same predicate with different start offsets (test/and vs
+                # sequence start); dedupe by overlapping range + type,
+                # keeping the widest span, so one branch counts once.
+                deduped: List[Dict[str, Any]] = []
+                for f in findings:
+                    start, end = f["offset"], f["offset"] + f.get("length", 0)
+                    for i, kept in enumerate(deduped):
+                        k_start = kept["offset"]
+                        k_end = k_start + kept.get("length", 0)
+                        if kept["type"] == f["type"] and start < k_end and k_start < end:
+                            if end - start > k_end - k_start:
+                                deduped[i] = f
+                            break
+                    else:
+                        deduped.append(f)
+                deduped.sort(key=lambda f: f["offset"])
+                return deduped
+            except Exception:
+                pass
+
+        # Fallback linear scanner
+        i = 0
+        n = len(code_bytes)
+        while i < n - 3:
+            rex_prefix: Optional[int] = None
+            insn_start = i
+            if 0x40 <= code_bytes[i] <= 0x4F and i + 2 < n:
+                rex_prefix = code_bytes[i]
+                op_idx = i + 1
+            else:
+                op_idx = i
+
+            if op_idx + 1 >= n:
+                break
+
+            prefix_len = 1 if rex_prefix is not None else 0
+            b0 = code_bytes[op_idx]
+            b1 = code_bytes[op_idx + 1]
+            is_arith = b0 in (0x31, 0x33, 0x29, 0x2B, 0x39, 0x3B)
+            insn_len = prefix_len + 2
+
+            is_zero, desc = ContinuousDeobfuscator.is_register_zeroing(
+                b0, b1, rex_prefix=rex_prefix
+            )
+            if is_zero:
+                # Lookahead through flag-preserving instructions (NOP, MOV)
+                cur_pos = op_idx + 2
+                lookahead_steps = 0
+                found_jcc = False
+                while cur_pos < n and lookahead_steps < 3:
+                    b_cur = code_bytes[cur_pos]
+                    if b_cur == 0x90:  # NOP
+                        cur_pos += 1
+                        lookahead_steps += 1
+                        continue
+                    elif 0xB8 <= b_cur <= 0xBF and cur_pos + 5 <= n:  # MOV reg32, imm32
+                        cur_pos += 5
+                        lookahead_steps += 1
+                        continue
+                    elif b_cur in (0x89, 0x8B) and cur_pos + 2 <= n:  # MOV reg, reg (Mod=11)
+                        if (code_bytes[cur_pos + 1] >> 6) == 3:
+                            cur_pos += 2
+                            lookahead_steps += 1
+                            continue
+                        break
+                    elif 0x50 <= b_cur <= 0x5F:  # PUSH/POP reg: flag-safe
+                        cur_pos += 1
+                        lookahead_steps += 1
+                        continue
+                    elif 0x70 <= b_cur <= 0x7F and cur_pos + 1 < n:  # Jcc rel8
+                        always = ContinuousDeobfuscator.JCC_CC_AFTER_SELF_ZERO[b_cur & 0x0F]
+                        offset = struct.unpack("b", bytes([code_bytes[cur_pos + 1]]))[0]
+                        total_len = (cur_pos + 2) - insn_start
+                        findings.append({
+                            "type": ("OPAQUE_PREDICATE_ALWAYS_TRUE" if always
+                                     else "OPAQUE_PREDICATE_ALWAYS_FALSE"),
+                            "offset": insn_start,
+                            "length": total_len,
+                            "zeroing_instruction": desc,
+                            "jump_type": f"Jcc rel8 cc=0x{b_cur & 0x0F:X} (flags fixed by {desc})",
+                            "description": f"{desc} guarantees ZF=1, SF=0, CF=0, OF=0, PF=1. Jump is {'ALWAYS' if always else 'NEVER'} taken.",
+                            "target_rel_offset": offset,
+                            "suggested_simplification": (
+                                f"JMP to target offset (+{offset}) or NOP fallthrough"
+                                if always else "Replace Jcc with 2x NOP (0x90)"),
+                        })
+                        i = cur_pos + 2
+                        found_jcc = True
+                        break
+                    elif b_cur == 0x0F and cur_pos + 5 < n and 0x80 <= code_bytes[cur_pos + 1] <= 0x8F:
+                        always = ContinuousDeobfuscator.JCC_CC_AFTER_SELF_ZERO[code_bytes[cur_pos + 1] & 0x0F]
+                        rel32 = struct.unpack("<i", code_bytes[cur_pos + 2:cur_pos + 6])[0]
+                        total_len = (cur_pos + 6) - insn_start
+                        findings.append({
+                            "type": ("OPAQUE_PREDICATE_ALWAYS_TRUE" if always
+                                     else "OPAQUE_PREDICATE_ALWAYS_FALSE"),
+                            "offset": insn_start,
+                            "length": total_len,
+                            "zeroing_instruction": desc,
+                            "jump_type": f"Jcc rel32 cc=0x{code_bytes[cur_pos + 1] & 0x0F:X} (flags fixed by {desc})",
+                            "description": f"{desc} guarantees ZF=1, SF=0, CF=0, OF=0, PF=1. Jump is {'ALWAYS' if always else 'NEVER'} taken.",
+                            "target_rel_offset": rel32,
+                            "suggested_simplification": (
+                                f"JMP to target offset (+{rel32}) or NOP fallthrough"
+                                if always else "Replace Jcc with 6x NOP (0x90)"),
+                        })
+                        i = cur_pos + 6
+                        found_jcc = True
+                        break
+                    else:
+                        break
+
+                if found_jcc:
+                    continue
+
+            # Advance by instruction length if valid arithmetic instruction was inspected, avoiding misaligned rescan
+            if is_arith:
+                i = insn_start + insn_len
+            else:
+                i += 1
+
+        return findings
+
 
     @staticmethod
     def detect_control_flow_flattening(
@@ -1567,7 +718,7 @@ class ContinuousDeobfuscator:
     ) -> Dict[str, Any]:
         predicates = ContinuousDeobfuscator.analyze_opaque_predicates(code_bytes, is_64bit=is_64bit)
         cff_analysis = ContinuousDeobfuscator.detect_control_flow_flattening(code_bytes, is_64bit=is_64bit)
-        details, coverage = summarize_predicates(predicates)
+        details, coverage = _patterns().summarize_predicates(predicates)
         states = cff_analysis["detected_state_states"]
         if len(states) > 32:
             cff_analysis["states_omitted"] = len(states) - 32
@@ -1707,9 +858,33 @@ class ContinuousDeobfuscator:
             raise ValueError(f"Length must be positive, got {length}")
 
         pe_info = inspection if inspection is not None else BinaryFormatInspector.inspect(file_path)
+        if pe_info.get("format") in ("PYTHON_SOURCE", "SCRIPT"):
+            # Disassembling source text as x86 (offset 0, status ok) was
+            # the triage behaviour for every .py file and for the bash
+            # /usr/bin/git wrapper. Machine-code deobfuscation does not
+            # apply; declare it instead of fabricating a clean scan.
+            return {
+                "status": "skipped",
+                "reason": f"not_machine_code:{pe_info.get('format')}",
+                "source_file": file_path,
+                "total_bytes_analyzed": 0,
+                "opaque_predicates_detected": 0,
+                "dead_instruction_bytes": 0,
+                "predicates": [],
+                "control_flow_flattening": {
+                    "has_control_flow_flattening": False,
+                    "dispatcher_comparisons_count": 0,
+                    "state_transitions_count": 0,
+                    "dispatcher_cadence_regularity": 0.0,
+                    "detected_state_states": [],
+                    "unflattening_strategy": "Not applicable: source/script target, no machine code analyzed.",
+                },
+                "complexity_reduction_percentage": 0.0,
+            }
         is_64bit = True
         if pe_info.get("format") == "PE" and pe_info.get("pe_type") == "PE32 (32-bit)":
             is_64bit = False
+
 
         file_sz = os.path.getsize(file_path)
         if pe_info.get("format") == "PE" and pe_info.get("machine", "").startswith(("ARM", "Unknown")):
@@ -1724,7 +899,20 @@ class ContinuousDeobfuscator:
             return dict(status="ok", analysis_coverage="none", reason="no_executable_section",
                         analysis_file_offset=None, analysis_window_size=0, total_bytes_analyzed=0,
                         opaque_predicates_detected=None, predicates=[], control_flow_flattening={})
-        actual_offset, window = executable_window(pe_info, file_sz, offset, length)
+        if offset is None and pe_info.get("format") == "ELF":
+            # Upstream executable_window is PE-only and returns 0 for ELF,
+            # which analyzed the ELF header instead of .text (measured:
+            # opaque predicate 1 -> 0 on the bench target).
+            exec_secs = [sec for sec in pe_info.get("sections", [])
+                         if sec.get("is_executable") and sec.get("size", 0) > 0]
+            exec_secs.sort(key=lambda sec: 0 if sec.get("name") == ".text" else 1)
+            if exec_secs:
+                actual_offset = int(exec_secs[0].get("offset", 0))
+                window = min(length, int(exec_secs[0]["size"]), 65536)
+            else:
+                actual_offset, window = 0, min(length, 65536)
+        else:
+            actual_offset, window = _patterns().executable_window(pe_info, file_sz, offset, length)
         if actual_offset < 0 or actual_offset >= file_sz:
             raise ValueError(f"Offset 0x{actual_offset:X} out of range [0, 0x{file_sz:X})")
 
@@ -1763,6 +951,24 @@ class SemanticFunctionMatcher:
     Computes continuous 16-D behavioral vector embeddings of assembly routines
     across architectures (x86-64 & ARM64), including operational transition bigrams.
     """
+
+    # LCS-Dice gate threshold, calibrated on labeled ground truth
+    # (bench/match-corpus/, gcc 13.3; expanded 2026-12-19 to 47 functions
+    # x -O0/-O1/-O2/-Os/stripped = 235 slices, 27,495 pairs): cross-opt
+    # true pairs Dice median 0.506 (340 dice-applicable), -O0<->-O2 true
+    # median 0.393 / max 0.741 with 0/47 whole-matcher matches, while
+    # false pairs reach Dice 1.0 (near-duplicate skeletons, e.g.
+    # max_array vs min_array 0.969) and 239/27,025 false pairs pass the
+    # whole matcher. The distributions overlap entirely: at 0.72 the
+    # dice gate alone admits 58/340 cross-opt true (17%) and 161/21,770
+    # false (0.74%); every lower threshold trades recall for wholesale
+    # false admission and no measured feature (filtered-mnemonic Dice
+    # AUC 0.876, immediate Jaccard 0.756, bigram Dice 0.816) separates
+    # them. Threshold kept at 0.72 on that evidence. Declared limitation:
+    # the gate discriminates variants at comparable optimization levels;
+    # it does not establish -O0<->-O2 equivalence, and same-skeleton
+    # distinct functions can still match.
+    SEQUENCE_DICE_THRESHOLD = 0.72
 
     @staticmethod
     def decode_instructions_x86(b: bytes, is_64bit: Optional[bool] = None) -> List[str]:
@@ -1824,6 +1030,16 @@ class SemanticFunctionMatcher:
         n = len(b)
         while idx < n:
             b0 = b[idx]
+            # Legacy prefixes (REP/REPNZ/operand-size/address-size), e.g. ENDBR64 = F3 0F 1E FA.
+            # Without skipping them every CET-compiled function (GCC -fcf-protection)
+            # was misdecoded as invalid bytes in the no-Capstone fallback.
+            while b0 in (0xF2, 0xF3, 0x66, 0x67):
+                idx += 1
+                if idx >= n:
+                    break
+                b0 = b[idx]
+            if idx >= n:
+                break
             if 0x40 <= b0 <= 0x4F:
                 idx += 1
                 if idx >= n:
@@ -1887,6 +1103,19 @@ class SemanticFunctionMatcher:
                     break
                 insns.append("mov")
                 idx += 3
+            elif b0 == 0x0F and idx + 2 < n and b[idx+1] in (0x1E, 0x1F):  # ENDBR64/32, multi-byte NOP
+                insns.append("alu" if b[idx+1] == 0x1E else "nop")
+                idx += 3
+            elif b0 == 0x0F and idx + 2 < n and b[idx+1] in range(0x90, 0xA0):  # SETcc r/m8
+                insns.append("alu")
+                idx += 3
+            elif b0 == 0x0F and idx + 2 < n and b[idx+1] in (0xB6, 0xB7, 0xBE, 0xBF):  # MOVZX/MOVSX
+                mod = (b[idx+2] >> 6) & 3
+                len_insn = 3 if mod == 3 else (4 if mod == 1 else 7)
+                if idx + len_insn > n:
+                    break
+                insns.append("mov")
+                idx += len_insn
             else:
                 insns.append("invalid")
                 idx += 1
@@ -2050,6 +1279,81 @@ class SemanticFunctionMatcher:
         return PcodeFunctionMatcher.match(pcode1, pcode2)
 
     @staticmethod
+    def _mnemonic_list(raw: bytes) -> Optional[List[str]]:
+        """Capstone mnemonic sequence, or None when not fully decodable."""
+        if not HAS_CAPSTONE or not raw:
+            return None
+        has_x86_sig = b"\xc3" in raw or b"\x55\x48\x89\xe5" in raw or b"\x48\x83\xec" in raw
+        arm_words = [
+            struct.unpack_from("<I", raw, i)[0]
+            for i in range(0, len(raw) - (len(raw) % 4), 4)
+        ] if len(raw) % 4 == 0 else []
+        has_arm64_sig = any(
+            w == 0xD65F03C0 or (w & 0xFC000000) in (0x94000000, 0x14000000)
+            for w in arm_words
+        )
+        if len(raw) % 4 == 0 and has_arm64_sig and not has_x86_sig:
+            md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+        else:
+            md = Cs(CS_ARCH_X86, CS_MODE_64)
+        insns = list(md.disasm(raw, 0))
+        if not insns or sum(len(i.bytes) for i in insns) < len(raw):
+            return None
+        return [i.mnemonic.lower() for i in insns]
+
+    @staticmethod
+    def _mnemonic_sequence_dice(raw1: bytes, raw2: bytes) -> Optional[float]:
+        """LCS Dice over mnemonic *sequences* (order-sensitive).
+
+        Ground truth (audit area 4, gcc -O2): checksum h=h*33+c vs its
+        h=h*31+c variant scores histogram 0.993 / mnemonic-cosine 0.840 /
+        sequence-Dice 0.774, while checksum vs a plain sum-of-bytes loop
+        (different algorithm, same loop skeleton) scores HIGHER on both
+        order-blind measures (0.998 / 0.922) but only 0.690 sequence-Dice.
+        Order is the discriminator the multisets cannot see. Applied only
+        to functions with >= 12 instructions on both sides: small true
+        pairs (two compilations of x+1, 7 vs 5 insns, Dice 0.667) would
+        otherwise be rejected.
+        """
+        m1 = SemanticFunctionMatcher._mnemonic_list(raw1)
+        m2 = SemanticFunctionMatcher._mnemonic_list(raw2)
+        if not m1 or not m2 or min(len(m1), len(m2)) < 12:
+            return None
+        # LCS via two-row DP; sequences here are function-sized.
+        prev_row = [0] * (len(m2) + 1)
+        for x in m1:
+            row = [0]
+            for j, y in enumerate(m2):
+                row.append(prev_row[j] + 1 if x == y else max(prev_row[j + 1], row[j]))
+            prev_row = row
+        return 2.0 * prev_row[-1] / (len(m1) + len(m2))
+
+    @staticmethod
+    def _mnemonic_multiset_cosine(raw1: bytes, raw2: bytes) -> Optional[float]:
+        """Cosine over raw Capstone mnemonic multisets, or None when either side
+        cannot be fully decoded (no gate is applied then).
+
+        The 16-D category histogram alone cannot distinguish small functions:
+        ground truth (bench target.c) compute_checksum vs classify_score scores
+        0.9892 histogram cosine despite being unrelated functions, while their
+        mnemonic cosine is 0.698. True pairs measured on the same ground truth
+        (x86/ARM64 add, two compilations of x+1) score >= 0.744.
+        """
+        m1 = SemanticFunctionMatcher._mnemonic_list(raw1)
+        m2 = SemanticFunctionMatcher._mnemonic_list(raw2)
+        if not m1 or not m2:
+            return None
+        counts1: Dict[str, int] = {}
+        counts2: Dict[str, int] = {}
+        for m in m1:
+            counts1[m] = counts1.get(m, 0) + 1
+        for m in m2:
+            counts2[m] = counts2.get(m, 0) + 1
+        dot = sum(counts1[k] * counts2[k] for k in counts1.keys() & counts2.keys())
+        norm = (sum(v * v for v in counts1.values()) * sum(v * v for v in counts2.values())) ** 0.5
+        return dot / norm if norm > 0 else None
+
+    @staticmethod
     def match_functions(hex1: str, hex2: str) -> Dict[str, Any]:
         raw1 = bytes.fromhex(hex1.replace(" ", "").replace("\n", ""))
         raw2 = bytes.fromhex(hex2.replace(" ", "").replace("\n", ""))
@@ -2088,8 +1392,26 @@ class SemanticFunctionMatcher:
         has_branch_2 = bool(v2[1] > 0.01)
         is_branch_topology_divergent = (has_branch_1 != has_branch_2)
         is_length_divergent = (len_ratio < 0.60 and min(len1, len2) >= 4)
+        # Histogram similarity is necessary but not sufficient evidence of
+        # semantic equivalence for small functions (see _mnemonic_multiset_cosine).
+        mnemonic_cosine = SemanticFunctionMatcher._mnemonic_multiset_cosine(raw1, raw2)
+        is_mnemonic_divergent = (
+            mnemonic_cosine is not None and mnemonic_cosine < 0.72 and raw1 != raw2
+        )
+        sequence_dice = SemanticFunctionMatcher._mnemonic_sequence_dice(raw1, raw2)
+        is_sequence_divergent = (
+            sequence_dice is not None
+            and sequence_dice < SemanticFunctionMatcher.SEQUENCE_DICE_THRESHOLD
+            and raw1 != raw2
+        )
 
-        is_match = (similarity >= 0.90) and (not is_branch_topology_divergent) and (not is_length_divergent)
+        is_match = (
+            (similarity >= 0.90)
+            and (not is_branch_topology_divergent)
+            and (not is_length_divergent)
+            and (not is_mnemonic_divergent)
+            and (not is_sequence_divergent)
+        )
 
         if is_branch_topology_divergent:
             similarity = min(similarity, 0.72)
@@ -2098,6 +1420,21 @@ class SemanticFunctionMatcher:
         elif is_length_divergent:
             interpretation = f"Functions diverge significantly in instruction scale (length ratio {round(len_ratio, 2)} < 0.60); semantic equivalence rejected."
             confidence = "LOW / DIVERGENT_SCALE"
+        elif is_sequence_divergent and similarity >= 0.90 and not is_mnemonic_divergent:
+            interpretation = (
+                "Operational-mix and mnemonic-multiset similarity are high but mnemonic "
+                f"sequence order diverges (LCS Dice {round(sequence_dice, 4)} < "
+                f"{SemanticFunctionMatcher.SEQUENCE_DICE_THRESHOLD}); "
+                "same loop skeleton is not semantic equivalence, match rejected."
+            )
+            confidence = "LOW / DIVERGENT_SEQUENCE"
+        elif is_mnemonic_divergent and similarity >= 0.90:
+            interpretation = (
+                "Operational-mix histograms are similar but raw mnemonic multisets diverge "
+                f"(mnemonic cosine {round(mnemonic_cosine, 4)} < 0.72); histogram similarity "
+                "alone does not establish semantic equivalence, match rejected."
+            )
+            confidence = "LOW / DIVERGENT_MNEMONICS"
         elif is_match:
             confidence = "HIGH" if similarity >= 0.94 else "MODERATE"
         elif similarity >= 0.80:
@@ -2107,6 +1444,12 @@ class SemanticFunctionMatcher:
 
         return {
             "cosine_similarity": round(similarity, 4),
+            "mnemonic_cosine_similarity": (
+                round(mnemonic_cosine, 4) if mnemonic_cosine is not None else None
+            ),
+            "mnemonic_sequence_dice": (
+                round(sequence_dice, 4) if sequence_dice is not None else None
+            ),
             "is_semantic_match": is_match,
             "confidence": confidence,
             "granularity_type": "OPERATIONAL_MIX_HISTOGRAM",
@@ -2577,7 +1920,8 @@ class HybridBinaryDissector:
                 data = f.read()
 
         n = len(data)
-        overall_entropy = round(BinaryFormatInspector.compute_shannon_entropy(data[:min(n, 524288)]), 4)
+        entropy_sample_bytes = min(n, 524288)
+        overall_entropy = round(BinaryFormatInspector.compute_shannon_entropy(data[:entropy_sample_bytes]), 4)
 
         if BinaryFormatInspector._is_python_source(norm_path):
             py_info = BinaryFormatInspector._parse_python(norm_path)
@@ -2651,7 +1995,13 @@ class HybridBinaryDissector:
                     })
             start = idx + 4
 
-        # 2. GGUF: Must be exactly b"GGUF" followed by uint32 version 2 or 3
+        # 2. GGUF: magic + version + tensor_count/metadata_kv_count (u64 each,
+        # 24-byte header). Magic+version alone (8 bytes, or counts that cannot
+        # fit in the remaining file) is only a LOW candidate: cycle-4 ground
+        # truth showed a bare b"GGUF"+version and counts of 10**12 both
+        # reported HIGH. Each metadata KV needs >=13 bytes (u64 key len +
+        # >=1 key byte + u32 type) and each tensor info >=24 bytes, so the
+        # declared counts must fit the bytes actually present.
         start = 0
         while len(findings) < 500:
             idx = data.find(b"GGUF", start)
@@ -2659,13 +2009,60 @@ class HybridBinaryDissector:
                 break
             if idx + 8 <= n:
                 version = struct.unpack("<I", data[idx+4:idx+8])[0]
+                plausible = False
+                tensor_count = metadata_count = None
+                if idx + 24 <= n:
+                    tensor_count, metadata_count = struct.unpack("<QQ", data[idx+8:idx+24])
+                    remaining = n - (idx + 24)
+                    plausible = (
+                        tensor_count <= 1_000_000 and metadata_count <= 1_000_000
+                        and metadata_count * 13 + tensor_count * 24 <= remaining
+                    )
                 if version in (2, 3):
+                    if plausible:
+                        findings.append({
+                            "type": f"GGUF v{version} Quantized Model",
+                            "file_offset": hex(idx),
+                            "identifier": f"GGUF_v{version}",
+                            "confidence": "HIGH",
+                            "tensor_count": tensor_count,
+                            "metadata_kv_count": metadata_count,
+                            "details": (
+                                f"GGUF magic, version {version}, and header counts "
+                                f"(tensors={tensor_count}, metadata_kv={metadata_count}) "
+                                "that fit the remaining file bytes. Metadata/tensor-info "
+                                "payloads are not fully parsed by this scan."
+                            )
+                        })
+                    else:
+                        findings.append({
+                            "type": f"GGUF v{version} Candidate (Unverified)",
+                            "file_offset": hex(idx),
+                            "identifier": f"GGUF_v{version}_RAW",
+                            "confidence": "LOW",
+                            "details": (
+                                "GGUF magic/version present but the 24-byte header is "
+                                "truncated or its tensor/metadata counts cannot fit "
+                                "the remaining file bytes."
+                            )
+                        })
+                elif plausible:
+                    # Unsupported version but a structurally plausible
+                    # header: surface as a LOW candidate so deep
+                    # validation can declare unsupported_version instead
+                    # of the container vanishing from every report.
+                    # Implausible counts stay silent (bare-magic noise).
                     findings.append({
-                        "type": f"GGUF v{version} Quantized Model",
+                        "type": f"GGUF v{version} Candidate (Unverified)",
                         "file_offset": hex(idx),
-                        "identifier": f"GGUF_v{version}",
-                        "confidence": "HIGH",
-                        "details": f"Verified GGUF magic and valid version {version} uint32."
+                        "identifier": f"GGUF_v{version}_RAW",
+                        "confidence": "LOW",
+                        "tensor_count": tensor_count,
+                        "metadata_kv_count": metadata_count,
+                        "details": (
+                            f"GGUF magic with unsupported version {version} "
+                            "and header counts that fit the remaining file bytes."
+                        )
                     })
             start = idx + 4
 
@@ -2732,30 +2129,84 @@ class HybridBinaryDissector:
             except Exception:
                 pass
 
-        # 5. Safetensors Model: 8-byte length followed by JSON header starting with {"
+        # 5. Safetensors: 8-byte header length + JSON header + tensor data.
+        # Cycle-4 ground truth: the old substring check reported HIGH for
+        # invalid JSON, for tensor offsets far beyond EOF, and for a
+        # metadata-only header with no tensors, and missed a valid header
+        # when a later b'{"__metadata__' string existed (the search preferred
+        # that later occurrence). Now every b'{"' candidate is tried in file
+        # order and must fully validate: header JSON parses inside the file,
+        # >=1 tensor, known dtype, shape/offset byte-size agreement, and
+        # data_offsets inside the bytes following the header.
+        _ST_DTYPE_SIZES = {
+            "F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4,
+            "I16": 2, "I8": 1, "U64": 8, "U32": 4, "U16": 2, "U8": 1,
+            "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+        }
         start = 0
         while len(findings) < 500:
-            idx = data.find(b'{"__metadata__', start)
-            if idx == -1:
-                idx = data.find(b'{"', start)
+            idx = data.find(b'{"', start)
             if idx == -1:
                 break
-            if idx >= 8:
-                hdr_len = struct.unpack("<Q", data[idx-8:idx])[0]
-                if 10 < hdr_len < 100_000_000 and idx + min(hdr_len, 50) <= n:
-                    try:
-                        sample = data[idx:idx + min(int(hdr_len), 200)].decode("utf-8", errors="ignore")
-                        if "dtype" in sample or "shape" in sample or "__metadata__" in sample:
-                            findings.append({
-                                "type": "Safetensors Model Header",
-                                "file_offset": hex(idx - 8),
-                                "identifier": "Safetensors",
-                                "confidence": "HIGH",
-                                "details": "Verified 8-byte prefix commitment with JSON tensor declarations."
-                            })
-                    except Exception:
-                        pass
-            start = idx + 4
+            start = idx + 2
+            if idx < 8:
+                continue
+            hdr_len = struct.unpack("<Q", data[idx-8:idx])[0]
+            if not (10 < hdr_len <= 100_000_000) or idx + hdr_len > n:
+                continue
+            try:
+                header = json.loads(data[idx:idx + hdr_len].decode("utf-8"))
+            except Exception:
+                continue
+            if not isinstance(header, dict):
+                continue
+            tensors = {k: v for k, v in header.items() if k != "__metadata__"}
+            metadata = header.get("__metadata__", {})
+            if not tensors or not isinstance(metadata, dict) or not all(
+                isinstance(v, str) for v in metadata.values()
+            ):
+                continue
+            data_len = n - (idx + hdr_len)
+            valid = True
+            for spec in tensors.values():
+                if not isinstance(spec, dict):
+                    valid = False
+                    break
+                dtype = spec.get("dtype")
+                shape = spec.get("shape")
+                offsets = spec.get("data_offsets")
+                if dtype not in _ST_DTYPE_SIZES or not isinstance(shape, list) or not all(
+                    isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
+                ) or not (isinstance(offsets, list) and len(offsets) == 2 and all(
+                    isinstance(o, int) and not isinstance(o, bool) for o in offsets
+                )):
+                    valid = False
+                    break
+                numel = 1
+                for d in shape:
+                    numel *= d
+                if not (0 <= offsets[0] <= offsets[1] <= data_len) or (
+                    offsets[1] - offsets[0] != numel * _ST_DTYPE_SIZES[dtype]
+                ):
+                    valid = False
+                    break
+            if valid:
+                findings.append({
+                    "type": "Safetensors Model Header",
+                    "file_offset": hex(idx - 8),
+                    "identifier": "Safetensors",
+                    "confidence": "HIGH",
+                    "tensors_count": len(tensors),
+                    "tensor_names": sorted(tensors)[:16],
+                    "header_bytes": hdr_len,
+                    "details": (
+                        f"Validated safetensors header: {len(tensors)} tensor(s), "
+                        "dtype/shape/data_offsets all consistent and inside the file."
+                    )
+                })
+                # Skip past this model's header so nested b'{"' inside it
+                # cannot double-report; tensor data is still scanned.
+                start = idx + hdr_len
 
         # 6. Windows DirectML / WinML / ONNX Runtime / TensorRT Native AI Bridges
         for sig_bytes, sig_type, sig_id in HybridBinaryDissector.WINDOWS_AI_SIGNATURES:
@@ -2765,23 +2216,51 @@ class HybridBinaryDissector:
                     "type": sig_type,
                     "file_offset": hex(idx),
                     "identifier": sig_id,
-                    "confidence": "HIGH",
-                    "details": f"Verified Windows native neural runtime binding '{sig_bytes.decode('ascii', errors='ignore')}'."
+                    "confidence": "MEDIUM",
+                    "occurrences": data.count(sig_bytes),
+                    "details": (
+                        f"String marker '{sig_bytes.decode('ascii', errors='ignore')}' present. "
+                        "A string alone does not prove an import-table binding or runtime use."
+                    )
                 })
 
         from python_intelligence import FrozenPythonDetector
         frozen_info = FrozenPythonDetector.scan_bytes(data, file_path=file_path)
-        return {
+        result = {
             "file_path": file_path,
-            "is_hybrid_binary": len(findings) > 0,
+            # LOW candidates (unverified markers) do not make a binary hybrid.
+            "is_hybrid_binary": any(f.get("confidence") != "LOW" for f in findings),
             "frozen_python_detected": frozen_info["is_frozen_python"],
             "frozen_python_toolchains": frozen_info["detected_toolchains"],
             "python_markers": frozen_info["markers"],
             "embedded_logic_assets_count": len(findings),
             "overall_shannon_entropy": overall_entropy,
-            "distribution": distribution(data),
+            "entropy_sample_bytes": entropy_sample_bytes,
+            "entropy_sample_truncated": entropy_sample_bytes < n,
+            "distribution": _patterns().distribution(data),
+
             "findings": findings
         }
+        # Embedded-data audit at the shared scan path: XOR strings,
+        # S-boxes, entropy regions, calibration containers/checksums
+        # (measured gaps 2026-12-21; scan-hybrid previously reported
+        # zero assets on a binary embedding calibration maps).
+        try:
+            from embedded_data_audit import audit_embedded_data
+            result["embedded_data"] = audit_embedded_data(data)
+        except Exception as exc:
+            result["embedded_data"] = {"error": str(exc), "findings_count": 0}
+        # GGUF deep validation at the single shared scan path, so CLI
+        # scan-hybrid, triage embedded_ai_scan, MCP scan_hybrid and the
+        # sensory hybrid count all see the same verdict: defective
+        # containers downgraded to LOW with declared defect codes,
+        # valid containers unchanged (IQ/TQ warnings preserved).
+        # Header-only sanity accepted 22/23 defective fixtures as HIGH
+        # (30-fixture corpus, 2026-12-19); deep validation is 23/23.
+        if any(str(f.get("identifier", "")).startswith("GGUF") for f in findings):
+            from gguf_deep_validation import apply_gguf_deep_validation
+            apply_gguf_deep_validation(result, data=data)
+        return result
 
 
 class SensoryCortex:
@@ -2802,20 +2281,44 @@ class SensoryCortex:
 
     @staticmethod
     def _extract_code_sample(file_path: Optional[str], code_hex: Optional[str], info: Optional[Dict[str, Any]] = None) -> bytes:
+        return SensoryCortex._extract_code_sample_with_source(file_path, code_hex, info)[0]
+
+    @staticmethod
+    def _extract_code_sample_with_source(file_path: Optional[str], code_hex: Optional[str], info: Optional[Dict[str, Any]] = None):
+        """Returns (sample, source). Cycle-4 ground truth: for ELF targets
+        the old code read the first 1024 bytes (the ELF header) as the code
+        sample, so temporal/taste/proprioception measured header bytes and
+        taste reported valid_code=False with embedding_norm=0.0 while the
+        sense still claimed 0.97. ELF now samples its executable section
+        (preferring .text), like PE."""
         if code_hex:
-            return bytes.fromhex(code_hex.replace(" ", "").replace("\n", ""))
+            return bytes.fromhex(code_hex.replace(" ", "").replace("\n", "")), "code_hex"
         if file_path and os.path.exists(file_path):
             info = info if info is not None else BinaryFormatInspector.inspect(file_path)
             with open(file_path, "rb") as f:
                 if info.get("format") == "PE":
-                    try:
-                        start, count = executable_window(info, os.fstat(f.fileno()).st_size, None, 4096)
-                    except ValueError:
-                        return b""
-                    f.seek(start)
-                    return f.read(count)
-                return f.read(1024)
-        return bytes.fromhex("55 48 89 e5 48 31 c0 74 05 b8 55 00 00 00 5d c3")
+                    for sec in info.get("sections", []):
+                        if sec.get("is_executable") and sec["raw_size"] > 0:
+                            f.seek(sec["raw_offset"])
+                            sample = f.read(min(sec["raw_size"], 4096))
+                            if sample:
+                                return sample, f"pe_section:{sec.get('name', '')}"
+                    f.seek(0)
+                    return f.read(1024), "file_prefix_no_executable_section"
+                if info.get("format") == "ELF":
+                    exec_secs = [sec for sec in info.get("sections", [])
+                                 if sec.get("is_executable") and sec.get("size", 0) > 0]
+                    exec_secs.sort(key=lambda sec: 0 if sec.get("name") == ".text" else 1)
+                    for sec in exec_secs:
+                        f.seek(sec["offset"])
+                        sample = f.read(min(sec["size"], 4096))
+                        if sample:
+                            return sample, f"elf_section:{sec.get('name', '')}"
+                    f.seek(0)
+                    return f.read(1024), "file_prefix_no_executable_section"
+                return f.read(1024), "file_prefix_unknown_format"
+        return bytes.fromhex("55 48 89 e5 48 31 c0 74 05 b8 55 00 00 00 5d c3"), "synthetic_default"
+
 
     @classmethod
     def evaluate_all_senses(
@@ -2849,7 +2352,17 @@ class SensoryCortex:
         if pe_info is None and file_path and not is_safetensors:
             pe_info = BinaryFormatInspector.inspect(file_path)
         is_python = bool(pe_info and pe_info.get("format") == "PYTHON_SOURCE")
-        code_sample = cls._extract_code_sample(file_path if (not is_safetensors and not is_python) else None, code_hex, pe_info) if not is_python else b""
+        if is_python:
+            code_sample, code_sample_source = b"", "python_ast"
+        elif is_safetensors:
+            code_sample, code_sample_source = b"", "safetensors_tensors"
+        else:
+            code_sample, code_sample_source = cls._extract_code_sample_with_source(file_path, code_hex, pe_info)
+        input_kind = (
+            "code_hex" if code_hex else
+            "file" if file_path else
+            "synthetic_default"
+        )
 
         senses_output: Dict[str, Dict[str, Any]] = {}
 
@@ -2931,7 +2444,7 @@ class SensoryCortex:
             include_deobfuscation and (code_hex or pe_code or raw_probe)) else {}
         hybrid_count = 0 if include_hybrid_scan else None
         entropy_val = BinaryFormatInspector.compute_shannon_entropy(code_sample)
-        profile = distribution(code_sample)
+        profile = _patterns().distribution(code_sample)
         if include_hybrid_scan and file_path:
             hyb = hybrid_report if hybrid_report is not None else HybridBinaryDissector.scan_for_embedded_logic(file_path)
             hybrid_count = hyb["embedded_logic_assets_count"]
@@ -2965,7 +2478,9 @@ class SensoryCortex:
                 }
             }
         else:
-            vec = SemanticFunctionMatcher.vectorize_function(code_sample[:128].hex())
+            # 128-byte slice can end mid-function and exceed the vectorizer
+            # invalid-ratio gate on real .text (cycle-4 ELF ground truth).
+            vec = SemanticFunctionMatcher.vectorize_function(code_sample[:1024].hex())
             is_valid_code = float(np.linalg.norm(vec)) > 0.0
             rex_diff_test, _ = ContinuousDeobfuscator.is_register_zeroing(0x31, 0xC0, rex_prefix=0x49)
             senses_output["discriminative_taste"] = {
@@ -2992,6 +2507,24 @@ class SensoryCortex:
 
         # 7. Spatial Sense
         spatial_telemetry: Dict[str, Any] = {"coordinate_slicing_enabled": True}
+        if pe_info and pe_info.get("format") == "ELF":
+            try:
+                entry_vaddr = int(pe_info.get("entry_point", "0x0"), 16)
+            except (TypeError, ValueError):
+                entry_vaddr = 0
+            entry_offset = None
+            roundtrip_vaddr = None
+            for sec in pe_info.get("sections", []):
+                sec_addr = int(sec.get("address", "0x0"), 16)
+                if sec_addr and sec_addr <= entry_vaddr < sec_addr + sec.get("size", 0):
+                    entry_offset = sec["offset"] + (entry_vaddr - sec_addr)
+                    roundtrip_vaddr = sec_addr + (entry_offset - sec["offset"])
+                    break
+            spatial_telemetry.update({
+                "entry_point_vaddr": hex(entry_vaddr),
+                "entry_point_file_offset": hex(entry_offset) if entry_offset is not None else None,
+                "vaddr_offset_roundtrip_exact": (roundtrip_vaddr == entry_vaddr) if roundtrip_vaddr is not None else False,
+            })
         if pe_info and pe_info.get("format") == "PE":
             ep_rva = int(pe_info.get("entry_point_rva", "0x0"), 16)
             ep_off = BinaryFormatInspector.rva_to_offset(pe_info, ep_rva) if ep_rva else None
@@ -3053,18 +2586,60 @@ class SensoryCortex:
             }
         }
 
+        # Measured-vs-claimed accounting (cycle 4): every sense reports
+        # present=True with a static efficiency score even for a garbage
+        # file or the synthetic default sample. `measured` records whether
+        # the sense's telemetry was actually derived from this input;
+        # active_touch is a static capability list, never a measurement.
+        real_sample = code_sample_source not in ("synthetic_default",) and bool(code_sample)
+        vision_t = senses_output["analytical_vision"]["telemetry"]
+        taste_t = senses_output["discriminative_taste"]["telemetry"]
+        spatial_t = senses_output["spatial_sense"]["telemetry"]
+        vestibular_t = senses_output["vestibular_balance"]["telemetry"]
+        measured_map = {
+            "analytical_vision": bool(is_safetensors or is_python or (pe_info and pe_info.get("format") in ("PE", "ELF"))),
+            "temporal_hearing": bool(is_safetensors or is_python or senses_output["temporal_hearing"]["telemetry"].get("decoded_instruction_steps")),
+            "active_touch": False,
+            "exploratory_smell": bool(file_path and include_hybrid_scan) or real_sample,
+            "discriminative_taste": bool(is_python or taste_t.get("sample_classified_as_valid_code")),
+            "deep_proprioception": real_sample,
+            "spatial_sense": bool(spatial_t.get("rva_offset_roundtrip_exact") or spatial_t.get("vaddr_offset_roundtrip_exact")),
+            "vestibular_balance": "calculated_pe_checksum" in vestibular_t,
+            "metaphorical_pain": real_sample,
+            "sense_of_rhythm": real_sample and len(code_sample) > 8,
+        }
+        if input_kind == "synthetic_default":
+            measured_map = {k: False for k in measured_map}
+        for key, sense in senses_output.items():
+            sense["measured"] = measured_map.get(key, False)
+        measured_count = sum(1 for v in measured_map.values() if v)
+        claimed_touch_ops = senses_output["active_touch"]["telemetry"]["supported_read_only_operations"]
+
         scores = [s["efficiency_score"] for s in senses_output.values()]
         return {
             "engine": "Bintra Sensory Cortex v1.0.0",
             "platform_target": "Windows 10 / 11 / Server (PE32/PE32+ & Safetensors)",
+            "input_kind": input_kind,
+            "code_sample_source": code_sample_source,
+            "code_sample_bytes": len(code_sample),
             "active_senses_count": len(senses_output),
+            "measured_senses_count": measured_count,
+            "capability_counts": {
+                "registry_senses": len(cls.SENSE_REGISTRY),
+                "senses_reported": len(senses_output),
+                "senses_measured_on_input": measured_count,
+                "active_touch_claimed_operations": len(claimed_touch_ops),
+                "active_touch_measured_on_input": 0,
+            },
             "overall_sensory_efficiency": round(float(np.mean(scores)), 4),
             "score_semantics": (
                 "efficiency_score/overall_sensory_efficiency are STATIC capability-presence "
                 "indicators (fixed per sense), NOT measured accuracy. Read each sense's "
                 "'telemetry' for the real computed values. When no --file/--hex input is "
                 "supplied, a FIXED synthetic code sample is analyzed, so senses still "
-                "report activity without a real target."
+                "report activity without a real target. 'measured' per sense and "
+                "'measured_senses_count' state how many senses derived telemetry "
+                "from this input (active_touch is a static claim, never measured)."
             ),
             "senses": senses_output,
         }

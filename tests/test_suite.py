@@ -1395,17 +1395,32 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
         self.assertIn("driver_list", CommandCatalog.CATALOG)
         self.assertIn("pnp_devices_problem", CommandCatalog.CATALOG)
 
+        # The Windows catalog itself is unchanged on every platform.
+        self.assertEqual(CommandCatalog.CATALOG["os_ver"].binary_name, "cmd.exe")
+        self.assertEqual(CommandCatalog.CATALOG["os_ver"].output_schema, "windows.ver.v1")
+
         spec = CommandCatalog.get_spec("os_ver")
         self.assertIsNotNone(spec)
-        self.assertEqual(spec.binary_name, "cmd.exe")
-        self.assertEqual(spec.output_schema, "windows.ver.v1")
+        if sys.platform.startswith("linux"):
+            # get_spec dispatches to the Linux catalog: uname, honestly
+            # schema-labelled, never a Windows binary in disguise.
+            self.assertEqual(spec.binary_name, "uname")
+            self.assertEqual(spec.output_schema, "linux.uname.v1")
+            self.assertEqual(spec.platform, "linux")
+        else:
+            self.assertEqual(spec.binary_name, "cmd.exe")
+            self.assertEqual(spec.output_schema, "windows.ver.v1")
 
         # Non-existent command returns None
         self.assertIsNone(CommandCatalog.get_spec("non_existent_cmd_12345"))
 
         # List commands
         cmds = CommandCatalog.list_available_commands(current_build=19045)
-        self.assertGreaterEqual(len(cmds), 10)
+        if sys.platform.startswith("linux"):
+            self.assertGreaterEqual(len(cmds), 8)
+            self.assertTrue(all(c["platform"] == "linux" for c in cmds))
+        else:
+            self.assertGreaterEqual(len(cmds), 10)
         os_ver_entry = next((c for c in cmds if c["command_id"] == "os_ver"), None)
         self.assertIsNotNone(os_ver_entry)
         self.assertTrue(os_ver_entry["supported"])
@@ -2022,13 +2037,16 @@ class TestRigorousEngineEvaluation(unittest.TestCase):
             # Stream entry: Stream 15 (MiscInfo), size 24, RVA 999999 (far beyond file size)
             stream_entry = struct.pack("<III", 15, 24, 999999)
             tf.write(hdr)
+            tf.write(b"\0" * 8)  # pad header to stream directory RVA 32
             tf.write(stream_entry)
 
         try:
             res = MiniDumpParser.parse_minidump(dmp_path)
-            self.assertEqual(res["status"], "success")
-            # The out of bounds stream was skipped defensively
-            self.assertIsNone(res["misc_info"])
+            # Cycle 4: a dump whose only stream points past EOF is an
+            # error with the rejected stream declared, not a success.
+            self.assertEqual(res["status"], "error")
+            self.assertTrue(res.get("streams_rejected"))
+            self.assertIsNone(res.get("misc_info"))
         finally:
             if os.path.exists(dmp_path):
                 os.remove(dmp_path)

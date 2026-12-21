@@ -299,6 +299,10 @@ class NativeDeviceInspector:
         Extracts device descriptions, hardware IDs, service bindings,
         status flags, and CM_PROB_* error codes.
         """
+        if sys.platform.startswith("linux"):
+            return cls._enumerate_devices_linux(
+                filter_problems_only=filter_problems_only,
+                class_filter=class_filter, max_devices=max_devices)
         setupapi, cfgmgr32 = cls._get_setupapi_library()
         if not setupapi or not cfgmgr32:
             return []
@@ -433,6 +437,157 @@ class NativeDeviceInspector:
             setupapi.SetupDiDestroyDeviceInfoList(dev_info)
         return devices
 
+    _linux_inaccessible_count = 0
+
+    _PCI_CLASS_NAMES = {
+        0x00: "Unclassified", 0x01: "MassStorage", 0x02: "Net",
+        0x03: "Display", 0x04: "Media", 0x05: "Memory", 0x06: "System",
+        0x07: "Communication", 0x08: "SystemPeripheral", 0x09: "Input",
+        0x0C: "SerialBus", 0x0D: "Wireless", 0xFF: "Unassigned",
+    }
+
+    @classmethod
+    def _enumerate_devices_linux(cls, filter_problems_only=False,
+                                 class_filter=None, max_devices=1024):
+        """Enumerate PCI and USB devices from sysfs. No CM_PROB codes exist on
+        Linux, so has_problem is only set from an explicit sysfs signal and
+        unreadable entries are counted in _linux_inaccessible_count."""
+        devices = []
+        inaccessible = 0
+
+        def _read(base, name):
+            try:
+                with open(os.path.join(base, name), encoding="utf-8",
+                          errors="replace") as fh:
+                    return fh.read().strip()
+            except OSError:
+                return None
+
+        def _driver(base):
+            try:
+                return os.path.basename(os.readlink(os.path.join(base, "driver")))
+            except OSError:
+                return None
+
+        def _parent_id(base, bus):
+            try:
+                real = os.path.realpath(base)
+                parent = os.path.dirname(real)
+                # Parent counts only when it is itself a device on a known bus.
+                if os.path.basename(os.path.dirname(parent)) == "devices":
+                    return f"{bus}:{os.path.basename(parent)}"
+            except OSError:
+                pass
+            return None
+
+        # PCI devices
+        pci_root = "/sys/bus/pci/devices"
+        try:
+            pci_entries = sorted(os.listdir(pci_root))
+        except OSError:
+            pci_entries = []
+            inaccessible += 1
+        for entry in pci_entries:
+            if len(devices) >= max_devices:
+                break
+            base = os.path.join(pci_root, entry)
+            class_raw = _read(base, "class")
+            vendor = _read(base, "vendor")
+            device = _read(base, "device")
+            if class_raw is None:
+                inaccessible += 1
+                continue
+            try:
+                class_code = int(class_raw, 16)
+            except ValueError:
+                inaccessible += 1
+                continue
+            cls_name = cls._PCI_CLASS_NAMES.get(class_code >> 16, f"PCIClass_{class_code >> 16:02X}")
+            if class_filter and class_filter.lower() not in cls_name.lower():
+                continue
+            driver = _driver(base)
+            if filter_problems_only:
+                continue  # sysfs exposes no per-device problem code here
+            devices.append({
+                "device_instance_id": f"PCI:{entry}",
+                "devnode_handle": None,
+                "parent_devnode": None,
+                "parent_device_id": _parent_id(base, "PCI"),
+                "name": f"PCI {vendor}:{device} ({cls_name})",
+                "friendly_name": None,
+                "description": f"PCI device {entry} class {hex(class_code)}",
+                "class": cls_name,
+                "class_guid": None,
+                "hardware_id": f"PCI\\VEN_{str(vendor)[2:].upper()}&DEV_{str(device)[2:].upper()}",
+                "hardware_ids": [f"PCI\\VEN_{str(vendor)[2:].upper()}&DEV_{str(device)[2:].upper()}"],
+                "compatible_ids": [],
+                "service": driver,
+                "driver_key": driver,
+                "manufacturer": vendor,
+                "location_information": entry,
+                "pdo_name": base,
+                "bus_enumerator": "PCI",
+                "is_started": driver is not None,
+                "has_problem": False,
+                "problem_code": 0,
+                "problem_description": "No sysfs problem signal (Linux has no CM_PROB equivalent)",
+                "problem_name": "LINUX_NO_PROBLEM_SIGNAL",
+                "status_available": True,
+            })
+
+        # USB devices
+        usb_root = "/sys/bus/usb/devices"
+        try:
+            usb_entries = sorted(os.listdir(usb_root))
+        except OSError:
+            usb_entries = []
+        for entry in usb_entries:
+            if len(devices) >= max_devices:
+                break
+            if ":" in entry:
+                continue  # interfaces, not devices
+            base = os.path.join(usb_root, entry)
+            vendor = _read(base, "idVendor")
+            product = _read(base, "idProduct")
+            if vendor is None:
+                continue
+            cls_name = "USB"
+            if class_filter and class_filter.lower() not in cls_name.lower():
+                continue
+            if filter_problems_only:
+                continue
+            driver = _driver(base)
+            product_name = _read(base, "product")
+            devices.append({
+                "device_instance_id": f"USB:{entry}",
+                "devnode_handle": None,
+                "parent_devnode": None,
+                "parent_device_id": _parent_id(base, "USB"),
+                "name": product_name or f"USB {vendor}:{product}",
+                "friendly_name": product_name,
+                "description": _read(base, "manufacturer"),
+                "class": cls_name,
+                "class_guid": None,
+                "hardware_id": f"USB\\VID_{vendor.upper()}&PID_{str(product).upper()}",
+                "hardware_ids": [f"USB\\VID_{vendor.upper()}&PID_{str(product).upper()}"],
+                "compatible_ids": [],
+                "service": driver,
+                "driver_key": driver,
+                "manufacturer": _read(base, "manufacturer"),
+                "location_information": entry,
+                "pdo_name": base,
+                "bus_enumerator": "USB",
+                "is_started": driver is not None,
+                "has_problem": False,
+                "problem_code": 0,
+                "problem_description": "No sysfs problem signal (Linux has no CM_PROB equivalent)",
+                "problem_name": "LINUX_NO_PROBLEM_SIGNAL",
+                "status_available": True,
+            })
+
+        cls._linux_inaccessible_count = inaccessible
+        return devices
+
     @classmethod
     def audit_hardware_health(cls) -> Dict[str, Any]:
         """
@@ -440,7 +595,7 @@ class NativeDeviceInspector:
         - Enumerates all live display adapters.
         - Identifies any PnP devices in error state (Code 10, Code 43, etc.).
         """
-        if os.name != "nt":
+        if os.name != "nt" and not sys.platform.startswith("linux"):
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -467,6 +622,9 @@ class NativeDeviceInspector:
 
         return {
             "status": "success",
+            **({"platform": sys.platform, "audit_method": "LINUX_SYSFS_PCI_USB",
+                "inaccessible_count": cls._linux_inaccessible_count}
+               if sys.platform.startswith("linux") else {}),
             "is_hardware_healthy": is_healthy,
             "health_classification": health_classification,
             "total_pnp_devices_enumerated": len(all_devs),
@@ -520,7 +678,7 @@ class NativeDeviceInspector:
             problems_only: When True, filters topology to only display branches containing CM_PROB_* errors.
             format: Output representation: 'json' (nested dict tree), 'tree' (indented ASCII), or 'mermaid' (Mermaid graph TD).
         """
-        if os.name != "nt":
+        if os.name != "nt" and not sys.platform.startswith("linux"):
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -679,6 +837,8 @@ class NativeDeviceInspector:
 
         return {
             "status": "success",
+            **({"platform": sys.platform, "audit_method": "LINUX_SYSFS_PCI_USB"}
+               if sys.platform.startswith("linux") else {}),
             "format": format,
             "total_nodes": len(retained_ids),
             "root_nodes_count": len(root_ids),
@@ -694,6 +854,8 @@ class NativeDeviceInspector:
         drive models, firmware revisions, and volume mount configurations.
         Strictly zero mutation, fail-closed read-only access.
         """
+        if sys.platform.startswith("linux"):
+            return cls._audit_storage_linux(max_drives=max_drives)
         if os.name != "nt":
             return {
                 "status": "not_applicable",
@@ -929,4 +1091,138 @@ class NativeDeviceInspector:
             "physical_drives": physical_drives,
             "logical_volumes": logical_volumes,
             "summary": summary
+        }
+
+
+    @classmethod
+    def _audit_storage_linux(cls, max_drives: int = 16) -> Dict[str, Any]:
+        """Linux storage audit from /sys/block and /proc/mounts. No SMART data."""
+        physical = []
+        inaccessible = 0
+        try:
+            entries = sorted(os.listdir("/sys/block"))
+        except OSError:
+            entries = []
+            inaccessible += 1
+        for name in entries[:max_drives * 4]:
+            base = os.path.join("/sys/block", name)
+            def _read(*parts):
+                try:
+                    with open(os.path.join(base, *parts), encoding="utf-8",
+                              errors="replace") as fh:
+                        return fh.read().strip()
+                except OSError:
+                    return None
+            size_raw = _read("size")
+            try:
+                sectors = int(size_raw) if size_raw else 0
+            except ValueError:
+                sectors = 0
+                inaccessible += 1
+            total_bytes = sectors * 512
+            removable = _read("removable") == "1"
+            rotational = _read("queue", "rotational")
+            model = _read("device", "model")
+            if name.startswith(("loop", "ram")):
+                bus = "Virtual"
+            elif name.startswith("nvme"):
+                bus = "NVMe"
+            elif name.startswith("mmcblk"):
+                bus = "MMC"
+            elif name.startswith("dm-"):
+                bus = "DeviceMapper"
+            elif name.startswith(("vd", "xvd")):
+                bus = "Virtual"
+            elif name.startswith("sd"):
+                bus = "SATA_or_USB_unresolved"
+            else:
+                bus = "Unknown"
+            # Cycle-5 ground truth: loop1..loop7 are zero-size placeholders
+            # (size=0, no backing file), like undetected ttyS entries;
+            # counted apart, never as physical drives.
+            is_placeholder = (name.startswith(("loop", "ram"))
+                              and total_bytes == 0)
+            physical.append({
+                "is_placeholder": is_placeholder,
+                "drive_index": len(physical),
+                "device_name": f"/dev/{name}",
+                "model": model,
+                "bus_type": bus,
+                "removable": removable,
+                "rotational": (rotational == "1") if rotational is not None else None,
+                "total_bytes": total_bytes,
+                "total_gb": round(total_bytes / (1024 ** 3), 2),
+                "sysfs_path": base,
+            })
+            if len(physical) >= max_drives and name.startswith(("loop", "ram")) is False:
+                pass
+        physical = physical[:max(max_drives, 32)]
+
+        volumes = []
+        seen_mounts = set()
+        try:
+            with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+                mount_lines = fh.readlines()[:512]
+        except OSError:
+            mount_lines = []
+            inaccessible += 1
+        for line in mount_lines:
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            device, mountpoint, fstype = parts[0], parts[1], parts[2]
+            # Cycle-5 ground truth: root is overlay (device "overlay"),
+            # so the /dev-only filter dropped the root volume entirely.
+            if mountpoint in seen_mounts:
+                continue
+            if not device.startswith("/dev/") and mountpoint != "/":
+                continue
+            seen_mounts.add(mountpoint)
+            try:
+                st = os.statvfs(mountpoint)
+                total = st.f_blocks * st.f_frsize
+                free = st.f_bavail * st.f_frsize
+            except OSError:
+                total, free = 0, 0
+                inaccessible += 1
+            used = max(total - free, 0)
+            volumes.append({
+                "drive_letter": mountpoint,
+                "volume_name": device,
+                "file_system": fstype,
+                "volume_serial_number": None,
+                "drive_type": "Mounted",
+                "total_bytes": total,
+                "free_bytes": free,
+                "used_bytes": used,
+                "total_gb": round(total / (1024 ** 3), 2),
+                "free_gb": round(free / (1024 ** 3), 2),
+                "used_gb": round(used / (1024 ** 3), 2),
+                "used_percentage": round(100.0 * used / total, 2) if total else 0.0,
+            })
+            if len(volumes) >= 64:
+                break
+
+        placeholders = [d for d in physical if d.get("is_placeholder")]
+        bus_counts = collections.Counter(
+            d["bus_type"] for d in physical if not d.get("is_placeholder"))
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_BLOCK_AND_PROC_MOUNTS",
+            "epistemic_scope": "STORAGE_BUS_AND_VOLUME_TOPOLOGY",
+            "smart_health_analyzed": False,
+            "inaccessible_count": inaccessible,
+            "physical_drives": physical,
+            "logical_volumes": volumes,
+            "summary": {
+                "total_physical_drives": len(physical) - len(placeholders),
+                "placeholder_drives_count": len(placeholders),
+                "physical_drives_listed": len(physical),
+                "total_logical_volumes": len(volumes),
+                "nvme_drives_count": bus_counts.get("NVMe", 0),
+                "sata_drives_count": bus_counts.get("SATA_or_USB_unresolved", 0),
+                "usb_drives_count": bus_counts.get("USB", 0),
+                "bus_type_distribution": dict(bus_counts),
+            },
         }

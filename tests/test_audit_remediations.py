@@ -524,7 +524,7 @@ class TestAuditRemediations(unittest.TestCase):
         self.assertEqual(no_av_rca["target_address"], "UNAVAILABLE")
         unknown_code_dump = dict(no_av_dump, exception_info={"exception_code": "0xE0001234", "exception_name": "CUSTOM"})
         unknown_rca = CrashRootCauseAnalyzer.analyze_crash(unknown_code_dump)
-        self.assertEqual(unknown_rca["root_cause_classification"], "UNKNOWN_TARGET_ADDRESS")
+        self.assertEqual(unknown_rca["root_cause_classification"], "UNKNOWN_EXCEPTION_CODE")
 
         # F-13: Thread stack bounds [st_base, st_base + st_size_bytes) must NOT include st_base - 0x100
         below_stack = CrashRootCauseAnalyzer._classify_target_memory(0x00100000 - 0x100, no_av_dump)
@@ -540,13 +540,23 @@ class TestAuditRemediations(unittest.TestCase):
                         EventLogCollector._execute_wevtutil_fallback("Application", "*", 5)
                     raw_run.assert_not_called()
 
-        # F-3: Non-NT ETW capture discloses synthetic simulation honestly
+        # F-3: Non-NT ETW capture is unsupported by default (no simulated
+        # success); simulation exists only as explicit opt-in.
         with mock.patch.object(os, "name", "posix"):
             sess = EtwLiveCaptureSession(session_name="TestEtwHonesty")
             res = sess.start_session()
-            self.assertTrue(res["is_simulated"])
+            self.assertEqual(res["status"], "unsupported")
+            self.assertFalse(res["is_simulated"])
+            self.assertFalse(res["host_supported"])
+            self.assertFalse(sess.is_running)
             self.assertFalse(res["etw_native_consumer_active"])
-            self.assertEqual(res["source"], "synthetic")
+            self.assertEqual(res["source"], "none")
+            opt = EtwLiveCaptureSession(session_name="TestEtwOptIn", allow_simulated=True)
+            ores = opt.start_session()
+            self.assertEqual(ores["status"], "simulated")
+            self.assertTrue(ores["is_simulated"])
+            self.assertEqual(ores["source"], "synthetic")
+            opt.stop_session()
 
         # F-10: AuditLogger multi-process continuity via ensure_chain_continuity
         with tempfile.TemporaryDirectory() as log_dir:
@@ -826,10 +836,19 @@ class TestAuditRemediations(unittest.TestCase):
             self.assertIn("AUDIT_INIT_FAILED", mut_payload.get("error", ""))
             self.assertFalse(os.path.exists(out_bin))
 
+            # resolve-deps is platform-native now: PE imports on Windows,
+            # ELF DT_NEEDED on Linux. Feed it a binary it can actually read
+            # so the read succeeds and only the audit degradation is tested.
+            read_target = dummy_pe
+            if sys.platform.startswith("linux"):
+                import shutil
+                read_target = os.path.join(target_dir, "sample_elf")
+                shutil.copy("/bin/true" if os.path.exists("/bin/true") else sys.executable,
+                            read_target)
             read_proc = subprocess.run(
                 [
                     sys.executable, cli_path, "resolve-deps",
-                    "--binary", dummy_pe, "--workspace", ws_dir,
+                    "--binary", read_target, "--workspace", ws_dir,
                 ],
                 env=env, capture_output=True, text=True, encoding="utf-8", errors="replace"
             )
@@ -837,6 +856,8 @@ class TestAuditRemediations(unittest.TestCase):
             read_payload = json.loads(read_proc.stdout)
             self.assertTrue(read_payload.get("audit_degraded"), read_payload)
             self.assertTrue(read_payload.get("audit_degraded_reason"), read_payload)
+            if sys.platform.startswith("linux"):
+                self.assertEqual(read_payload.get("audit_method"), "LINUX_ELF_DT_NEEDED")
 
     def test_docs_and_skills_consistency_guards(self):
         """Enforces consistency between code counts, ETW categories, docs, and agent skills."""

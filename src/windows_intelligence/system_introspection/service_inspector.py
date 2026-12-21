@@ -6,6 +6,9 @@ startup types, binary paths, account privileges, and dependency linkages.
 """
 
 import os
+import re
+import shutil
+import subprocess
 import sys
 import ctypes
 from ctypes import wintypes
@@ -122,6 +125,8 @@ class ServiceManagerInspector:
         Enumerates services directly from the Windows Service Control Manager.
         Returns service names, display names, process IDs, and current states.
         """
+        if sys.platform.startswith("linux"):
+            return cls._enumerate_services_linux(max_services=max_services)
         advapi32 = cls._get_advapi_library()
         if not advapi32:
             return []
@@ -175,8 +180,139 @@ class ServiceManagerInspector:
         return services
 
     @classmethod
+    def _enumerate_services_linux(cls, max_services: int = 512) -> List[Dict[str, Any]]:
+        """systemd units via systemctl list-units (argv list, no shell).
+        Falls back to unit files on disk with state UNKNOWN when systemd
+        is not reachable, rather than claiming services are stopped."""
+        services: List[Dict[str, Any]] = []
+        systemctl = shutil.which("systemctl")
+        if systemctl:
+            try:
+                proc = subprocess.run(
+                    [systemctl, "list-units", "--type=service", "--all",
+                     "--no-pager", "--no-legend", "--plain"],
+                    capture_output=True, text=True, timeout=30)
+                state_map = {"inactive": "STOPPED",
+                             "failed": "FAILED", "activating": "START_PENDING",
+                             "deactivating": "STOP_PENDING"}
+                for line in proc.stdout.splitlines():
+                    parts = line.split(None, 4)
+                    if len(parts) < 4 or not parts[0].endswith(".service"):
+                        continue
+                    load, active, sub = parts[1], parts[2], parts[3]
+                    if active == "active":
+                        # Only a live main process is RUNNING; an exited
+                        # oneshot (active/exited) has no process at all.
+                        state = "RUNNING" if sub == "running" else f"ACTIVE_{sub.upper()}"
+                    else:
+                        state = state_map.get(active, active.upper())
+                    services.append({
+                        "service_name": parts[0],
+                        "display_name": parts[4] if len(parts) > 4 else parts[0],
+                        "state": state,
+                        "state_code": None,
+                        "process_id": None,
+                        "win32_exit_code": None,
+                        "load_state": load,
+                        "active_state": active,
+                        "sub_state": sub,
+                        "source": "systemctl_list_units",
+                    })
+                    if len(services) >= max_services:
+                        break
+            except (OSError, subprocess.TimeoutExpired):
+                services = []
+        if not services:
+            seen = set()
+            for root in ("/etc/systemd/system", "/run/systemd/system",
+                         "/usr/lib/systemd/system", "/lib/systemd/system"):
+                try:
+                    entries = sorted(os.listdir(root))
+                except OSError:
+                    continue
+                for entry in entries:
+                    if not entry.endswith(".service") or entry in seen:
+                        continue
+                    seen.add(entry)
+                    services.append({
+                        "service_name": entry,
+                        "display_name": entry,
+                        "state": "UNKNOWN",
+                        "state_code": None,
+                        "process_id": None,
+                        "win32_exit_code": None,
+                        "load_state": None,
+                        "active_state": None,
+                        "sub_state": None,
+                        "source": f"unit_file:{root}",
+                    })
+                    if len(services) >= max_services:
+                        return services
+        return services
+
+    @classmethod
+    def _get_service_config_linux(cls, service_name: str) -> Optional[Dict[str, Any]]:
+        if not re.fullmatch(r"[A-Za-z0-9_.@:\\-]+", service_name or ""):
+            return None
+        unit = service_name if service_name.endswith(".service") else service_name + ".service"
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            return None
+        try:
+            proc = subprocess.run(
+                [systemctl, "show", unit, "--no-pager",
+                 "-p", "Id", "-p", "Description", "-p", "ExecStart",
+                 "-p", "User", "-p", "UnitFileState", "-p", "FragmentPath",
+                 "-p", "ActiveState", "-p", "SubState", "-p", "MainPID",
+                 "-p", "LoadState"],
+                capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        props = {}
+        exec_starts = []
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                k, _, v = line.partition("=")
+                if k.strip() == "ExecStart":
+                    exec_starts.append(v.strip())
+                else:
+                    props[k.strip()] = v.strip()
+        if not props.get("Id"):
+            return None
+        # systemctl show happily describes units that do not exist
+        # (LoadState=not-found, inactive/dead); that is not a config.
+        if props.get("LoadState") in ("not-found", "error"):
+            return None
+        # ExecStart is a struct dump ("{ path=/usr/bin/x ; argv[]=... }"),
+        # possibly repeated; binary_path is the first executable path.
+        exec_paths = []
+        for raw in exec_starts:
+            m = re.search(r"path=([^ ;}]+)", raw)
+            if m:
+                exec_paths.append(m.group(1))
+        main_pid = int(props["MainPID"]) if props.get("MainPID", "").isdigit() else None
+        return {
+            "service_name": props.get("Id", unit),
+            "display_name": props.get("Description", ""),
+            "binary_path": exec_paths[0] if exec_paths else "",
+            "exec_start_paths": exec_paths,
+            "load_state": props.get("LoadState", ""),
+            "start_type": props.get("UnitFileState", ""),
+            "start_type_code": None,
+            "service_account": props.get("User", ""),
+            "dependencies": "",
+            "fragment_path": props.get("FragmentPath", ""),
+            "active_state": props.get("ActiveState", ""),
+            "sub_state": props.get("SubState", ""),
+            "process_id": main_pid if main_pid else None,  # MainPID=0 means no process
+            "audit_method": "LINUX_SYSTEMCTL_SHOW",
+        }
+
+    @classmethod
     def get_service_config(cls, service_name: str) -> Optional[Dict[str, Any]]:
         """Queries detailed configuration for a specific service (binary path, start type, account)."""
+        if sys.platform.startswith("linux"):
+            return cls._get_service_config_linux(service_name)
         advapi32 = cls._get_advapi_library()
         if not advapi32:
             return None
@@ -217,7 +353,7 @@ class ServiceManagerInspector:
     @classmethod
     def audit_services(cls) -> Dict[str, Any]:
         """Runs complete Windows service health audit."""
-        if os.name != "nt":
+        if os.name != "nt" and not sys.platform.startswith("linux"):
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -226,11 +362,28 @@ class ServiceManagerInspector:
         all_services = cls.enumerate_services(include_drivers=False, max_services=512)
         running = [s for s in all_services if s.get("state") == "RUNNING"]
         stopped = [s for s in all_services if s.get("state") == "STOPPED"]
+        # Cycle-5 ground truth: a transitional unit (activating) was in
+        # total=90 but in no bucket (1+75+13+0=89), and ACTIVE_RELOADING
+        # was mislabelled active_exited. Buckets must sum to the total.
+        active_exited = [s for s in all_services
+                         if s.get("state") == "ACTIVE_EXITED"]
+        failed = [s for s in all_services if s.get("state") == "FAILED"]
+        transitional = [s for s in all_services if s.get("state") in
+                        ("START_PENDING", "STOP_PENDING", "ACTIVE_RELOADING")]
+        accounted = (len(running) + len(stopped) + len(active_exited)
+                     + len(failed) + len(transitional))
+        other = len(all_services) - accounted
 
         return {
             "status": "success",
+            **({"platform": sys.platform, "audit_method": "LINUX_SYSTEMD"}
+               if sys.platform.startswith("linux") else {}),
             "total_services_enumerated": len(all_services),
             "running_services_count": len(running),
             "stopped_services_count": len(stopped),
+            "active_exited_services_count": len(active_exited),
+            "failed_services_count": len(failed),
+            "transitional_services_count": len(transitional),
+            "other_services_count": other,
             "services_sample": all_services[:15]
         }

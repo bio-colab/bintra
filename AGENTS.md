@@ -105,6 +105,8 @@ Bintra provides **7 specialized sub-skills** (plus the [`bintra`](skills/bintra/
 
 ## 4. Command Reference & Payload Matrix
 
+Canonical file argument: every command with a primary file target accepts `--file`; legacy spellings (`--binary`/`--input`/`--model`/`--source`/`--dmp`/`--target`/positional) remain aliases. Declared exceptions: peer-file diffs (`--baseline`/`--patched`, `--baseline`/`--target`), `sig-audit --dir` (directory), `pointer-scan --target` (address), hex-input matchers, `synthesize-weights` (output only). `--summary` (counts/identities, declared `omissions`, compact JSON) is available on `inspect`, `service-audit`, `driver-audit`, `dev-list`, `proc-list`, `hw-audit`, `net-conns`, `win-audit`, `capabilities` and `triage`.
+
 Other registered names include `match-functions` for the two hex inputs, `sensory-audit` for `sense` and `triage-binary` for `triage`. Without input, `sense` uses example data. Its readiness score is not measured accuracy.
 
 Check stage results even on exit 0. MCP `summary_only` reduces output. Use `include_deobfuscation`, `include_sensory` and `include_hybrid_scan` to control work. CLI skip flags have the opposite polarity.
@@ -135,10 +137,10 @@ Check stage results even on exit 0. MCP `summary_only` reduces output. Use `incl
 | `wer-inspect` | Scan WER archives & Event Log 1000 | `[--binary <name>] [--format json\|md]` | `wer_reports`, `event_log_errors`, `minidumps` |
 | `diagnose` | Correlate OS, crash & PE into Dossier | `--binary <path> [--crash-json <f.json>] [--ghidra-json <f.json>] [--format json\|md]` | `verdict`, `severity`, `epistemic_classification`, `root_cause_summary`, `binary_mapping` |
 | `evidence-graph`| Directed causality EvidenceGraph | `--target <path> [--format json\|mermaid]` | Formal `evidence_graph` / Mermaid diagram |
-| `fuse-evidence` | Fuse PE, Crash RCA & Ghidra with quarantine | `[--binary <exe>] [--dmp <dmp>] [--ghidra-json <exp>] [--function <fn>]` | Provenance-verified fused `evidence_graph` |
+| `fuse-evidence` | Fuse PE, Crash RCA & Ghidra with quarantine | `[--file <exe>] [--dmp <dmp>] [--ghidra-json <exp>] [--function <fn>]` (`--binary` kept) | Provenance-verified fused `evidence_graph` |
 | `win-cmd` | Execute read-only command from catalog | `[list \| <command_id>] [--format json\|md]` | `status`, `command_id`, `duration_ms` / `error` |
 | `process-mitigations` | Inspect target PID security mitigations | `--pid <pid>` | ASLR, DEP, CFG, and exploit mitigation flags |
-| `reg-audit` | Dual-view 11-domain registry audit | `[--domain <name>] [--binary <path>] [--format json\|md]` | `status`, `domains` / `domain`, `keys_inspected`, `discrepancies` |
+| `reg-audit` | Dual-view 11-domain registry audit | `[--domain <name>] [--file <path>] [--format json\|md]` (`--binary` kept) | `status`, `domains` / `domain`, `keys_inspected`, `discrepancies` |
 | `reg-read` | Read registry key across 64/32/dual views | `--key <subkey> [--hive HKLM\|...] [--view dual\|64\|32\|native] [--format md\|json]` *(alias: `registry-read`)* | Registry values, subkeys & view comparison *(default `md`)* |
 | `reg-search` | Deep search across registry keys & values | `--query <q> [--hive HKLM] [--root-key <k>] [--max-depth 3] [--limit 50] [--format md\|json]` | Matching keys, value names & data *(default `md`)* |
 | `reg-export` | Export registry key to `.reg` format 5.00 | `--key <subkey> [--hive HKLM] [--output <file.reg>] [--recursive] [--max-depth 1] [--view 64\|32]` | Version 5.00 `.reg` export content / path |
@@ -170,7 +172,7 @@ Check stage results even on exit 0. MCP `summary_only` reduces output. Use `incl
 | `mem-scan` | Read-only value scan (`PROCESS_VM_READ`) | `--pid <pid> --type <t> --mode <m> [--value <v>] [--session-file <f>] [--format json\|md]` | `session_id`, `data_type`, `scan_type`, `total_candidates`, `candidates_sample` |
 | `pointer-scan` | Backward pointer path resolver (depth 1-3) | `--pid <pid> --target 0x... [--max-depth 1\|2\|3] [--max-offset 4096] [--format json\|md]` | `pid`, `target_address`, `max_depth_searched`, `heuristic`, `paths_count`, `paths` |
 | `dissect-struct`| 4-byte-granularity struct field inference | `--pid <pid> --address 0x... [--size 64] [--name ObjectLayout] [--format json\|c\|md]` | `status`, `heuristic`, `fields_count`, `fields`, `c_struct_definition` |
-| `crash-rca` | MiniDump + disassembly root-cause blame | `--dmp <file.dmp> [--binary <exe>] [--format json\|md]` | `exception_code`, `access_type`, `root_cause_classification`, `confidence`, `culprit_register`, `disassembly_window.code_source`, `image_identity` |
+| `crash-rca` | MiniDump + disassembly root-cause blame | `--file <file.dmp> [--binary <exe>] [--format json\|md]` (`--dmp` kept; `--binary` is the secondary executable) | `exception_code`, `access_type`, `root_cause_classification`, `confidence`, `culprit_register`, `disassembly_window.code_source`, `image_identity` |
 | `etw-capture` | Hybrid ETW / Event Log timeline capture | `--session-name <s> [--pid <pid>] [--duration 2.0] [--format json\|md]` | `session_info`, `events_count`, `event_sources`, `temporal_verdict` |
 | `proc-profile` | Longitudinal process profiler & leak diagnoser | `--pid <pid> [--samples 10] [--interval 0.2] [--format json\|md]` *(aliases: `process-profile`, `leak-audit`)* | `status`, `target_pid`, `total_samples`, `behavior_classification`, `metrics_summary` (`delta_*`, `slope_*`, `gdi_handles`, `user_handles`), `samples` |
 | `slack-audit` | Binary slack space & overlay forensic auditor | `--file <path> [--format json\|md]` *(aliases: `overlay-inspect`, `inspect-slack`)* | `status`, `format`, `file_size`, `has_trailing_slack`, `slack_bytes_count`, `slack_entropy`, `slack_type` |
@@ -179,9 +181,9 @@ Check stage results even on exit 0. MCP `summary_only` reduces output. Use `incl
 | `diff-binaries` | Semantic diff of PEs or Ghidra exports | `--baseline <a.bin> --target <b.bin> [--mode pe\|ghidra_export]` | WL-CFG + P-Code cosine + API/String anchor similarity diff |
 | `py-bytecode` | `.pyc`/`.py`/PyInstaller bytecode disassembly | `--file <path> [--compare-with <p2>] [--limit 50] [--threshold 15]` *(alias: `py-dissect`)* | `status`, `file`, `sha256`, `code_objects_analyzed`, `total_basic_blocks`, `functions` |
 | `py-mem-inspect`| Live CPython object inspection (`PROCESS_VM_READ`) | `--pid <pid> --address 0x... [--type pyobject\|pydict\|pyascii\|pylong]` | Live decoded CPython object telemetry |
-| `ghidra-callgraph`| Offline Ghidra caller/callee & API reachability | `--input <export.json\|.jsonl\|.db> [--function <name>] [--max-depth 4]` | Call graph edges, `CALLIND` sites, XREFs & sensitive API paths |
-| `ghidra-dataflow`| Intra-procedural High P-Code SSA slice | `--input <export.json\|.jsonl\|.db> --function <name> [--var <v>]` | Backward/forward SSA slices & Decompiler C correlation |
-| `ghidra-similar` | P-Code behavioral similar-function search | `--input <export> [--function <name>\|--pcode-file <f.json>] [--threshold 0.75] [--limit 20] [--min-pcode-ops 1] [--format json\|md]` | `status`, `indexed_functions`, `matches` |
+| `ghidra-callgraph`| Offline Ghidra caller/callee & API reachability | `--file <export.json\|.jsonl\|.db> [--function <name>] [--max-depth 4]` (`--input` kept) | Call graph edges, `CALLIND` sites, XREFs & sensitive API paths |
+| `ghidra-dataflow`| Intra-procedural High P-Code SSA slice | `--file <export.json\|.jsonl\|.db> --function <name> [--var <v>]` (`--input` kept) | Backward/forward SSA slices & Decompiler C correlation |
+| `ghidra-similar` | P-Code behavioral similar-function search | `--file <export> [--function <name>\|--pcode-file <f.json>] (`--input` kept) [--threshold 0.75] [--limit 20] [--min-pcode-ops 1] [--format json\|md]` | `status`, `indexed_functions`, `matches` |
 | `ghidra-bridge` | Authenticated localhost Ghidra JSON-RPC | `--start\|--daemon\|--status\|--stop\|--annotate-* [--no-temp-marker]` | `is_running`, `port`, `ghidra_client_connected`, `queued_commands` |
 | `capabilities` | Host-aware MCP/CLI capability manifest | `[--platform all\|cross_platform\|windows_native\|ghidra_required]` | `status`, `host_os`, `total_tools`, `tools`, `recommended_workflows` |
 | `mcp` | Launch JSON-RPC 2.0 stdio MCP server | `bintra mcp` *(alias: `mcp-server` / `bintra-mcp`)* | Stdio MCP JSON-RPC 2.0 server loop |

@@ -215,6 +215,67 @@ class WindowsSignatureIntelligence:
     """
 
     @classmethod
+    def _script_not_applicable(cls, can_path: str) -> Optional[Dict[str, Any]]:
+        """NOT_APPLICABLE_NON_PE verdict for scripts, else None.
+
+        Mirrors BinaryFormatInspector precedence (MZ/ELF first, then Python
+        source, then shebang script) with a bounded first-line read, so a
+        PE/ELF that happens to carry a .py name still gets its real check.
+        PowerShell (.ps1) is deliberately not matched: Authenticode does
+        sign PowerShell scripts, so claiming not-applicable there would be
+        false. The interpreter is declared with its source: the shebang
+        line verbatim, or "python" inferred from the extension alone.
+        """
+        try:
+            with open(can_path, "rb") as fh:
+                first_line = fh.readline(256)
+        except OSError:
+            return None
+        if first_line[:2] == b"MZ" or first_line[:4] == b"\x7fELF":
+            return None
+        interpreter: Optional[str] = None
+        interpreter_source: Optional[str] = None
+        if first_line.startswith(b"#!"):
+            interpreter = first_line[2:].decode("utf-8", errors="replace").strip() or None
+            if interpreter:
+                interpreter_source = "shebang"
+        is_python = (
+            can_path.lower().endswith((".py", ".pyw", ".pyi"))
+            or (interpreter is not None and "python" in interpreter.lower())
+        )
+        if is_python:
+            fmt = "PYTHON_SOURCE"
+            if interpreter is None:
+                interpreter, interpreter_source = "python", "extension"
+        elif interpreter is not None:
+            fmt = "SCRIPT"
+        else:
+            return None
+        note = (f"Authenticode does not apply to {fmt} "
+                f"(interpreter: {interpreter}, declared by {interpreter_source}); "
+                "no signature check performed")
+        return {
+            "signature_present": False,
+            "is_signed": False,
+            "is_verified": False,
+            "signature_type": "NONE",
+            "trust_status": "NOT_APPLICABLE_NON_PE",
+            "trust_classification": "NOT_APPLICABLE_NON_PE",
+            "format": fmt,
+            "interpreter": interpreter,
+            "interpreter_source": interpreter_source,
+            "is_microsoft_system_binary": False,
+            "is_whql_certified": False,
+            "primary_signer": {},
+            "certificate_chain": [],
+            "timestamp_present": None,
+            "catalog_file": None,
+            "catalog_member_hash": None,
+            "signature_note": note,
+            "notice": note,
+        }
+
+    @classmethod
     def verify_file(
         cls,
         file_path: str,
@@ -240,8 +301,17 @@ class WindowsSignatureIntelligence:
         file_size = os.path.getsize(can_path)
         is_windows = platform.system().lower() == "windows"
 
+        # Step 0: Scripts are not Authenticode subjects. Ground truth:
+        # direct sig-verify on /usr/bin/git (#!/bin/bash -p wrapper) and on
+        # a Python script returned UNSIGNED + surveillance heuristic, while
+        # triage (which patches the verdict afterwards) said
+        # NOT_APPLICABLE_NON_PE for the same files. The verdict belongs
+        # here so every caller (CLI, MCP, triage, sig-audit) agrees.
+        res = cls._script_not_applicable(can_path)
+        if res is not None:
+            pass
         # Step 1: Run native Win32 verification if on Windows, else pure Python fallback
-        if is_windows:
+        elif is_windows:
             res = cls._verify_win32_signature(can_path, check_catalog=check_catalog, verify_revocation=verify_revocation)
         else:
             res = cls._verify_pure_python_fallback(can_path)
@@ -267,6 +337,22 @@ class WindowsSignatureIntelligence:
         # Structured risk flags evaluation
         risk_flags: List[str] = []
         trust_stat = res.get("trust_status", "UNKNOWN")
+        _is_elf = False
+        try:
+            with open(can_path, "rb") as _fh:
+                _is_elf = _fh.read(4) == b"\x7fELF"
+        except OSError:
+            pass
+        if _is_elf and trust_stat in ("UNSIGNED", "NOT_AUTHENTICODE_FORMAT"):
+            # On Windows WinVerifyTrust returns TRUST_E_SUBJECT_FORM_UNKNOWN
+            # for ELF, classified NOT_AUTHENTICODE_FORMAT; same verdict.
+            # ELF binaries carry no Authenticode signature; distro trust
+            # comes from package signing. Flagging every ELF unsigned is
+            # Windows-centric noise, declared instead of raised.
+            res["trust_status"] = "NOT_APPLICABLE_ELF"
+            res["signature_note"] = ("Authenticode does not apply to ELF; "
+                                     "package-manager signing not checked here")
+            trust_stat = res["trust_status"]
         if trust_stat == "UNSIGNED":
             if res.get("is_driver"):
                 risk_flags.append("UNSIGNED_KERNEL_DRIVER_CRITICAL_RISK")
@@ -356,6 +442,7 @@ class WindowsSignatureIntelligence:
             "unsigned": 0,
             "tampered": 0,
             "untrusted_or_expired": 0,
+            "not_applicable": 0,
             "unsupported_format": 0,
             "microsoft_system_binaries": 0,
             "scan_errors": 0,
@@ -376,6 +463,11 @@ class WindowsSignatureIntelligence:
                     counts["unsigned"] += 1
                 elif t_stat == "TAMPERED":
                     counts["tampered"] += 1
+                elif isinstance(t_stat, str) and t_stat.startswith("NOT_APPLICABLE"):
+                    # ELF / script: Authenticode does not apply; counting
+                    # these as untrusted_or_expired was the same noise the
+                    # per-file verdict already avoids.
+                    counts["not_applicable"] += 1
                 elif t_stat == "NOT_AUTHENTICODE_FORMAT":
                     counts["unsupported_format"] += 1
                 elif t_stat in ("CORRUPTED_OR_MALFORMED_PE", "MALFORMED"):

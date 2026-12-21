@@ -64,7 +64,13 @@ class EvidenceGraph:
         if "properties" in props and isinstance(props["properties"], dict):
             inner_props = props.pop("properties")
             props.update(inner_props)
-        node = EvidenceNode(id=node_id, node_type=node_type, label=label, properties=props)
+        existing = self.nodes.get(node_id)
+        if existing is not None:
+            # Merge, never silently drop earlier properties (cycle 4).
+            merged = dict(existing.properties)
+            merged.update(props)
+            props = merged
+        node = EvidenceNode(id=node_id, node_type=node_type, label=str(label), properties=props)
         self.nodes[node_id] = node
         if node_id not in self._adj:
             self._adj[node_id] = []
@@ -140,7 +146,9 @@ class EvidenceGraph:
         def _sanitize(nid: str) -> str:
             if nid in sanitized_map:
                 return sanitized_map[nid]
-            base = re.sub(r"[^A-Za-z0-9_]", "_", nid)
+            base = re.sub(r"[^A-Za-z0-9_]", "_", nid) or "node"
+            if base[0].isdigit():
+                base = "n_" + base
             cand = base
             suffix = 2
             while cand in used_sids:
@@ -152,7 +160,7 @@ class EvidenceGraph:
 
         for n in self.nodes.values():
             s_id = _sanitize(n.id)
-            clean_label = n.label.replace('"', "'")
+            clean_label = re.sub(r"[\r\n\[\]{}()|<>]", " ", str(n.label)).replace('"', "'")
 
             if n.node_type == "CRASH_TELEMETRY":
                 lines.append(f'    {s_id}{{"CRASH: {clean_label}"}}:::crashClass')
@@ -173,7 +181,7 @@ class EvidenceGraph:
         for e in self.edges:
             s_src = _sanitize(e.source)
             s_tgt = _sanitize(e.target)
-            rel_label = e.relation.replace("_", " ").replace('"', "'")
+            rel_label = re.sub(r"[\r\n|]", " ", str(e.relation)).replace("_", " ").replace('"', "'")
             lines.append(f'    {s_src} -->|"{rel_label}"| {s_tgt}')
 
         # 3. Class definitions for styling
@@ -208,8 +216,12 @@ def evaluate_data_flow_crash_causality(
       4. CO_OCCURRENCE (epistemic_confidence: 0.20):
          Background presence without causal topological convergence.
     """
+    if not isinstance(ghidra_data_flow, dict):
+        ghidra_data_flow = {}
+    if not isinstance(crash_rca, dict):
+        crash_rca = {}
     def _parse_addr(val: Any) -> Optional[int]:
-        if val is None:
+        if val is None or isinstance(val, bool):
             return None
         if isinstance(val, int):
             return val
@@ -269,7 +281,9 @@ def evaluate_data_flow_crash_causality(
         prov_warning = "[Unverified Provenance: NOT_PROVIDED] Ghidra export lacks cryptographic hash verification. "
         epistemic_reasons.append("Provenance verification missing or heuristic (NOT_PROVIDED); capped at CORRELATED (<=0.50)")
 
-    fault_rva = _parse_addr(crash_rca.get("fault_rva") or crash_rca.get("fault_address"))
+    # fault_rva=0 is a real RVA; `or` silently substituted the VA.
+    _fr = crash_rca.get("fault_rva")
+    fault_rva = _parse_addr(_fr if _fr is not None else crash_rca.get("fault_address"))
     fault_va = _parse_addr(crash_rca.get("fault_virtual_address"))
     culprit_reg = str(crash_rca.get("culprit_register") or "").upper().strip()
 
@@ -306,6 +320,8 @@ def evaluate_data_flow_crash_causality(
     if sinks_list is None:
         sinks_list = ghidra_data_flow.get("sinks_sample") or []
 
+    if not isinstance(sinks_list, list):
+        sinks_list = []
     for s in sinks_list:
         if isinstance(s, dict):
             a = _parse_addr(s.get("address"))
@@ -315,7 +331,7 @@ def evaluate_data_flow_crash_causality(
                     ft = _flatten_tok(s[field])
                     if ft:
                         entry_tokens.add(ft)
-            for inp in s.get("inputs", []) or []:
+            for inp in (s.get("inputs", []) if isinstance(s.get("inputs", []), list) else []):
                 ft = _flatten_tok(inp)
                 if ft:
                     entry_tokens.add(ft)
@@ -341,6 +357,8 @@ def evaluate_data_flow_crash_causality(
     slice_tokens = set(sink_tokens)
     slice_chain_words: Set[str] = set()
     backward_slice = ghidra_data_flow.get("backward_slice") or []
+    if not isinstance(backward_slice, list):
+        backward_slice = []
     for op in backward_slice:
         if isinstance(op, dict):
             a = _parse_addr(op.get("address"))
@@ -352,9 +370,9 @@ def evaluate_data_flow_crash_causality(
                     if ft:
                         slice_tokens.add(ft)
                         slice_chain_words.update(_tok_words(ft))
-            for ot in op.get("output_tokens", []) or []:
+            for ot in (op.get("output_tokens", []) if isinstance(op.get("output_tokens", []), list) else []):
                 slice_chain_words.update(_tok_words(ot))
-            for inp in op.get("inputs", []) or []:
+            for inp in (op.get("inputs", []) if isinstance(op.get("inputs", []), list) else []):
                 ft = _flatten_tok(inp)
                 if ft:
                     slice_tokens.add(ft)
@@ -366,6 +384,8 @@ def evaluate_data_flow_crash_causality(
     sources = ghidra_data_flow.get("sources")
     if sources is None:
         sources = ghidra_data_flow.get("sources_sample") or []
+    if not isinstance(sources, list):
+        sources = []
     source_words: Set[str] = set()
     for s in sources:
         if isinstance(s, dict):
@@ -378,7 +398,7 @@ def evaluate_data_flow_crash_causality(
                     if v_str:
                         slice_tokens.add(v_str)
                         source_words.update(_tok_words(v_str))
-            for inp in s.get("inputs", []) or []:
+            for inp in (s.get("inputs", []) if isinstance(s.get("inputs", []), list) else []):
                 i_str = _flatten_tok(inp)
                 if i_str:
                     slice_tokens.add(i_str)
@@ -433,14 +453,13 @@ def evaluate_data_flow_crash_causality(
     fn_entry = _parse_addr(ghidra_data_flow.get("entry_point"))
     has_function_match = False
     if fn_entry is not None and (
-        (fault_rva is not None and abs(fault_rva - fn_entry) < 0x2000)
-        or (fault_va is not None and abs(fault_va - fn_entry) < 0x2000)
+        (fault_rva is not None and fn_entry <= fault_rva < fn_entry + 0x2000)
+        or (fault_va is not None and fn_entry <= fault_va < fn_entry + 0x2000)
     ):
         has_function_match = True
     elif fn_name and fault_fn and fn_name == fault_fn:
         has_function_match = True
-    elif fn_name and fault_mod and (fn_name in fault_mod or fault_mod in fn_name):
-        has_function_match = True
+    # Module-name substring (fn "a" in "app.exe") is not a function match.
 
     slice_depth = len(backward_slice)
 
@@ -486,7 +505,7 @@ def evaluate_data_flow_crash_causality(
         }
 
     # Level 3: Correlated (Contextual function match, or unverified/heuristic Ghidra provenance)
-    if has_function_match or has_slice_register_match or has_exact_sink or has_slice_op_match:
+    if has_function_match or has_exact_sink or has_slice_op_match:
         conf = 0.50 if not is_crypto_proven else 0.55
         reasons = list(epistemic_reasons)
         if not reasons:
@@ -546,41 +565,77 @@ def fuse_static_dynamic_ghidra(
     embedded neural-asset discoveries, and slack-space/overlay findings
     without altering any pre-existing node or edge contract.
     """
+    # Non-dict inputs are absent evidence, not crashes (cycle 4).
+    pe_forensics = pe_forensics if isinstance(pe_forensics, dict) else None
+    crash_rca = crash_rca if isinstance(crash_rca, dict) else None
+    ghidra_call_graph = ghidra_call_graph if isinstance(ghidra_call_graph, dict) else None
+    ghidra_data_flow = ghidra_data_flow if isinstance(ghidra_data_flow, dict) else None
+    binary_inspection = binary_inspection if isinstance(binary_inspection, dict) else None
+    signature_intel = signature_intel if isinstance(signature_intel, dict) else None
+    deobfuscation = deobfuscation if isinstance(deobfuscation, dict) else None
+    ghidra_provenance = ghidra_provenance if isinstance(ghidra_provenance, dict) else None
+    sensory_audit = sensory_audit if isinstance(sensory_audit, dict) else None
+    embedded_ai_scan = embedded_ai_scan if isinstance(embedded_ai_scan, dict) else None
+    slack_forensics = slack_forensics if isinstance(slack_forensics, dict) else None
     graph = EvidenceGraph()
     bin_props: Dict[str, Any] = {}
     bin_label = "target.exe"
     bin_id = "pe:unknown"
 
     if pe_forensics and pe_forensics.get("status") == "ok":
-        bin_id = f"pe:{pe_forensics.get('sha256', 'unknown')[:12]}"
-        bin_label = pe_forensics.get("file", bin_label)
+        def _sub(d, k):
+            v = d.get(k) if isinstance(d, dict) else None
+            return v if isinstance(v, dict) else {}
+        bin_id = f"pe:{str(pe_forensics.get('sha256') or 'unknown')[:12]}"
+        bin_label = str(pe_forensics.get("file") or bin_label)
         bin_props.update({
-            "pdata_functions": pe_forensics.get("pdata_functions", {}).get("total_runtime_functions", 0),
-            "rtti_vftables": pe_forensics.get("msvc_rtti", {}).get("vftables_count", 0),
-            "pdb_matched": pe_forensics.get("pdb_correlation", {}).get("pdb_verification", {}).get("guid_match", False),
+            "pdata_functions": _sub(pe_forensics, "pdata_functions").get("total_runtime_functions", 0),
+            "rtti_vftables": _sub(pe_forensics, "msvc_rtti").get("vftables_count", 0),
+            "pdb_matched": _sub(_sub(pe_forensics, "pdb_correlation"), "pdb_verification").get("guid_match", False),
         })
 
     if binary_inspection and isinstance(binary_inspection, dict):
         if bin_id == "pe:unknown":
             sha = str(binary_inspection.get("sha256") or binary_inspection.get("file_hash") or "inspected")
             bin_id = f"pe:{sha[:12]}"
-            bin_label = binary_inspection.get("file_name") or binary_inspection.get("file_path") or bin_label
+            bin_label = str(binary_inspection.get("file_name") or binary_inspection.get("file_path") or bin_label)
         bin_props["format"] = binary_inspection.get("format")
         ent = (
             binary_inspection.get("overall_entropy")
             or binary_inspection.get("overall_shannon_entropy")
             or binary_inspection.get("shannon_entropy")
             or (binary_inspection.get("embedded_ai_scan") or {}).get("overall_shannon_entropy")
+            or (embedded_ai_scan or {}).get("overall_shannon_entropy")
         )
         if ent is None:
-            secs = [s for s in (binary_inspection.get("sections") or []) if isinstance(s, dict) and s.get("shannon_entropy") is not None]
+            # Size-weighted aggregate; ELF sections use "size", PE uses
+            # "raw_size", and zero-size sections carry no weight (cycle 2:
+            # equal-weight mean reported 2.604 for a 1.7832-entropy ELF).
+            secs = []
+            for s in (binary_inspection.get("sections") or []):
+                if not isinstance(s, dict) or s.get("shannon_entropy") is None:
+                    continue
+                size = s.get("raw_size", s.get("size", 0))
+                if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 and isinstance(s["shannon_entropy"], (int, float)):
+                    secs.append((float(s["shannon_entropy"]), int(size)))
             if secs:
-                total_raw = sum(max(1, int(s.get("raw_size", 0))) for s in secs)
-                ent = round(sum(float(s["shannon_entropy"]) * max(1, int(s.get("raw_size", 0))) for s in secs) / total_raw, 4)
+                total_raw = sum(size for _, size in secs)
+                ent = round(sum(e * size for e, size in secs) / total_raw, 4)
         bin_props["entropy"] = ent
 
     if bin_id != "pe:unknown":
-        graph.add_node(bin_id, "PE_BINARY", bin_label, properties=bin_props)
+        # An ELF target is not a PE binary and must not inherit the
+        # "target.exe" default label (cycle-2 ground truth).
+        fmt = str(bin_props.get("format") or "").upper()
+        if fmt == "ELF":
+            node_type = "ELF_BINARY"
+            if bin_id.startswith("pe:"):
+                bin_id = "elf:" + bin_id[3:]
+            if bin_label == "target.exe":
+                bin_label = "target.elf"
+        else:
+            node_type = "PE_BINARY"
+        graph.add_node(bin_id, node_type, bin_label, properties=bin_props)
 
     if signature_intel and isinstance(signature_intel, dict):
         trust_stat = signature_intel.get("trust_status", "UNKNOWN")
@@ -617,9 +672,13 @@ def fuse_static_dynamic_ghidra(
             )
 
     if deobfuscation and isinstance(deobfuscation, dict):
-        cff = deobfuscation.get("control_flow_flattening") or {}
+        cff = deobfuscation.get("control_flow_flattening")
+        cff = cff if isinstance(cff, dict) else {}
         has_cff = bool(cff.get("has_control_flow_flattening", False))
-        op_cnt = int(deobfuscation.get("opaque_predicates_detected", 0) or 0)
+        try:
+            op_cnt = int(deobfuscation.get("opaque_predicates_detected", 0) or 0)
+        except (TypeError, ValueError):
+            op_cnt = 0
         if has_cff or op_cnt > 0:
             obf_id = "obf:signals"
             graph.add_node(
@@ -714,7 +773,8 @@ def fuse_static_dynamic_ghidra(
                 "verification_level": cg_vlevel,
                 "call_edges": ghidra_call_graph.get("call_edges_count", 0),
                 "indirect_calls": ghidra_call_graph.get("indirect_calls_count", 0),
-                "sensitive_apis": len(ghidra_call_graph.get("sensitive_api_reachability", [])),
+                "sensitive_apis": ghidra_call_graph.get("sensitive_api_reachability_count",
+                    len(ghidra_call_graph["sensitive_api_reachability"]) if isinstance(ghidra_call_graph.get("sensitive_api_reachability"), list) else 0),
                 "provenance_status": ghidra_provenance.get("status") if ghidra_provenance else "NOT_PROVIDED",
             },
         )
@@ -752,7 +812,7 @@ def fuse_static_dynamic_ghidra(
                 "verification_level": df_vlevel,
                 "sources_count": ghidra_data_flow.get("sources_count", 0),
                 "sinks_count": ghidra_data_flow.get("sinks_count", 0),
-                "slice_depth": len(ghidra_data_flow.get("backward_slice", [])),
+                "slice_depth": len(ghidra_data_flow["backward_slice"]) if isinstance(ghidra_data_flow.get("backward_slice"), list) else 0,
                 "provenance_status": ghidra_provenance.get("status") if ghidra_provenance else "NOT_PROVIDED",
             },
         )
@@ -884,9 +944,10 @@ def fuse_static_dynamic_ghidra(
                 },
             )
 
+    fused = graph.to_dict()
     result = {
-        "status": "ok",
-        "fused_graph": graph.to_dict(),
+        "status": "ok" if fused["total_nodes"] else "no_evidence",
+        "fused_graph": fused,
         "epistemic_classification": "MULTI_SIGNAL_EVIDENCE_FUSION",
     }
     if assess_evidence:

@@ -180,6 +180,62 @@ def check_environment(launcher, target, directory, env, *, live=False, timeout=1
     return report
 
 
+def scaled_timeout(binary_path: str) -> int:
+    """Size-aware default timeout: measured 2026-12-17, a 16KB target
+    finished in ~20s while an 8MB target exceeded a flat 300s. Budget
+    120s base plus 60s per MiB, capped at 1800s."""
+    try:
+        size = os.path.getsize(binary_path)
+    except OSError:
+        size = 0
+    return min(1800, 120 + int(60 * size / (1024 * 1024)))
+
+
+def scaled_maxmem(binary_path: str) -> str:
+    """JVM heap for headless Ghidra, bounded by actually available memory
+    so a large target cannot OOM the host. Explicit GHIDRA_HEADLESS_MAXMEM
+    in the environment always wins (handled by the caller)."""
+    available = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    available = int(line.split()[1]) * 1024
+                    break
+    except (OSError, ValueError, IndexError):
+        available = None
+    if available is None and os.name == "nt":
+        # Windows mission 2026-12-19: heap was pinned at 2G on Windows
+        # (no /proc) and ntdll extraction OOMed despite 3.3GB free.
+        try:
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                available = int(status.ullAvailPhys)
+        except Exception:
+            available = None
+    if available is None:
+        return "2G"
+    heap = max(2 << 30, min(4 << 30, available * 3 // 5))
+    return f"{heap >> 20}M"
+
+
+
 def _prepare_bridge(launcher: Path, source: Path, output: Path, timeout: float, env):
     """Compile only the bundled bridge. Ghidra can load a .class without the OSGi source compiler."""
     home = env.get("JAVA_HOME")
@@ -257,6 +313,7 @@ class GhidraHeadlessRunner:
         analyzed_funcs = 0
         total = None
         diagnostics = set()
+        extraction_partial = False
         opaque_detected = 0
         cff_detected = 0
         for line in (stdout or "").splitlines():
@@ -284,8 +341,19 @@ class GhidraHeadlessRunner:
                     done, seen = map(int, counts.groups())
                     if done <= seen:
                         analyzed_funcs, total = done, seen
+            elif "Extraction Partial" in line:
+                extraction_partial = True
         return {
             "analyzed_functions_count": analyzed_funcs,
+            "total_functions_count": total or 0,
+            # Cycle-7 batch C ground truth: ELF 20/27 and PE 126/169
+            # with extraction_partial=False (the gap is external/import
+            # functions the bridge does not extract). Declare the gap
+            # as its own number so "not partial" is never read as
+            # "everything analyzed".
+            "functions_not_analyzed_count": max(
+                (total or 0) - analyzed_funcs, 0),
+            "extraction_partial": extraction_partial,
             "opaque_predicates_detected": opaque_detected,
             "cff_backbones_detected": cff_detected,
         }, total, sorted(diagnostics)
@@ -295,7 +363,7 @@ class GhidraHeadlessRunner:
         cls,
         binary_path: str,
         apply: bool = False,
-        timeout_sec: int = 300,
+        timeout_sec: Optional[int] = None,
         delete_project: bool = True,
         ghidra_path: Optional[str] = None,
         post_script: str = "BintraGhidraBridge.java",
@@ -312,6 +380,10 @@ class GhidraHeadlessRunner:
         Raises ``FileNotFoundError`` when no Ghidra installation can be discovered.
         """
         from security import Capability, ExecutionGuard, GhidraProjectGuard
+
+        timeout_basis = "explicit" if timeout_sec else "size_scaled"
+        if not timeout_sec:
+            timeout_sec = scaled_timeout(binary_path)
 
         ExecutionGuard.request_access(
             component=guard_component,
@@ -348,6 +420,8 @@ class GhidraHeadlessRunner:
                                       target=proj_dir, capability=Capability.WORKSPACE_WRITE, access_mode="WRITE")
         deadline = time.monotonic() + timeout_sec
         env = _headless_env()
+        if not env.get("GHIDRA_HEADLESS_MAXMEM"):
+            env["GHIDRA_HEADLESS_MAXMEM"] = scaled_maxmem(binary_path)
         bundled = post_script == "BintraGhidraBridge.java"
         check = check_environment(headless_bin.absolute(), binary_path, proj_dir, env,
                                   live=preflight == "live", bundled=bundled,
@@ -359,19 +433,36 @@ class GhidraHeadlessRunner:
             failed = bool(check["issues"])
             return {"status": "error" if failed else "partial_success" if check["warnings"] else "ok",
                     "exit_code": 1 if failed else 0, "is_error": failed, "preflight": check,
-                    "analysis_started": False}
+                    "analysis_started": False, "timeout_seconds": timeout_sec,
+                    "timeout_basis": timeout_basis,
+                    "jvm_maxmem": env.get("GHIDRA_HEADLESS_MAXMEM")}
         GhidraProjectGuard.register_and_prepare_project(guard_component, proj_dir, proj_name)
 
         effective_script_args = list(script_args or [])
         if apply and "apply" not in effective_script_args:
             effective_script_args.append("apply")
+        # Recognize both key=value and the pair form the bridge accepts, so
+        # an explicit caller budget is never silently overridden by ours.
+        if not any(isinstance(a, str) and (a == "budget_seconds" or a.startswith("budget_seconds="))
+                   for a in effective_script_args):
+            # Bridge decompilation gets a declared share of the budget so a
+            # large binary yields partial coverage, not a bare timeout.
+            effective_script_args.append(f"budget_seconds={max(60, timeout_sec // 4)}")
+        if not any(isinstance(a, str) and (a == "max_functions" or a.startswith("max_functions="))
+                   for a in effective_script_args):
+            effective_script_args.append("max_functions=1500")
 
         compiled = False
         compiler_log = ""
         if bundled:
             env["BINTRA_ROOT"] = str(REPO_ROOT if SRC_DIR.name == "src" else SRC_DIR)
             env["PYTHON_EXE"] = sys.executable
-        cmd = [str(headless_bin), proj_dir, proj_name, "-import", binary_path, "-overwrite"]
+        cmd = [str(headless_bin), proj_dir, proj_name, "-import", binary_path, "-overwrite",
+               # Bounded analysis phase: on a small-CPU host full analysis of
+               # a large binary exceeds any sane outer timeout and yields
+               # nothing. Ghidra stops analysis at this budget and still
+               # runs the bridge; partiality is declared in the result.
+               "-analysisTimeoutPerFile", str(max(60, timeout_sec // 4))]
         try:
             with tempfile.TemporaryDirectory(prefix="bridge_", dir=proj_dir) as temp:
                 if bundled:
@@ -398,20 +489,38 @@ class GhidraHeadlessRunner:
 
         combined = stdout + "\n" + stderr
         bridge_completed = bundled and "[Bintra] Analysis Complete:" in stdout
+        # Every Ghidra WARN line is declared in analysis_warnings (measured
+        # 2026-12-18: 9 WARN lines in stdout were reported as zero warnings).
+        # Dedupe stdout/stderr mirrors of the same diagnostic; cap the list
+        # and declare the true total so truncation is never silent.
         warnings = []
+        seen_warnings = set()
+        for line in combined.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("WARN "):
+                continue
+            key = stripped[5:].strip().removesuffix(" (java)")
+            if key in seen_warnings:
+                continue
+            seen_warnings.add(key)
+            warnings.append(stripped)
+        warnings_total = len(warnings)
+        warnings = warnings[:200]
         # Ghidra may mirror a nonfatal analyzer warning to stderr as an exception.
-        # Exclude only that exact diagnostic after both analysis passes succeeded.
+        # Exclude only that exact diagnostic after both analysis passes succeeded;
+        # generic WARN lines stay subject to script-error markers below.
+        exempt = []
         if (bridge_completed and returncode == 0 and "REPORT: Analysis succeeded" in stdout
                 and "REPORT: Post-analysis succeeded" in stdout):
             for line in stdout.splitlines():
                 if (line.startswith("WARN ") and "GhidraScriptLoadException:" in line
                         and "bundle containing script:" in line and ".java" in line
                         and "BintraGhidraBridge" not in line):
-                    warnings.append(line.strip())
-        mirrored = {w[4:].strip().removesuffix(" (java)") for w in warnings}
+                    exempt.append(line.strip())
+        mirrored = {w[4:].strip().removesuffix(" (java)") for w in exempt}
         has_script_error = any(
             marker in line for line in combined.splitlines()
-            if line.strip() not in warnings and line.strip() not in mirrored
+            if line.strip() not in exempt and line.strip() not in mirrored
             for marker in SCRIPT_ERROR_MARKERS
         )
         if compiled and not bridge_completed:
@@ -424,10 +533,14 @@ class GhidraHeadlessRunner:
             "command": cmd,
             "preflight": check,
             "analysis_started": "REPORT: Processing input files" in stdout,
-            "status": "error" if effective_exit else "partial_success" if warnings or diagnostics or incomplete else "ok",
+            "status": "error" if effective_exit else "partial_success" if (
+                warnings or diagnostics or incomplete
+                or metrics.get("extraction_partial")
+                or "Analysis timed out" in combined) else "ok",
             "enumerated_functions_count": total,
             "ghidra_diagnostics": diagnostics,
             "analysis_warnings": warnings,
+            "analysis_warnings_count": warnings_total,
             "bridge_completed": bridge_completed,
             "precompiled_bridge": compiled,
             "compiler_log": compiler_log,
@@ -436,6 +549,9 @@ class GhidraHeadlessRunner:
             "raw_returncode": returncode,
             "is_timeout": timed_out,
             "timeout_seconds": timeout_sec,
+            "timeout_basis": timeout_basis,
+            "analysis_partial": "Analysis timed out" in combined,
+            "jvm_maxmem": env.get("GHIDRA_HEADLESS_MAXMEM"),
             "script_error_detected": has_script_error,
             "is_error": effective_exit != 0,
             "project_name": proj_name,

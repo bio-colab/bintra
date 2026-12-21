@@ -128,7 +128,10 @@ class TestDiagnosticContracts(unittest.TestCase):
                 patch('subprocess.run',return_value=CompletedProcess([],0,'','')):
             d=GhidraHeadlessRunner.run(binary_path=sys.executable,max_cpu=2,script_args=["fixture"])
         cmd=d["command"]
-        self.assertEqual(cmd[cmd.index("-postScript")+2:], ["fixture"])
+        args=cmd[cmd.index("-postScript")+2:]
+        self.assertEqual(args[0], "fixture")
+        self.assertTrue(any(a.startswith("budget_seconds=") for a in args))
+        self.assertTrue(any(a.startswith("max_functions=") for a in args))
         self.assertLess(cmd.index("-max-cpu" if "-max-cpu" in cmd else "-maxCpu"),cmd.index("-postScript"))
 
     def test_shared_user_does_not_prove_exclusivity(self):

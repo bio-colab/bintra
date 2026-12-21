@@ -62,6 +62,8 @@ class KernelDriverInspector:
 
     @classmethod
     def enumerate_loaded_drivers(cls, max_drivers: int = 512) -> List[Dict[str, Any]]:
+        if sys.platform.startswith("linux"):
+            return cls._enumerate_drivers_linux(max_drivers=max_drivers)
         return cls._inventory(max_drivers)[0]
 
     @classmethod
@@ -114,9 +116,93 @@ class KernelDriverInspector:
         return rows, issue, count
 
     @classmethod
+    def _enumerate_drivers_linux(cls, max_drivers: int = 512) -> List[Dict[str, Any]]:
+        """Loaded kernel modules from /proc/modules plus drivers bound to
+        sysfs devices. Kernel base addresses are not exposed to unprivileged
+        readers on Linux and are reported as None, never invented."""
+        drivers: Dict[str, Dict[str, Any]] = {}
+        try:
+            with open("/proc/modules", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 5:
+                        continue
+                    name = parts[0]
+                    drivers[name] = {
+                        "driver_name": name,
+                        "kernel_image_base": None,
+                        "kernel_base_int": None,
+                        "file_path": None,
+                        "file_exists": None,
+                        "file_size": None,
+                        "module_size_bytes": int(parts[1]) if parts[1].isdigit() else None,
+                        "refcount": int(parts[2]) if parts[2].isdigit() else None,
+                        "state": parts[4],
+                        "source": "proc_modules",
+                        "bound_device_count": 0,
+                    }
+                    if len(drivers) >= max_drivers:
+                        break
+        except OSError:
+            pass
+        # Bound drivers from sysfs (covers built-in drivers /proc/modules
+        # omits). Every bus is scanned: restricting to pci/usb/platform/
+        # virtio silently dropped bound drivers on cpu, serial-base, nd,
+        # faux and other buses. Devices are deduped by canonical path so
+        # a device listed under two buses is counted once.
+        try:
+            buses = sorted(os.listdir("/sys/bus"))
+        except OSError:
+            buses = []
+        seen_devices = set()
+        for bus in buses:
+            root = f"/sys/bus/{bus}/devices"
+            try:
+                entries = os.listdir(root)
+            except OSError:
+                continue
+            for entry in entries[:4096]:
+                dev_path = os.path.join(root, entry)
+                try:
+                    driver = os.path.basename(
+                        os.readlink(os.path.join(dev_path, "driver")))
+                except OSError:
+                    continue
+                canonical = os.path.realpath(dev_path)
+                if canonical in seen_devices:
+                    continue
+                seen_devices.add(canonical)
+                if driver in drivers:
+                    drivers[driver]["bound_device_count"] += 1
+                elif len(drivers) < max_drivers:
+                    drivers[driver] = {
+                        "driver_name": driver,
+                        "kernel_image_base": None,
+                        "kernel_base_int": None,
+                        "file_path": None,
+                        "file_exists": None,
+                        "file_size": None,
+                        "module_size_bytes": None,
+                        "refcount": None,
+                        "state": "BoundToDevice",
+                        "source": f"sysfs_{bus}_binding",
+                        "bound_device_count": 1,
+                    }
+        return [drivers[k] for k in sorted(drivers)][:max_drivers]
+
+    @classmethod
     def find_driver(cls, driver_name: str) -> Optional[Dict[str, Any]]:
         """Finds a specific loaded driver by name (e.g. 'nvlddmkm.sys', 'dxgkrnl.sys')."""
         target = driver_name.lower()
+        if sys.platform.startswith("linux"):
+            for ext in (".sys", ".dll", ".exe", ".ko"):
+                if target.endswith(ext):
+                    target = target[: -len(ext)]
+                    break
+            for d in cls.enumerate_loaded_drivers(max_drivers=1024):
+                if d.get("driver_name", "").lower().replace("-", "_") == target.replace("-", "_"):
+                    return d
+            return None
         if not target.endswith(".sys") and not target.endswith(".dll") and not target.endswith(".exe"):
             target += ".sys"
 
@@ -133,13 +219,14 @@ class KernelDriverInspector:
         all_drivers = cls.enumerate_loaded_drivers(max_drivers=1024)
         return [
             d for d in all_drivers
-            if target in d.get("driver_name", "").lower() or target in d.get("file_path", "").lower()
+            if target in (d.get("driver_name") or "").lower()
+            or target in (d.get("file_path") or "").lower()
         ]
 
     @classmethod
     def audit_drivers(cls, *, offset=0, limit=None, driver_name_filter=None) -> Dict[str, Any]:
         """Runs complete kernel driver diagnostic audit."""
-        if os.name != "nt":
+        if os.name != "nt" and not sys.platform.startswith("linux"):
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -148,38 +235,63 @@ class KernelDriverInspector:
         if type(offset) is not int or offset < 0 or (limit is not None and (
                 type(limit) is not int or not 1 <= limit <= 256)):
             raise ValueError("offset must be nonnegative and limit must be 1..256")
-        drivers, issue, count = cls._inventory()
-        if not drivers:
+        # os.name is the host-family signal the Windows path keys on; a
+        # linux sys.platform with os.name == "nt" must take the PSAPI
+        # inventory path, not the /proc one.
+        linux = sys.platform.startswith("linux") and os.name != "nt"
+        if linux:
+            drivers = cls.enumerate_loaded_drivers(max_drivers=65536)
+            issue, count = None, len(drivers)
+        else:
+            drivers, issue, count = cls._inventory()
+        if not drivers and not linux:
             return dict(status="unavailable", reason=issue, reported_slots=count)
         summary = dict(status="partial" if issue else "success", total_drivers_loaded=count,
-                       identified_count=sum(bool(d["driver_name"]) for d in drivers),
-                       unresolved_files=sum(not d["file_exists"] for d in drivers))
+                       identified_count=sum(bool(d.get("driver_name")) for d in drivers),
+                       unresolved_files=sum(not d.get("file_exists") for d in drivers))
         if issue:
             summary["reason"] = issue
         if driver_name_filter or limit is not None or offset:
             needle = (driver_name_filter or "").casefold()
-            matches = [d for d in drivers if needle in d["driver_name"].casefold()
-                       or needle in d["file_path"].casefold()]
-            matches.sort(key=lambda d: (d["driver_name"].casefold(), d["file_path"].casefold()))
+            matches = [d for d in drivers if needle in (d.get("driver_name") or "").casefold()
+                       or needle in (d.get("file_path") or "").casefold()]
+            matches.sort(key=lambda d: ((d.get("driver_name") or "").casefold(),
+                                        (d.get("file_path") or "").casefold()))
             end = offset + (limit or (len(matches) if driver_name_filter and not offset else 50))
             page = matches[offset:end]
             if limit is not None or offset:
                 page = [{k: v for k, v in d.items() if not k.startswith("kernel_")} for d in page]
-            summary["unresolved_files"] = sum(not d["file_exists"] for d in matches)
+            summary["unresolved_files"] = sum(not d.get("file_exists") for d in matches)
             return dict(summary, filter=driver_name_filter, matched_count=len(matches), offset=offset,
                         next_offset=end if end < len(matches) else None, drivers=page)
 
         graphics_drivers = [
             d for d in drivers
-            if any(k in d["driver_name"].lower() for k in ("nvlddmkm", "amdkmdag", "igdkmd", "dxgkrnl", "watchdog"))
+            if any(k in d["driver_name"].lower() for k in (
+                ("nvidia", "amdgpu", "i915", "nouveau", "radeon", "virtio_gpu", "vmwgfx")
+                if linux else
+                ("nvlddmkm", "amdkmdag", "igdkmd", "dxgkrnl", "watchdog")))
         ]
         audio_drivers = [
             d for d in drivers
-            if any(k in d["driver_name"].lower() for k in ("hdaudio", "portcls", "usbaudio", "realtek"))
+            if any(k in d["driver_name"].lower() for k in (
+                ("snd", "hdaudio", "usbaudio", "sof")
+                if linux else
+                ("hdaudio", "portcls", "usbaudio", "realtek")))
         ]
 
         return {
-            **summary,
+**summary,
+            **({"platform": sys.platform,
+                "audit_method": "LINUX_PROC_MODULES_AND_SYSFS_BINDINGS",
+                "proc_modules_available": os.path.exists("/proc/modules"),
+                "note": "Kernel base addresses are not exposed on Linux and are reported as null."
+                        + ("" if os.path.exists("/proc/modules") else
+                           " /proc/modules is absent on this host, so only sysfs-bound drivers are listed; unbound loaded modules cannot be enumerated.")}
+               if linux else {}),
+            "drivers_sample_truncated": len(drivers) > 10,
+            "total_bound_devices": sum(
+                d.get("bound_device_count", 0) for d in drivers),
             "graphics_drivers": graphics_drivers,
             "audio_drivers": audio_drivers,
             "drivers_sample": drivers[:10]

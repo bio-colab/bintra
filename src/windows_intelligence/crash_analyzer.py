@@ -8,6 +8,9 @@ and provides a native pure-Python MiniDump (.dmp) header/stream parser.
 import os
 import sys
 import glob
+import json
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from typing import Dict, Any, List, Optional
 
@@ -307,6 +310,8 @@ class WindowsCrashAnalyzer:
     def collect_crash_evidence(cls, binary_path: Optional[str] = None) -> Dict[str, Any]:
         """Gathers all available crash evidence from WER archives, Event Logs, and MiniDump files."""
         if sys.platform != "win32":
+            if sys.platform.startswith("linux"):
+                return cls._collect_crash_evidence_linux(binary_path)
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -349,4 +354,133 @@ class WindowsCrashAnalyzer:
             "wer_reports": wer_reports,
             "event_log_errors": event_logs,
             "minidumps": dmp_reports
+        }
+
+    @classmethod
+    def _collect_crash_evidence_linux(cls, binary_path: Optional[str] = None) -> Dict[str, Any]:
+        """Linux crash evidence from systemd-coredump and the journal.
+
+        Every source checked is reported with its availability. An empty
+        result means no evidence was found in the sources that exist on
+        this host; it never invents a crash and never claims a source
+        was checked when it was absent.
+        """
+        target = os.path.basename(binary_path).lower() if binary_path else None
+        sources: List[Dict[str, Any]] = []
+        coredumps: List[Dict[str, Any]] = []
+        journal_events: List[Dict[str, Any]] = []
+
+        def matches(name: Optional[str]) -> bool:
+            return not target or (bool(name) and target in str(name).lower())
+
+        # 1. systemd-coredump catalogue
+        coredumpctl = shutil.which("coredumpctl")
+        src = {"source": "systemd_coredumpctl", "available": bool(coredumpctl),
+               "checked": False, "records_found": 0}
+        if coredumpctl:
+            try:
+                res = subprocess.run(
+                    [coredumpctl, "list", "--no-pager", "--json=short"],
+                    capture_output=True, text=True, timeout=20, shell=False)
+                src["checked"] = True
+                src["exit_code"] = res.returncode
+                records = []
+                if res.returncode == 0 and res.stdout.strip():
+                    try:
+                        records = json.loads(res.stdout)
+                    except json.JSONDecodeError:
+                        src["parse_error"] = "coredumpctl JSON output could not be parsed"
+                for rec in records if isinstance(records, list) else []:
+                    exe = rec.get("exe") or rec.get("comm") or ""
+                    if matches(os.path.basename(str(exe))):
+                        coredumps.append({
+                            "source": "SYSTEMD_COREDUMP",
+                            "exe": rec.get("exe"),
+                            "comm": rec.get("comm"),
+                            "pid": rec.get("pid"),
+                            "signal": rec.get("sig"),
+                            "timestamp": rec.get("time"),
+                            "corefile": rec.get("corefile"),
+                        })
+                src["records_found"] = len(coredumps)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                src["error"] = str(exc)
+        sources.append(src)
+
+        # 2. Core dump storage directory (present even without the tool)
+        core_dir = "/var/lib/systemd/coredump"
+        src = {"source": "coredump_storage_dir", "path": core_dir,
+               "available": os.path.isdir(core_dir), "checked": False,
+               "records_found": 0}
+        if src["available"]:
+            try:
+                names = sorted(os.listdir(core_dir))
+                src["checked"] = True
+                found = [n for n in names if matches(n)]
+                src["records_found"] = len(found)
+                for name in found[:20]:
+                    if not any(c.get("corefile") == name for c in coredumps):
+                        coredumps.append({"source": "COREDUMP_FILE",
+                                          "corefile": os.path.join(core_dir, name)})
+            except OSError as exc:
+                src["error"] = str(exc)
+        sources.append(src)
+
+        # 3. Journal coredump messages (bounded, read-only)
+        journalctl = shutil.which("journalctl")
+        src = {"source": "journald_systemd_coredump", "available": bool(journalctl),
+               "checked": False, "records_found": 0}
+        if journalctl:
+            try:
+                res = subprocess.run(
+                    [journalctl, "--no-pager", "-t", "systemd-coredump",
+                     "-n", "50", "-o", "json"],
+                    capture_output=True, text=True, timeout=20, shell=False)
+                src["checked"] = True
+                src["exit_code"] = res.returncode
+                for line in res.stdout.splitlines():
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    msg = rec.get("MESSAGE", "")
+                    if matches(msg) or matches(rec.get("_COMM")):
+                        journal_events.append({
+                            "source": "JOURNALD_COREDUMP",
+                            "message": msg[:500] if isinstance(msg, str) else str(msg)[:500],
+                            "comm": rec.get("_COMM"),
+                            "pid": rec.get("_PID"),
+                            "timestamp": rec.get("__REALTIME_TIMESTAMP"),
+                        })
+                src["records_found"] = len(journal_events)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                src["error"] = str(exc)
+        sources.append(src)
+
+        # 4. Kernel core pattern (where cores would go at all)
+        core_pattern = None
+        try:
+            with open("/proc/sys/kernel/core_pattern", encoding="utf-8") as fh:
+                core_pattern = fh.read().strip()
+        except OSError:
+            pass
+        sources.append({"source": "kernel_core_pattern", "available": core_pattern is not None,
+                        "checked": core_pattern is not None, "value": core_pattern})
+
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_COREDUMP_JOURNAL",
+            "query_target": binary_path,
+            "wer_reports_found": 0,
+            "event_log_errors_found": len(journal_events),
+            "minidumps_found": 0,
+            "coredumps_found": len(coredumps),
+            "wer_reports": [],
+            "event_log_errors": journal_events,
+            "minidumps": [],
+            "coredumps": coredumps,
+            "sources_checked": sources,
+            "note": ("Empty lists mean no crash evidence was found in the "
+                     "available sources listed in sources_checked."),
         }

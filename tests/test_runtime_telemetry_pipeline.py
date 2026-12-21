@@ -145,7 +145,8 @@ class TestRuntimeTelemetryPipeline(unittest.TestCase):
         # =====================================================================
         # STAGE 3: Real-Time ETW Capture & Causality Timeline
         # =====================================================================
-        session = EtwLiveCaptureSession(session_name="IntegrationPipelineTrace", target_pid=1337)
+        # Manual-event plumbing: explicit simulated opt-in off Windows.
+        session = EtwLiveCaptureSession(session_name="IntegrationPipelineTrace", target_pid=1337, allow_simulated=True)
         session.start_session()
         t_base = time.time()
 

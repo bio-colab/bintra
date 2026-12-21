@@ -31,14 +31,6 @@ class CommandExecutor:
         """
         Executes a registered command safely and returns parsed JSON.
         """
-        if sys.platform != "win32":
-            return {
-                "status": "not_applicable",
-                "platform": sys.platform,
-                "command_id": command_id,
-                "error": "Windows Command Execution harness requires a Windows host system."
-            }
-
         spec = CommandCatalog.get_spec(command_id)
         if not spec:
             return {
@@ -46,6 +38,37 @@ class CommandExecutor:
                 "command_id": command_id,
                 "error": f"Command '{command_id}' is not registered in the immutable CommandCatalog."
             }
+
+        # 0. Platform gate: a spec only runs on its own platform. Windows-only
+        # IDs on Linux (and vice versa) are unsupported, never emulated.
+        host_platform = "linux" if sys.platform.startswith("linux") else (
+            "windows" if sys.platform == "win32" else sys.platform)
+        if spec.platform != host_platform:
+            return {
+                "status": "unsupported",
+                "platform": sys.platform,
+                "command_id": command_id,
+                "error": f"Command '{command_id}' is a {spec.platform} catalog command "
+                         f"with no honest {host_platform} equivalent."
+            }
+
+        # 0b. Required kernel/systemd interface (cycle 4): lsmod is
+        # installed on this VM but /proc/modules is absent, so every
+        # driver_list execution failed while list claimed supported.
+        # Report unsupported honestly instead of a raw nonzero exit;
+        # never synthesize module data the kernel does not expose.
+        if spec.requires_path:
+            import os
+            if not os.path.exists(spec.requires_path):
+                return {
+                    "status": "unsupported",
+                    "platform": sys.platform,
+                    "command_id": command_id,
+                    "requires_path": spec.requires_path,
+                    "error": f"Command '{command_id}' requires {spec.requires_path}, "
+                             f"which is absent on this host; {spec.binary_name} "
+                             f"cannot enumerate it here.",
+                }
 
         # 1. Build Compatibility Check
         actual_build = current_build
@@ -55,7 +78,7 @@ class CommandExecutor:
             except Exception:
                 actual_build = None
 
-        if actual_build is not None and actual_build < spec.min_windows_build:
+        if spec.platform == "windows" and actual_build is not None and actual_build < spec.min_windows_build:
             return {
                 "status": "error",
                 "command_id": command_id,
@@ -98,7 +121,7 @@ class CommandExecutor:
             return {
                 "status": "error",
                 "command_id": command_id,
-                "error": f"System executable '{spec.binary_name}' could not be located in System32 or PATH."
+                "error": f"System executable '{spec.binary_name}' could not be located in trusted system paths."
             }
 
         # 4. Construct Command Vector (No shell=True)
@@ -175,6 +198,8 @@ class CommandExecutor:
             return {
                 "status": "success",
                 "subprocess_status": "success",
+                "platform": sys.platform,
+                "audit_method": "LINUX_COMMAND_CATALOG" if spec.platform == "linux" else "WINDOWS_COMMAND_CATALOG",
                 "command_id": command_id,
                 "schema": spec.output_schema,
                 "executable": binary_path,

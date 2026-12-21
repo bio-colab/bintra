@@ -20,7 +20,8 @@ def cmd_dmp_inspect(cmd: str) -> None:
     """bintra dmp-inspect"""
     parser = argparse.ArgumentParser(description="Multi-stream MiniDump crash inspection and root cause analysis")
     parser.add_argument("command")
-    parser.add_argument("--file", "--dmp", dest="file", default=None, help="Path to .dmp file (if omitted, scans standard dump paths)")
+    parser.add_argument("--file", "--dmp", "--input", dest="file", default=None,
+                        help="Path to .dmp file (canonical: --file; if omitted, scans standard dump paths)")
     parser.add_argument("--scan", action="store_true", help="Scan system for recent crash dumps")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args()
@@ -145,6 +146,7 @@ def cmd_mem_scan(cmd: str) -> None:
     parser.add_argument("--high-value", default=None, help="High value for 'between' scan mode")
     parser.add_argument("--session-file", default=None, help="Path to state file to enable iterative First Scan -> Next Scan filtering")
     parser.add_argument("--max-results", type=int, default=100, help="Maximum number of matches to display")
+    parser.add_argument("--all-regions", action="store_true", help="Scan all readable regions, not only writable ones (finds const/rodata values)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args(sys.argv[2:])
 
@@ -222,7 +224,8 @@ def cmd_mem_scan(cmd: str) -> None:
             scan_type=scan_mode,
             value=val,
             min_val=val,
-            max_val=high_val
+            max_val=high_val,
+            writable_only=not args.all_regions
         )
 
     if args.session_file and res.get("session_id"):
@@ -234,7 +237,7 @@ def cmd_mem_scan(cmd: str) -> None:
         print_intro(cmd, res)
         is_next = "surviving_count" in res
         total = res.get("surviving_count") if is_next else res.get("total_candidates", 0)
-        sample = res.get("surviving_sample") if is_next else res.get("candidates_sample", [])
+        sample = (res.get("surviving_sample") or res.get("candidates_sample", [])) if is_next else res.get("candidates_sample", [])
         lines = [
             f"# Memory Scan Report (PID: {args.pid})",
             f"- **Scan Pass:** `{'Next Scan' if is_next else 'First Scan'}` (Session ID: `{res.get('session_id')}`)",
@@ -259,7 +262,8 @@ def cmd_pointer_scan(cmd: str) -> None:
     """bintra pointer-scan"""
     parser = argparse.ArgumentParser(prog="bintra pointer-scan", description="Multi-level static module base pointer path resolver")
     parser.add_argument("--pid", type=int, required=True, help="Target process PID")
-    parser.add_argument("--target", required=True, help="Target dynamic address (e.g. '0x7fff12340000')")
+    parser.add_argument("--target", required=True,
+                        help="Target dynamic address, e.g. 0x7fff12340000 (address, not a file: canonical --file does not apply)")
     parser.add_argument("--max-depth", type=int, default=2, choices=[1, 2, 3], help="Maximum pointer indirection depth")
     parser.add_argument("--max-offset", type=int, default=4096, help="Maximum struct offset (default: 4096)")
     parser.add_argument("--max-results", type=int, default=20, help="Maximum number of resolved pointer paths")
@@ -358,8 +362,10 @@ def cmd_dissect_struct(cmd: str) -> None:
 def cmd_crash_rca(cmd: str) -> None:
     """bintra crash-rca"""
     parser = argparse.ArgumentParser(prog="bintra crash-rca", description="Automated Crash Root Cause Analysis (MiniDump + Disassembly)")
-    parser.add_argument("--dmp", "--file", dest="dmp_path", required=True, help="Path to Windows MiniDump (.dmp) file")
-    parser.add_argument("--binary", default=None, help="Optional path to target executable for machine code disassembly")
+    parser.add_argument("--file", "--dmp", "--input", dest="dmp_path", required=True,
+                        help="Path to Windows MiniDump (.dmp) file (canonical: --file; --dmp kept)")
+    parser.add_argument("--binary", default=None,
+                        help="Optional secondary executable for disassembly (semantic name kept; --file is the dump)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args(sys.argv[2:])
 
@@ -394,12 +400,16 @@ def cmd_etw_capture(cmd: str) -> None:
     session = EtwLiveCaptureSession(session_name=args.session_name, target_pid=args.pid)
     start_res = session.start_session()
     try:
-        time.sleep(bounded_duration)
+        # Unsupported host: nothing is capturing, so do not wait out the
+        # requested duration pretending a trace is running.
+        if start_res.get("status") != "unsupported":
+            time.sleep(bounded_duration)
     finally:
         stop_res = session.stop_session()
 
     timeline = session.get_timeline(pid=args.pid)
     correlation = EtwTimelineCorrelator.correlate_crash_timeline(timeline)
+    correlation["status"] = start_res.get("status")
     correlation["session_info"] = start_res
     correlation["stop_info"] = stop_res
 

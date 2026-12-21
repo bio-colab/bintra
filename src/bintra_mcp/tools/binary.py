@@ -112,7 +112,12 @@ class BinaryToolsMixin:
     def _tool_scan_hybrid(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_scan_hybrid"""
         path = args["file_path"]
-        return HybridBinaryDissector.scan_for_embedded_logic(path)
+        res = HybridBinaryDissector.scan_for_embedded_logic(path)
+        # GGUF deep validation already runs inside the engine scan (the
+        # shared CLI/triage/MCP path); re-applying the shared helper is
+        # idempotent and keeps this handler correct on its own.
+        from gguf_deep_validation import apply_gguf_deep_validation
+        return apply_gguf_deep_validation(res, file_path=path)
 
     def _tool_sensory_audit(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_sensory_audit"""

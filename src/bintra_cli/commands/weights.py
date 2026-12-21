@@ -22,7 +22,7 @@ from bintra_engine import (
     _ensure_utf8_stdio,
 )
 
-from bintra_cli.commands._common import flag_value, guard_output_path, rename_flag
+from bintra_cli.commands._common import first_flag_value, flag_value, guard_output_path
 
 _IN_PLACE_WEIGHTS = (
     "TARGET_WRITE_FORBIDDEN: Direct in-place modification of model weights is strictly forbidden by "
@@ -38,13 +38,15 @@ def _build_weight_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     sub_p = subparsers.add_parser("subspace", help="Extract SVD/Extreme/Slice subspace of a tensor")
-    sub_p.add_argument("--model", "--source", "--file", dest="model", required=True, help="Safetensors model path")
+    sub_p.add_argument("--file", "--model", "--source", "--input", "--binary", dest="model", required=True,
+                        help="Safetensors model path (canonical: --file; --model kept)")
     sub_p.add_argument("--tensor", required=True, help="Tensor name")
     sub_p.add_argument("--mode", choices=["svd_modes", "sparse_extremes", "coordinate_slice"], default="svd_modes")
     sub_p.add_argument("--top-k", type=int, default=8, help="Top-k singular modes or extremes")
 
     dec_p = subparsers.add_parser("decompile", help="Decompile neural circuit to pseudocode")
-    dec_p.add_argument("--model", "--source", "--file", dest="model", required=True, help="Safetensors model path")
+    dec_p.add_argument("--file", "--model", "--source", "--input", "--binary", dest="model", required=True,
+                        help="Safetensors model path (canonical: --file; --model kept)")
     dec_p.add_argument("--tensor", required=True, help="Tensor name to decompile")
     dec_p.add_argument("--layer", type=int, default=0, help="Layer index")
     dec_p.add_argument("--head", type=int, default=0, help="Head index")
@@ -57,7 +59,8 @@ def _build_weight_parser() -> argparse.ArgumentParser:
     )
 
     patch_p = subparsers.add_parser("patch", help="Apply surgical weight-space patch")
-    patch_p.add_argument("--source", "--model", "--file", dest="source", required=True, help="Source safetensors model")
+    patch_p.add_argument("--file", "--source", "--model", "--input", "--binary", dest="source", required=True,
+                         help="Source safetensors model (canonical: --file; --source kept)")
     patch_p.add_argument("--output", required=True, help="Output patched safetensors model")
     patch_p.add_argument("--tensor", required=True, help="Tensor to patch")
     patch_p.add_argument(
@@ -72,22 +75,26 @@ def _build_weight_parser() -> argparse.ArgumentParser:
     patch_p.add_argument("--num-columns", type=int, default=64, help="Columns to edit in column_direction_subtract")
 
     diff_p = subparsers.add_parser("diff", help="Diff original and patched tensors")
-    diff_p.add_argument("--baseline", required=True, help="Baseline model path")
+    diff_p.add_argument("--baseline", required=True,
+                        help="Baseline model path (peer file: no canonical --file; use --baseline/--patched)")
     diff_p.add_argument("--patched", required=True, help="Patched model path")
     diff_p.add_argument("--tensor", required=True, help="Tensor name")
 
     probe_p = subparsers.add_parser("probe-trace", help="Probe dynamic activation trace over time")
-    probe_p.add_argument("--model", "--source", "--file", dest="model", required=True, help="Safetensors model path")
+    probe_p.add_argument("--file", "--model", "--source", "--input", "--binary", dest="model", required=True,
+                        help="Safetensors model path (canonical: --file; --model kept)")
     probe_p.add_argument("--prompt", required=True, help="Diagnostic prompt")
     probe_p.add_argument("--max-tokens", type=int, default=32, help="Number of temporal steps")
 
     ver_p = subparsers.add_parser("verify-behavior", help="Verify neural equilibrium and Lipschitz bounds")
-    ver_p.add_argument("--baseline", required=True, help="Baseline model path")
+    ver_p.add_argument("--baseline", required=True,
+                       help="Baseline model path (peer file: no canonical --file; use --baseline/--patched)")
     ver_p.add_argument("--patched", required=True, help="Patched model path")
     ver_p.add_argument("--tolerance", type=float, default=0.005, help="Max relative Frobenius shift")
 
     wsp_p = subparsers.add_parser("wsp-audit", help="Comprehensive MIT CSAIL WSP audit on a safetensors model")
-    wsp_p.add_argument("--model", "--source", "--file", dest="model", required=True, help="Safetensors model path")
+    wsp_p.add_argument("--file", "--model", "--source", "--input", "--binary", dest="model", required=True,
+                        help="Safetensors model path (canonical: --file; --model kept)")
     wsp_p.add_argument("--tensor", default=None, help="Optional primary tensor name")
 
     syn_p = subparsers.add_parser("synthesize-weights", help="Compile neural weights from scratch without training")
@@ -152,23 +159,8 @@ def _diff(args) -> dict:
 
 
 def _wsp_audit(args) -> dict:
-    hdr, _, hdr_sha = SafetensorsHandler.read_header(args.model)
-    t_names = [k for k in hdr.keys() if k != "__metadata__"]
-    primary_t = args.tensor if (args.tensor and args.tensor in t_names) else t_names[0]
-    arr, _ = SafetensorsHandler.read_tensor(args.model, primary_t)
-    induction_report = None
-    if len(t_names) >= 2:
-        arr2, _ = SafetensorsHandler.read_tensor(args.model, t_names[1])
-        induction_report = CrossLayerCircuitAnalyzer.analyze_cross_layer_induction(arr, arr2, num_heads=4)
-    return {
-        "model_path": args.model,
-        "header_sha256": hdr_sha,
-        "primary_tensor": primary_t,
-        "effective_rank_analysis": CrossLayerCircuitAnalyzer.compute_effective_rank(arr),
-        "surgical_amenability": AmenabilityDiagnostic.evaluate_surgical_amenability(arr),
-        "zero_eval_security_audit": WeightSecurityAuditor.audit_weights_without_evaluation(arr),
-        "cross_layer_induction": induction_report,
-    }
+    from bintra_engine import wsp_audit_model
+    return wsp_audit_model(args.model, args.tensor)
 
 
 def _synthesize(args) -> dict:
@@ -236,7 +228,8 @@ def cmd_weight_engine(cmd: str) -> None:
     argv = list(sys.argv)
     if cmd in _ENGINE_SUBCOMMAND:
         argv[1] = _ENGINE_SUBCOMMAND[cmd]
-    rename_flag(argv, ("--file", "--input", "--binary"), "--model")
+    # Parsers accept canonical --file plus --model/--source/--input/--binary
+    # aliases directly; peer-file diff/verify-behavior reject --file by design.
     run_weight_engine(argv)
 
 
@@ -244,10 +237,10 @@ def cmd_patch_weights(cmd: str) -> None:
     """bintra patch-weights"""
     argv = list(sys.argv)
     argv[1] = "patch"
-    source, output = flag_value(argv, "--source"), flag_value(argv, "--output")
+    source = first_flag_value(argv, ("--file", "--source", "--model", "--input", "--binary"))
+    output = flag_value(argv, "--output")
     if source is not None and output is not None:
         guard_output_path(source, output, "patch-weights", _IN_PLACE_WEIGHTS)
-    rename_flag(argv, ("--file", "--input", "--binary"), "--model")
     run_weight_engine(argv)
 
 

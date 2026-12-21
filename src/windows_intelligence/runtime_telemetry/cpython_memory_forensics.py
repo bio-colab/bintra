@@ -19,19 +19,35 @@ class CPythonMemoryForensics:
 
     PTR_SIZE = 8  # x64 CPython
 
-    @staticmethod
-    def parse_pyobject_header(raw: bytes, base_address: int = 0) -> Dict[str, Any]:
+    @classmethod
+    def parse_pyobject_header(cls, raw: bytes, base_address: int = 0) -> Dict[str, Any]:
         """Parses standard 64-bit PyObject header: ob_refcnt (8B) + ob_type (8B)."""
         if len(raw) < 16:
             return {"status": "error", "error": "Buffer shorter than 16 bytes for PyObject header."}
         ob_refcnt, ob_type = struct.unpack("<qQ", raw[:16])
+        errors = cls._header_errors(ob_refcnt, ob_type)
         return {
-            "status": "ok",
+            "status": "invalid" if errors else "ok",
             "address": hex(base_address),
             "ob_refcnt": ob_refcnt,
             "ob_type_ptr": hex(ob_type),
             "immortal_hint": ob_refcnt >= 0x3FFFFFFF,
+            **({"validation_errors": errors} if errors else {}),
         }
+
+    @staticmethod
+    def _header_errors(ob_refcnt: int, ob_type: int) -> List[str]:
+        """Ground-truth sanity for a PyObject header (cycle 4): garbage
+        buffers previously returned status=ok with refcnt ~5e17 and
+        immortal_hint=True. Real 3.12 refcounts are 0..0xFFFFFFFF
+        (immortal == UINT_MAX); ob_type is a non-null 8-byte-aligned
+        pointer outside the null page."""
+        errors = []
+        if not (0 <= ob_refcnt <= 0xFFFFFFFF):
+            errors.append(f"ob_refcnt {ob_refcnt} outside 0..0xFFFFFFFF")
+        if ob_type < 0x1000 or ob_type % 8:
+            errors.append(f"ob_type_ptr {hex(ob_type)} is null-page or unaligned")
+        return errors
 
     @classmethod
     def inspect_pyascii_buffer(cls, raw: bytes, base_address: int = 0) -> Dict[str, Any]:
@@ -53,14 +69,22 @@ class CPythonMemoryForensics:
         compact = bool((state >> 5) & 0x1)
         is_ascii = bool((state >> 6) & 0x1)
 
+        errors = list(hdr.get("validation_errors", []))
+        if length < 0 or length > 2**31:
+            errors.append(f"length {length} implausible for PyASCIIObject")
+        if kind not in (1, 2, 4):
+            # kind==0 appears in legacy synthetic buffers; declare, don't bless.
+            errors.append(f"char_kind {kind} not in (1, 2, 4)")
         preview = None
         if compact and is_ascii and 0 <= length <= 256 and len(raw) >= 40 + length:
             preview = raw[40:40 + length].decode("ascii", errors="replace")
 
         return {
-            "status": "ok",
-            "object_kind": "PyASCIIObject",
             **hdr,
+            "status": "invalid" if errors else "ok",
+            **({"validation_errors": errors} if errors else {}),
+            "object_kind": "PyASCIIObject",
+
             "length": length,
             "hash": hex(str_hash & 0xFFFFFFFFFFFFFFFF),
             "char_kind": kind,
@@ -84,19 +108,36 @@ class CPythonMemoryForensics:
         (lv_tag,) = struct.unpack("<Q", raw[16:24])
         sign_bits = lv_tag & 0x3
         ndigits = lv_tag >> 3
-        val = 0
-        if sign_bits != 1 and 0 < ndigits <= 8 and len(raw) >= 24 + ndigits * 4:
+        errors = list(hdr.get("validation_errors", []))
+        if sign_bits == 3:
+            errors.append("lv_tag sign bits 3 are invalid (0=pos, 1=zero, 2=neg)")
+        if sign_bits == 1 and ndigits != 0:
+            errors.append("zero PyLong must have ndigits == 0")
+        truncated = sign_bits != 1 and ndigits > 0 and len(raw) < 24 + ndigits * 4
+        if truncated:
+            errors.append(
+                f"buffer truncated: {ndigits} limb(s) need {24 + ndigits * 4} bytes, have {len(raw)}"
+            )
+        val: Optional[int] = None
+        if sign_bits == 1:
+            val = 0
+        elif not truncated and sign_bits in (0, 2) and ndigits <= 4096:
+            val = 0
             for i in range(ndigits):
                 (limb,) = struct.unpack("<I", raw[24 + i * 4:28 + i * 4])
+                if limb >> 30:
+                    errors.append(f"limb {i} has bits above the 30-bit digit mask")
                 val += (limb & 0x3FFFFFFF) << (30 * i)
             if sign_bits == 2:
                 val = -val
         return {
-            "status": "ok",
-            "object_kind": "PyLongObject",
             **hdr,
+            "status": "invalid" if errors else "ok",
+            **({"validation_errors": errors} if errors else {}),
+            "object_kind": "PyLongObject",
+
             "ndigits": ndigits,
-            "sign": "zero" if sign_bits == 1 else ("negative" if sign_bits == 2 else "positive"),
+            "sign": {0: "positive", 1: "zero", 2: "negative"}.get(sign_bits, "invalid"),
             "decoded_value": val,
         }
 
@@ -121,10 +162,17 @@ class CPythonMemoryForensics:
             return {"status": "error", "error": "Buffer shorter than 48 bytes for PyDictObject."}
         hdr = cls.parse_pyobject_header(dict_raw, base_address)
         ma_used, ma_version_tag, ma_keys_ptr, ma_values_ptr = struct.unpack("<qQQQ", dict_raw[16:48])
+        errors = list(hdr.get("validation_errors", []))
+        if ma_used < 0:
+            errors.append(f"ma_used {ma_used} is negative")
+        if ma_used > 0 and ma_keys_ptr == 0:
+            errors.append("ma_used > 0 but ma_keys is NULL")
         result: Dict[str, Any] = {
-            "status": "ok",
-            "object_kind": "PyDictObject",
             **hdr,
+            "status": "invalid" if errors else "ok",
+            **({"validation_errors": errors} if errors else {}),
+            "object_kind": "PyDictObject",
+
             "ma_used": ma_used,
             "ma_version_tag": hex(ma_version_tag),
             "ma_keys_ptr": hex(ma_keys_ptr),
@@ -139,29 +187,56 @@ class CPythonMemoryForensics:
             dk_refcnt, log2_sz, log2_idx, dk_kind, _pad, dk_ver, dk_usable, dk_nentries = struct.unpack(
                 "<qBBBBIqq", keys_raw[:32]
             )
+            # dk_kind selects the entry layout (cycle-4 ground truth on a
+            # live 3.12 dict {"alpha":111,"beta":222}: dk_kind=1, entries
+            # are 16-byte (key, value) pairs with NO hash; the old fixed
+            # 24-byte stride returned garbled key/value pointers).
+            #   0 = DICT_KEYS_GENERAL: 24B (me_hash, me_key, me_value)
+            #   1/2 = DICT_KEYS_UNICODE(_SPLIT): 16B (me_key, me_value)
+            key_errors = []
+            if dk_kind not in (0, 1, 2):
+                key_errors.append(f"dk_kind {dk_kind} not in (0, 1, 2)")
+            if dk_nentries < 0 or dk_nentries > (1 << min(log2_sz, 30)):
+                key_errors.append(f"dk_nentries {dk_nentries} exceeds table size")
+            entry_size = 24 if dk_kind == 0 else 16
             index_bytes = 1 << min(log2_idx, 10)
             entries_offset = 32 + index_bytes
             entries: List[Dict[str, Any]] = []
             max_entries = min(max(dk_nentries, 0), 32)
             for i in range(max_entries):
-                off = entries_offset + i * 24  # PyDictKeyEntry: me_hash(8B), me_key(8B), me_value(8B)
-                if off + 24 > len(keys_raw):
+                off = entries_offset + i * entry_size
+                if off + entry_size > len(keys_raw):
                     break
-                me_hash, me_key, me_val = struct.unpack("<qQQ", keys_raw[off:off + 24])
-                entries.append({
-                    "index": i,
-                    "me_hash": hex(me_hash & 0xFFFFFFFFFFFFFFFF),
-                    "me_key_ptr": hex(me_key),
-                    "me_value_ptr": hex(me_val),
-                })
+                if dk_kind == 0:
+                    me_hash, me_key, me_val = struct.unpack("<qQQ", keys_raw[off:off + 24])
+                    entries.append({
+                        "index": i,
+                        "me_hash": hex(me_hash & 0xFFFFFFFFFFFFFFFF),
+                        "me_key_ptr": hex(me_key),
+                        "me_value_ptr": hex(me_val),
+                    })
+                else:
+                    me_key, me_val = struct.unpack("<QQ", keys_raw[off:off + 16])
+                    entries.append({
+                        "index": i,
+                        "me_hash": None,
+                        "me_key_ptr": hex(me_key),
+                        "me_value_ptr": hex(me_val),
+                    })
             result["keys_table"] = {
                 "dk_refcnt": dk_refcnt,
                 "dk_table_size": 1 << min(log2_sz, 20),
                 "dk_kind": dk_kind,
                 "dk_usable": dk_usable,
                 "dk_nentries": dk_nentries,
+                "entry_size_bytes": entry_size,
                 "entries_parsed": entries,
+                "entries_truncated": len(entries) < max(dk_nentries, 0),
+                **({"validation_errors": key_errors} if key_errors else {}),
             }
+            if key_errors and result["status"] == "ok":
+                result["status"] = "invalid"
+                result["validation_errors"] = key_errors
         return result
 
     @classmethod
@@ -193,7 +268,7 @@ class CPythonMemoryForensics:
             parsed = cls.inspect_pydict_buffer(raw, base_address=address)
             keys_ptr = int(parsed.get("ma_keys_ptr", "0x0"), 16)
             if keys_ptr:
-                kmem = VirtualMemoryInspector._read_memory_internal(pid, keys_ptr, 256, allow_partial=True)
+                kmem = VirtualMemoryInspector._read_memory_internal(pid, keys_ptr, 8192, allow_partial=True)
                 if kmem.get("status") in _ok_statuses and kmem.get("data"):
                     parsed = cls.inspect_pydict_buffer(raw, keys_raw=kmem["data"], base_address=address)
         elif object_type == "pyascii":

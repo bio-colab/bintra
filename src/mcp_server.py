@@ -932,16 +932,17 @@ class BintraMcpServer(
             elif args.get("compact") or args.get("max_list_items") or os.getenv("BINTRA_COMPACT_OUTPUT") == "1":
                 mode = "compact"
             result_data = contract.report(tool_name, raw_result_data, result_data, mode)
-        if os.environ.get("BINTRA_MODEL_IR") == "1" and isinstance(result_data, dict):
-            # Model-facing internal language: numeric status codes, no
-            # human prose. Evidence values survive; narration does not.
-            from model_ir import envelope as _ir_envelope
-            result_data = _ir_envelope(result_data)
+        # Capture the semantic result before reducing or encoding its fields.
+        is_structured_error = signals_failure(result_data)
         serialized_text = contract.serialize(result_data, pretty_print)
         if (tool_name in {"bintra_deobfuscate_binary", "bintra_inspect_binary", "bintra_scan_hybrid",
                           "bintra_binary_diff", "bintra_sensory_audit", "bintra_triage_binary"}
-                and isinstance(result_data, dict) and not signals_failure(result_data)):
+                and isinstance(result_data, dict) and not is_structured_error):
             result_data, serialized_text = self._budget_binary(result_data, serialized_text, pretty_print)
+        if os.environ.get("BINTRA_MODEL_IR") == "1" and isinstance(result_data, dict):
+            from model_ir import envelope as _ir_envelope
+            result_data = _ir_envelope(result_data)
+            serialized_text = contract.serialize(result_data, pretty_print)
         call_stats = self.token_tracker.record_tool_call(
             tool_name=tool_name,
             args_text=json.dumps(args, separators=(",", ":"), ensure_ascii=False),
@@ -955,7 +956,6 @@ class BintraMcpServer(
                 "session": self.token_tracker.summary(),
             }
             serialized_text = contract.serialize(result_data, pretty_print)
-        is_structured_error = signals_failure(result_data)
         # VM structured-only opt-in: content carries a short summary, the
         # full payload travels once in structuredContent. Agent-transport
         # `single` (empty content) takes precedence when both are requested.

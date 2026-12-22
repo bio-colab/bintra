@@ -316,7 +316,7 @@ class TestFieldAuditRegressions(unittest.TestCase):
                     return fake_pe
                 return orig_inspect(path, *a, **kw)
 
-            with mock.patch("windows_intelligence.dependency_resolver.BinaryFormatInspector.inspect", side_effect=_selective_inspect):
+            with mock.patch.object(BinaryFormatInspector, "inspect", side_effect=_selective_inspect):
                 with mock.patch.object(WindowsDependencyResolver, "extract_manifest_text", return_value=""):
                     res = WindowsDependencyResolver.audit_dependencies(tf_path)
             self.assertEqual(res["verdict"], "HEALTHY")

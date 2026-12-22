@@ -83,7 +83,7 @@ def cmd_proc_list(cmd: str) -> None:
     parser.add_argument("--limit", type=int, default=50, help="Maximum processes to display (default: 50)")
     parser.add_argument("--sort", choices=["memory", "commit", "threads", "handles", "pid", "name"], default="memory", help="Sort column")
     parser.add_argument("--query", default=None, help="Filter by name, PID, or image path")
-    parser.add_argument("--resolve-users", action="store_true", help="Resolve Windows user accounts")
+    parser.add_argument("--resolve-users", action="store_true", help="Resolve user accounts")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
     add_summary_argument(parser)
     args = parser.parse_args(sys.argv[2:])
@@ -100,11 +100,11 @@ def cmd_proc_list(cmd: str) -> None:
     if args.format == "md" and not args.summary:
         print_intro(cmd, res)
         lines = [
-            f"# Windows Task Manager - Active Processes ({res.get('matched_processes', len(res.get('processes', [])))} matches)",
+            f"# {'Linux' if res.get('platform') == 'linux' else 'Windows Task Manager'} - Active Processes ({res.get('matched_processes', len(res.get('processes', [])))} matches)",
             f"- **Total System Processes:** {res.get('total_processes', 0)}",
             f"- **Sorted By:** `{res.get('sort_by', 'memory')}`",
             "",
-            "| PID | Name | RAM (MB) | Commit (MB) | Threads | Handles | Session | Arch | User |",
+            f"| PID | Name | RAM (MB) | {'VmSize' if res.get('platform') == 'linux' else 'Commit'} (MB) | Threads | Handles | Session | Arch | User |",
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
         for p in res.get("processes", []):
@@ -145,7 +145,7 @@ def cmd_proc_search(cmd: str) -> None:
         lines = [
             f"# Process Search Results for `{args.query}` ({res.get('matched_processes', 0)} matches)",
             "",
-            "| PID | Name | RAM (MB) | Commit (MB) | Threads | Handles | Session | Arch | Image Path |",
+            f"| PID | Name | RAM (MB) | {'VmSize' if res.get('platform') == 'linux' else 'Commit'} (MB) | Threads | Handles | Session | Arch | Image Path |",
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
         ]
         for p in res.get("processes", []):
@@ -202,7 +202,7 @@ def cmd_proc_info(cmd: str) -> None:
             "",
             "## Memory Telemetry (PSAPI)",
             f"- **Working Set (RAM):** {_metric(mem.get('working_set_mb'))} MB (Peak: {_metric(mem.get('peak_working_set_mb'))} MB)",
-            f"- **Commit Charge:** {_metric(mem.get('commit_mb'))} MB (Peak: {_metric(mem.get('peak_commit_mb'))} MB)",
+            f"- **{'Virtual size' if res.get('platform') == 'linux' else 'Commit Charge'}:** {_metric(mem.get('commit_mb'))} MB (Peak: {_metric(mem.get('peak_commit_mb'))} MB)",
             f"- **Paged / Non-Paged Pool:** {_metric(mem.get('paged_pool_mb'))} MB / {_metric(mem.get('non_paged_pool_mb'))} MB",
             f"- **Page Faults:** {_metric(mem.get('page_fault_count'))}",
             "",
@@ -233,7 +233,7 @@ def cmd_proc_info(cmd: str) -> None:
 
 def cmd_sys_perf(cmd: str) -> None:
     """bintra sys-perf"""
-    parser = argparse.ArgumentParser(prog="bintra sys-perf", description="Windows system performance and live samples")
+    parser = argparse.ArgumentParser(prog="bintra sys-perf", description="System performance and optional Windows live samples")
     parser.add_argument("--samples", type=int, help="2..20 snapshots, includes the baseline")
     parser.add_argument("--interval-ms", type=int, default=1000, help="100..5000 ms, up to 30 seconds total delay")
     parser.add_argument("--pid", type=int, help="Include memory region metadata changes for this PID")
@@ -272,21 +272,21 @@ def cmd_sys_perf(cmd: str) -> None:
         upt = res.get("uptime", {})
         top = res.get("topology", {})
         lines = [
-            "# Windows Task Manager - System Performance Overview",
+            "# Linux - System Performance Overview" if res.get("platform") == "linux" else "# Windows Task Manager - System Performance Overview",
             f"- **Status:** `{res.get('status')}`",
-            f"- **Instant CPU Utilization:** **{res.get('cpu_utilization_percent', 0.0)}%**",
+            f"- **Instant CPU Utilization:** **{_metric(res.get('cpu_utilization_percent'))}%**",
             "",
             "## Physical Memory (RAM)",
             f"- **Total Installed:** {_metric(mem.get('total_physical_gb'))} GB",
             f"- **In Use:** {_metric(mem.get('used_physical_gb'))} GB ({_metric(mem.get('memory_load_percent'))}%)",
             f"- **Available:** {_metric(mem.get('available_physical_gb'))} GB",
             "",
-            "## Commit Limits (Pagefile)",
+            "## Commit Limits" if res.get("platform") == "linux" else "## Commit Limits (Pagefile)",
             f"- **Committed:** {_metric(mem.get('committed_gb'))} GB / {_metric(mem.get('commit_limit_gb'))} GB ({_metric(mem.get('commit_percent'))}%)",
             "",
             "## System Uptime & Topology",
-            f"- **System Uptime:** {upt.get('uptime_days', 0.0)} days ({upt.get('uptime_hours', 0.0)} hours)",
-            f"- **Boot Time (UTC):** `{upt.get('boot_time_utc')}`",
+            f"- **System Uptime:** {_metric(upt.get('uptime_days'))} days ({_metric(upt.get('uptime_hours'))} hours)",
+            f"- **Boot Time (UTC):** `{_metric(upt.get('boot_time_utc'))}`",
             f"- **Total Active Processes:** {top.get('total_processes', 0):,}",
             f"- **Total Active Threads:** {top.get('total_threads', 0):,}",
         ]

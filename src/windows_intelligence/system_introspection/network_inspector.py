@@ -8,6 +8,7 @@ PCIe Hardware -> SetupAPI DevNode -> SCM Driver Service -> Driver PE32+ Binary -
 
 import os
 import sys
+from itertools import islice
 import ntpath
 import socket
 import struct
@@ -305,7 +306,7 @@ class NetworkHardwareInspector:
     _LINUX_UDP_STATES = {1: "ESTABLISHED", 7: "UNCONN"}
 
     @classmethod
-    def _audit_tcp_connections_linux(cls, pid: Optional[int] = None) -> Dict[str, Any]:
+    def _audit_tcp_connections_linux(cls, pid: Optional[int] = None, *, tcp_only=False) -> Dict[str, Any]:
         """TCP+UDP tables from /proc/net/{tcp,udp}{,6}; owning PID resolved
         by matching socket inodes against /proc/<pid>/fd. Unreadable
         processes are counted, and unresolved owners stay null rather
@@ -318,11 +319,32 @@ class NetworkHardwareInspector:
         # filter for any other owner return nothing (ss shows them all).
         inode_pid: Dict[str, list] = {}
         inaccessible = 0
+        unavailable = []
+        truncated = []
+
+        def table(path, limit):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    # Skip the header and read one extra record to detect truncation.
+                    rows = list(islice(fh, 1, limit + 2))
+            except OSError:
+                unavailable.append(path)
+                return []
+            if len(rows) > limit:
+                truncated.append(path)
+                rows.pop()
+            return rows
+
         try:
-            proc_entries = [e for e in os.listdir("/proc") if e.isdigit()][:8192]
+            proc_entries = [str(pid)] if tcp_only and pid is not None else [e for e in os.listdir("/proc") if e.isdigit()]
+            if len(proc_entries) > 8192:
+                truncated.append("/proc")
+                if pid is not None and str(pid) in proc_entries[8192:]:
+                    proc_entries[0] = str(pid)
+                proc_entries = proc_entries[:8192]
         except OSError:
             proc_entries = []
-            inaccessible += 1
+            unavailable.append("/proc")
         for entry in proc_entries:
             fd_dir = f"/proc/{entry}/fd"
             try:
@@ -330,6 +352,8 @@ class NetworkHardwareInspector:
             except OSError:
                 inaccessible += 1
                 continue
+            if len(fds) > 4096:
+                truncated.append(fd_dir)
             for fd in fds[:4096]:
                 try:
                     dest = os.readlink(os.path.join(fd_dir, fd))
@@ -344,11 +368,11 @@ class NetworkHardwareInspector:
             hex_ip, _, hex_port = raw.partition(":")
             port = int(hex_port, 16)
             if family == "IPv4":
-                ip = socket.inet_ntoa(struct.pack("<I", int(hex_ip, 16)))
+                ip = socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
             else:
-                # /proc/net/tcp6: four little-endian 32-bit words
+                # /proc/net/tcp6: four native-endian 32-bit words
                 words = [int(hex_ip[i:i + 8], 16) for i in range(0, 32, 8)]
-                packed = b"".join(struct.pack("<I", w) for w in words)
+                packed = b"".join(struct.pack("=I", w) for w in words)
                 ip = socket.inet_ntop(socket.AF_INET6, packed)
             return ip, port
 
@@ -357,13 +381,9 @@ class NetworkHardwareInspector:
         for protocol, family, path in (
                 ("TCP", "IPv4", "/proc/net/tcp"), ("TCP", "IPv6", "/proc/net/tcp6"),
                 ("UDP", "IPv4", "/proc/net/udp"), ("UDP", "IPv6", "/proc/net/udp6")):
-            try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
-                    lines = fh.readlines()[1:8193]
-            except OSError:
-                inaccessible += 1
+            if tcp_only and protocol != "TCP":
                 continue
-            for line in lines:
+            for line in table(path, 8192):
                 parts = line.split()
                 if len(parts) < 10:
                     continue
@@ -371,7 +391,7 @@ class NetworkHardwareInspector:
                     local_ip, local_port = _parse_addr(parts[1], family)
                     remote_ip, remote_port = _parse_addr(parts[2], family)
                     state_code = int(parts[3], 16)
-                except (ValueError, OSError):
+                except (ValueError, OSError, struct.error):
                     continue
                 inode = parts[9]
                 owners = inode_pid.get(inode, [])
@@ -404,18 +424,19 @@ class NetworkHardwareInspector:
         # St 01 unconnected, 03 connected; type 1 stream, 2 datagram.
         unix_sockets = []
         unix_total = unix_named = unix_listening = 0
-        try:
-            with open("/proc/net/unix", encoding="utf-8", errors="replace") as fh:
-                unix_lines = fh.readlines()[1:16385]
-        except OSError:
-            unix_lines = []
-            inaccessible += 1
-        for line in unix_lines:
-            parts = line.split()
+        for line in ([] if tcp_only else table("/proc/net/unix", 16384)):
+            parts = line.rstrip("\n").split(None, 7)
             if len(parts) < 7:
                 continue
+            owners = inode_pid.get(parts[6], [])
+            if pid is not None and pid not in owners:
+                continue
+            try:
+                flags = int(parts[3], 16)
+                socket_type = int(parts[4], 16)
+            except ValueError:
+                continue
             unix_total += 1
-            flags = int(parts[3], 16) if all(c in "0123456789abcdefABCDEF" for c in parts[3]) else 0
             listening = bool(flags & 0x10000)
             path = parts[7] if len(parts) > 7 else None
             if path:
@@ -424,12 +445,9 @@ class NetworkHardwareInspector:
                 unix_listening += 1
             if not path or len(unix_sockets) >= 256:
                 continue
-            owners = inode_pid.get(parts[6], [])
-            if pid is not None and pid not in owners:
-                continue
             unix_sockets.append({
                 "path": path,
-                "type": {1: "stream", 2: "datagram"}.get(int(parts[4], 16), parts[4]),
+                "type": {1: "stream", 2: "datagram"}.get(socket_type, parts[4]),
                 "state": "LISTEN" if listening else {"01": "UNCONNECTED", "03": "CONNECTED"}.get(parts[5], parts[5]),
                 "listening": listening,
                 "pid": pid if pid is not None else (owners[0] if owners else None),
@@ -444,7 +462,9 @@ class NetworkHardwareInspector:
             "unix_named_count": unix_named,
             "unix_listening_count": unix_listening,
             "unix_sockets": unix_sockets,
-            "unix_sockets_truncated": unix_named > len(unix_sockets),
+            "unix_sockets_truncated": unix_named > len(unix_sockets) or "/proc/net/unix" in truncated,
+            "unavailable_tables": unavailable,
+            "truncated_sources": truncated,
             "filter_pid": pid,
             "total_connections": len(connections),
             "tcp_count": counts["TCP"],

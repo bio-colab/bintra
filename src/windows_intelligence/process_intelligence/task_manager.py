@@ -185,7 +185,9 @@ class TaskManagerInspector:
 
         total = meminfo.get("MemTotal", 0)
         available = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
-        used = max(0, total - available)
+        if total <= 0 or not 0 <= available <= total or not ({"MemAvailable", "MemFree"} & meminfo.keys()):
+            return {"status": "error", "platform": "linux", "error": "Missing or inconsistent /proc/meminfo counters"}
+        used = total - available
         swap_total = meminfo.get("SwapTotal", 0)
         swap_free = meminfo.get("SwapFree", 0)
         commit_limit = meminfo.get("CommitLimit", total + swap_total)
@@ -198,27 +200,30 @@ class TaskManagerInspector:
                     if line.startswith("cpu "):
                         vals = [int(x) for x in line.split()[1:]]
                         idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
-                        return idle, sum(vals)
+                        # guest and guest_nice already contribute to user and nice.
+                        return idle, sum(vals[:8])
             return 0, 0
 
-        cpu_util = 0.0
+        cpu_util = None
+        interval = max(0.01, min(sample_interval, 0.2))
         try:
             idle1, tot1 = _cpu_times()
-            time.sleep(max(0.01, min(sample_interval, 0.2)))
+            time.sleep(interval)
             idle2, tot2 = _cpu_times()
-            if tot2 > tot1:
-                cpu_util = round(max(0.0, min(100.0,
-                    (1.0 - (idle2 - idle1) / (tot2 - tot1)) * 100.0)), 1)
-        except OSError:
+            if 0 < tot1 < tot2 and 0 <= idle2 - idle1 <= tot2 - tot1:
+                cpu_util = round((1 - (idle2 - idle1) / (tot2 - tot1)) * 100, 1)
+        except (OSError, ValueError, IndexError):
             pass
 
-        uptime_sec = 0.0
+        uptime_sec = boot_time = None
         try:
             with open("/proc/uptime", encoding="utf-8") as fh:
-                uptime_sec = float(fh.read().split()[0])
-        except (OSError, IndexError, ValueError):
+                seconds = float(fh.read().split()[0])
+            if seconds >= 0:
+                boot_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=seconds)
+                uptime_sec = seconds
+        except (OSError, IndexError, ValueError, OverflowError):
             pass
-        boot_time = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=uptime_sec)
 
         procs_raw = ProcessInventory.enumerate_processes(resolve_paths=False, max_processes=8192)
         return {
@@ -227,7 +232,7 @@ class TaskManagerInspector:
             "audit_method": "LINUX_PROC_MEMINFO_STAT_UPTIME",
             "cpu_utilization_percent": cpu_util,
             # 50ms default window: coarse/quantised on few CPUs, declared.
-            "cpu_sample_interval_ms": int(max(0.01, min(sample_interval, 0.2)) * 1000),
+            "cpu_sample_interval_ms": int(interval * 1000),
             "memory": {
                 "total_physical_gb": round(total / gb, 2),
                 "used_physical_gb": round(used / gb, 2),
@@ -240,11 +245,11 @@ class TaskManagerInspector:
                 "swap_used_gb": round(max(0, swap_total - swap_free) / gb, 2),
             },
             "uptime": {
-                "uptime_ms": int(uptime_sec * 1000),
-                "uptime_seconds": round(uptime_sec, 1),
-                "uptime_hours": round(uptime_sec / 3600.0, 2),
-                "uptime_days": round(uptime_sec / 86400.0, 2),
-                "boot_time_utc": boot_time.isoformat(),
+                "uptime_ms": int(uptime_sec * 1000) if uptime_sec is not None else None,
+                "uptime_seconds": round(uptime_sec, 1) if uptime_sec is not None else None,
+                "uptime_hours": round(uptime_sec / 3600.0, 2) if uptime_sec is not None else None,
+                "uptime_days": round(uptime_sec / 86400.0, 2) if uptime_sec is not None else None,
+                "boot_time_utc": boot_time.isoformat() if uptime_sec is not None else None,
             },
             "topology": {
                 "total_processes": len(procs_raw),
@@ -256,6 +261,7 @@ class TaskManagerInspector:
     def _list_processes_linux(cls, limit, sort_by, reverse, resolve_paths, resolve_users, query):
         import platform as _platform
         import pwd
+        usernames = {}
         procs = ProcessInventory.enumerate_processes(
             resolve_paths=resolve_paths, max_processes=8192)
         q_lower = query.strip().lower() if query else None
@@ -271,18 +277,16 @@ class TaskManagerInspector:
                 status = cls._linux_status(pid)
                 p["working_set_mb"] = round(cls._linux_kb(status, "VmRSS") / (1024 * 1024), 2)
                 p["commit_mb"] = round(cls._linux_kb(status, "VmSize") / (1024 * 1024), 2)
-                # Cycle 7: status is already read; gating user resolution
-                # behind resolve_users (default False, MCP never sets it)
-                # reported every Linux process user as "Unknown" despite
-                # a readable Uid line (ground truth: uid 0 = root).
-                if True:
-                    uid = status.get("Uid", "").split()
-                    if uid:
+                uid = status.get("Uid", "").split()
+                if uid:
+                    effective = uid[1] if len(uid) > 1 else uid[0]
+                    p["is_elevated"] = effective == "0"
+                    if effective not in usernames:
                         try:
-                            p["user"] = pwd.getpwuid(int(uid[1] if len(uid) > 1 else uid[0])).pw_name
-                        except (KeyError, ValueError):
-                            p["user"] = uid[0]
-                        p["is_elevated"] = (len(uid) > 1 and uid[1] == "0")
+                            usernames[effective] = pwd.getpwuid(int(effective)).pw_name
+                        except (KeyError, ValueError, OverflowError, OSError):
+                            usernames[effective] = effective
+                    p["user"] = usernames[effective]
             except OSError:
                 pass
             try:
@@ -316,6 +320,7 @@ class TaskManagerInspector:
             "platform": "linux",
             "audit_method": "LINUX_PROC_STAT_STATUS",
             "handle_count_meaning": "open file descriptors",
+            "commit_mb_meaning": "VmSize (virtual address space, not committed memory)",
             "total_processes": len(procs),
             "matched_processes": len(sorted_procs),
             "sort_by": sort_by,
@@ -371,13 +376,13 @@ class TaskManagerInspector:
                     age = max(0.0, uptime_sec - start_sec)
                     boot_epoch = time.time() - age
                 except (OSError, IndexError, ValueError):
-                    age = 0.0
+                    age = None
                 cpu_times = {
                     "creation_time_utc": (
                         datetime.datetime.fromtimestamp(boot_epoch, datetime.timezone.utc).isoformat()
                         if boot_epoch else None),
-                    "uptime_seconds": round(age, 1),
-                    "uptime_hours": round(age / 3600.0, 2),
+                    "uptime_seconds": round(age, 1) if age is not None else None,
+                    "uptime_hours": round(age / 3600.0, 2) if age is not None else None,
                     "kernel_cpu_time_seconds": round(kernel_sec, 2),
                     "user_cpu_time_seconds": round(user_sec, 2),
                     "total_cpu_time_seconds": round(kernel_sec + user_sec, 2),
@@ -405,48 +410,18 @@ class TaskManagerInspector:
         except OSError:
             io_info = {"note": "/proc/<pid>/io not readable for this process."}
 
-        # TCP connections owned by the process, via fd socket inodes.
-        active_conns: List[Dict[str, Any]] = []
-        try:
-            inodes = set()
-            fd_dir = f"/proc/{target_pid}/fd"
-            for fd in os.listdir(fd_dir):
-                try:
-                    dest = os.readlink(os.path.join(fd_dir, fd))
-                except OSError:
-                    continue
-                if dest.startswith("socket:[") and dest.endswith("]"):
-                    inodes.add(dest[8:-1])
-            if inodes:
-                for table in ("/proc/net/tcp", "/proc/net/tcp6"):
-                    try:
-                        with open(table, encoding="utf-8") as fh:
-                            lines = fh.readlines()[1:]
-                    except OSError:
-                        continue
-                    for line in lines:
-                        fields = line.split()
-                        if len(fields) > 9 and fields[9] in inodes:
-                            def _addr(hexaddr: str) -> str:
-                                ip_hex, port_hex = hexaddr.rsplit(":", 1)
-                                if len(ip_hex) == 8:
-                                    ip = ".".join(str(int(ip_hex[i:i + 2], 16))
-                                                  for i in (6, 4, 2, 0))
-                                else:
-                                    ip = ip_hex
-                                return f"{ip}:{int(port_hex, 16)}"
-                            active_conns.append({
-                                "local_address": _addr(fields[1]),
-                                "remote_address": _addr(fields[2]),
-                                "state_hex": fields[3],
-                            })
-        except OSError:
-            pass
+        # Use the same IPv4/IPv6 parser as the host report, only for this PID.
+        from ..system_introspection.network_inspector import NetworkHardwareInspector
+        tcp = NetworkHardwareInspector._audit_tcp_connections_linux(target_pid, tcp_only=True)
+        active_conns = [
+            {"local_address": row["local_address"], "remote_address": row["remote_address"],
+             "state_hex": f"{row['state_code']:02X}"}
+            for row in tcp["connections"]
+        ]
 
         from .module_inventory import ModuleInventory
         mod_rep = ModuleInventory.get_modules_for_process(target_pid)
         mitigations = ProcessMitigationInspector.inspect_process(pid=target_pid)
-        _uid = status.get("Uid", "").split()
 
         return {
             "status": "success",
@@ -464,6 +439,7 @@ class TaskManagerInspector:
             "handle_count": handle_cnt,
             "handle_count_accessible": handle_accessible,
             "handle_count_meaning": "open file descriptors",
+            "commit_mb_meaning": "VmSize (virtual address space, not committed memory)",
             "memory": {
                 "working_set_bytes": cls._linux_kb(status, "VmRSS"),
                 "working_set_mb": round(cls._linux_kb(status, "VmRSS") / (1024 * 1024), 2),
@@ -478,6 +454,8 @@ class TaskManagerInspector:
             "hosted_services": [],
             "hosted_services_note": "No SCM on Linux; systemd unit membership is not reported here.",
             "active_tcp_connections": active_conns,
+            "tcp_coverage": {key: tcp[key] for key in (
+                "unavailable_tables", "truncated_sources", "inaccessible_process_count")},
             "loaded_modules_count": mod_rep.get("modules_count", 0),
             "modules_sample": mod_rep.get("modules", [])[:15],
         }

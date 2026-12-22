@@ -12,19 +12,19 @@ class TestModelIR(unittest.TestCase):
         self.assertEqual(d, {"value": 3, "nested": {"count": 2}})
     def test_envelope(self):
         self.assertEqual(envelope({"status": "ok"})["v"], 1)
-if __name__ == "__main__":
-    unittest.main()
 
 class TestElfSymbols(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux ELF toolchain")
     def test_exports_imports_interposition(self):
-        import os, subprocess, tempfile
+        import os, shutil, subprocess, tempfile
+        if not shutil.which("gcc"):
+            self.skipTest("gcc unavailable")
         src = '#define _GNU_SOURCE\n#include <dlfcn.h>\nint open(const char*p,int f,...){return -1;}\n'
         with tempfile.TemporaryDirectory() as td:
             c = os.path.join(td, "h.c"); so = os.path.join(td, "h.so")
-            open(c, "w").write(src)
-            if subprocess.run(["gcc", "-shared", "-fPIC", "-o", so, c],
-                              capture_output=True).returncode:
-                self.skipTest("gcc unavailable")
+            with open(c, "w") as stream:
+                stream.write(src)
+            subprocess.run(["gcc", "-shared", "-fPIC", "-o", so, c], check=True)
             from binary_inspector import BinaryFormatInspector
             d = BinaryFormatInspector.inspect(so)
             self.assertIn("open", d["exports"])
@@ -46,3 +46,34 @@ class TestTaskReadiness(unittest.TestCase):
         hits = carve_signatures(img)
         self.assertEqual(hits[0]["kind"], "jpeg")
         self.assertEqual(hits[0]["span_bytes"], 56)
+
+
+class TestModelEvidence(unittest.TestCase):
+    def test_coded_failure_keeps_mcp_error(self):
+        import os
+        from unittest.mock import patch
+        from mcp_server import BintraMcpServer
+        with patch.dict(os.environ, {"BINTRA_MODEL_IR": "1"}):
+            reply = BintraMcpServer()._format_tool_result(
+                "bintra_inspect_binary", {}, {"status": "error", "error": "test failure"})
+        self.assertTrue(reply["isError"])
+        self.assertEqual(reply["structuredContent"]["v"], 1)
+
+    def test_precision_provenance_and_reserved_keys(self):
+        value = {"status": "success", "s": 22, "s_raw": "original",
+                 "limits": {"cap": 2}, "audit_method": "PROC", "delta": 0.000001}
+        self.assertEqual(encode(value), value)
+
+    def test_large_model_report_keeps_envelope(self):
+        import os
+        from unittest.mock import patch
+        from mcp_server import BintraMcpServer
+        with patch.dict(os.environ, {"BINTRA_MODEL_IR": "1"}):
+            reply = BintraMcpServer()._format_tool_result(
+                "bintra_inspect_binary", {}, {"status": "success", **{str(i): "abc " * 400 for i in range(500)}})
+        self.assertEqual(reply["structuredContent"]["v"], 1)
+        self.assertIn("d", reply["structuredContent"])
+
+
+if __name__ == "__main__":
+    unittest.main()

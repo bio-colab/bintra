@@ -1,5 +1,7 @@
 # BINTRA
 
+**bintra-muse** is the Linux development branch based on 1.3.0. Its version number alone does not distinguish it from the stable Windows wheel. [Linux setup and compatibility](docs/muse-linux.md)
+
 BINTRA inspects Windows PE files and combines static findings with optional evidence from Windows, crash dumps and Ghidra. It reports observations and possible explanations. Confirm a suspected cause against the application and its environment.
 
 **[BINTRA 1.3.0](docs/releases/v1.3.0.md)** · Apache-2.0 · [Changes](CHANGELOG.md) · [Windows evidence](docs/windows-diagnostics.md) · [Static binary lab](benchmarks/binary_lab/README.md)

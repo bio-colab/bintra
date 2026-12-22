@@ -117,3 +117,25 @@ def test_pid_tcp_parser_is_scoped_and_decodes_ipv6():
     folders.assert_called_once_with("/proc/33/fd")
     assert result["connections"][0]["local_address"] == "[::1]:443"
     assert result["connections"][0]["pid"] == 33
+
+
+def test_storage_cap_prioritizes_disks_and_distinguishes_unknown():
+    import os
+    from windows_intelligence.system_introspection.device_inspector import NativeDeviceInspector
+
+    def read(path, **kwargs):
+        if path == "/proc/mounts":
+            return StringIO("")
+        if os.path.basename(path) != "size":
+            raise FileNotFoundError
+        name = os.path.basename(os.path.dirname(path))
+        return StringIO({"sda": "4096", "sdb": "bad"}.get(name, "0"))
+
+    nodes = [f"loop{i}" for i in range(20)] + ["sdb", "sda"]
+    with patch("builtins.open", read), patch("os.listdir", return_value=nodes):
+        result = NativeDeviceInspector._audit_storage_linux(2)
+    disks = result["physical_drives"]
+    assert len(disks) == 2
+    assert disks[0]["device_name"] == "/dev/sda" and disks[0]["total_bytes"] == 4096 * 512
+    assert disks[1]["total_bytes"] is None
+    assert result["summary"]["drives_truncated"] is True

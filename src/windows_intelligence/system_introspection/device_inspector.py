@@ -1097,14 +1097,15 @@ class NativeDeviceInspector:
     @classmethod
     def _audit_storage_linux(cls, max_drives: int = 16) -> Dict[str, Any]:
         """Linux storage audit from /sys/block and /proc/mounts. No SMART data."""
+        from itertools import islice
         physical = []
         inaccessible = 0
         try:
-            entries = sorted(os.listdir("/sys/block"))
+            entries = sorted(os.listdir("/sys/block"), key=lambda name: (name.startswith(("loop", "ram")), name))
         except OSError:
             entries = []
             inaccessible += 1
-        for name in entries[:max_drives * 4]:
+        for name in entries[:max(0, max_drives)]:
             base = os.path.join("/sys/block", name)
             def _read(*parts):
                 try:
@@ -1115,11 +1116,13 @@ class NativeDeviceInspector:
                     return None
             size_raw = _read("size")
             try:
-                sectors = int(size_raw) if size_raw else 0
-            except ValueError:
-                sectors = 0
+                sectors = int(size_raw)
+                if sectors < 0:
+                    raise ValueError
+                total_bytes = sectors * 512
+            except (TypeError, ValueError):
+                total_bytes = None
                 inaccessible += 1
-            total_bytes = sectors * 512
             removable = _read("removable") == "1"
             rotational = _read("queue", "rotational")
             model = _read("device", "model")
@@ -1151,18 +1154,15 @@ class NativeDeviceInspector:
                 "removable": removable,
                 "rotational": (rotational == "1") if rotational is not None else None,
                 "total_bytes": total_bytes,
-                "total_gb": round(total_bytes / (1024 ** 3), 2),
+                "total_gb": round(total_bytes / (1024 ** 3), 2) if total_bytes is not None else None,
                 "sysfs_path": base,
             })
-            if len(physical) >= max_drives and name.startswith(("loop", "ram")) is False:
-                pass
-        physical = physical[:max(max_drives, 32)]
 
         volumes = []
         seen_mounts = set()
         try:
             with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
-                mount_lines = fh.readlines()[:512]
+                mount_lines = list(islice(fh, 512))
         except OSError:
             mount_lines = []
             inaccessible += 1
@@ -1219,6 +1219,7 @@ class NativeDeviceInspector:
                 "total_physical_drives": len(physical) - len(placeholders),
                 "placeholder_drives_count": len(placeholders),
                 "physical_drives_listed": len(physical),
+                "drives_truncated": len(entries) > len(physical),
                 "total_logical_volumes": len(volumes),
                 "nvme_drives_count": bus_counts.get("NVMe", 0),
                 "sata_drives_count": bus_counts.get("SATA_or_USB_unresolved", 0),

@@ -39,6 +39,22 @@ class TestStringsAndConstants(unittest.TestCase):
         self.assertIn("RANSOM-KEY", r["strings"]["strings"][0]["text"])
         self.assertEqual(r["crypto_constants"][0]["constant"], "tea_delta_0x9e3779b9")
 
+    def test_string_counts_survive_output_cap(self):
+        from embedded_data_audit import extract_strings
+        data = b"example\0http://local\0" * 4000 + b"\0" + "http://wide".encode("utf-16-le")
+        rows = extract_strings(data, cap=3)
+        self.assertEqual((rows["count"], rows["interesting_count"]), (8001, 4001))
+        self.assertEqual([item["offset"] for item in rows["strings"]], [8, 29, 50])
+        self.assertTrue(rows["truncated"])
+        self.assertEqual(extract_strings(data, cap=0)["strings"], [])
+
+    def test_wide_string_preview_and_priority(self):
+        from embedded_data_audit import extract_strings
+        data = b"ordinary\x00\x00" + ("http://wide" + "x" * 300).encode("utf-16-le")
+        item = extract_strings(data, cap=1)["strings"][0]
+        self.assertEqual(item, {"encoding": "utf16le", "offset": 10, "text": "http://wide" + "x" * 189})
+
+
 class TestTaskReadiness(unittest.TestCase):
     def test_carver_and_semantic_diff(self):
         from embedded_data_audit import carve_signatures

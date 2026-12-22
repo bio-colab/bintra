@@ -52,12 +52,13 @@ class TestTaskManagerInspector(unittest.TestCase):
             self.assertEqual(procs["status"], "success")
             self.assertEqual(procs["audit_method"], "LINUX_PROC_STAT_STATUS")
             self.assertGreater(procs["total_processes"], 0)
-            self.assertEqual(procs["matched_processes"], len(procs["processes"]))
-            self.assertIn(os.getpid(), [p["process_id"] for p in procs["processes"]])
+            self.assertEqual(procs["matched_processes"], procs["total_processes"])
+            self.assertEqual(len(procs["processes"]), min(100, procs["matched_processes"]))
 
             search = TaskManagerInspector.search_processes(str(os.getpid()))
             self.assertEqual(search["status"], "success")
             self.assertGreaterEqual(search["matched_processes"], 1)
+            self.assertIn(os.getpid(), [p["process_id"] for p in search["processes"]])
 
             details = TaskManagerInspector.get_process_details(os.getpid())
             self.assertEqual(details["status"], "success")

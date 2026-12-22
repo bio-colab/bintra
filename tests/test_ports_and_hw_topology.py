@@ -106,7 +106,15 @@ class TestPortsAndHardwareTopology(unittest.TestCase):
                                  "LINUX_SYSFS_BLOCK_AND_PROC_MOUNTS")
                 self.assertTrue(drive0["device_name"].startswith("/dev/"))
                 self.assertTrue(drive0["sysfs_path"].startswith("/sys/block/"))
-                self.assertGreater(drive0["total_bytes"], 0)
+                self.assertLessEqual(len(storage_rep["physical_drives"]), 4)
+                for drive in storage_rep["physical_drives"]:
+                    if drive["total_bytes"] is None:
+                        self.assertGreater(storage_rep["inaccessible_count"], 0)
+                    else:
+                        self.assertGreaterEqual(drive["total_bytes"], 0)
+                        self.assertEqual(drive["total_bytes"] % 512, 0)
+                    if drive["is_placeholder"]:
+                        self.assertEqual(drive["total_bytes"], 0)
                 self.assertIn("model", drive0)
             else:
                 self.assertIn("product_id", drive0)

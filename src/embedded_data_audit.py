@@ -395,18 +395,30 @@ def extract_strings(data: bytes, min_len: int = 6, cap: int = 200) -> Dict[str, 
 
     Evidence, not verdict: a string's presence proves presence only.
     """
-    found = []
-    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
-        found.append({"offset": m.start(), "encoding": "ascii",
-                      "text": m.group()[:200].decode("ascii", "replace")})
-    for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data):
-        found.append({"offset": m.start(), "encoding": "utf16le",
-                      "text": m.group()[:400].decode("utf-16-le", "replace")})
-    interesting = [f for f in found if _INTERESTING.search(f["text"].encode())]
-    rest = [f for f in found if f not in interesting]
-    ordered = interesting + rest
-    return {"count": len(found), "interesting_count": len(interesting),
-            "strings": ordered[:cap], "truncated": len(found) > cap}
+    if min_len < 1 or cap < 0:
+        raise ValueError("min_len must be positive and cap must be nonnegative")
+    interesting, regular = [], []
+    total = flagged = 0
+    # Keep only the first cap entries of each group. Ordering is stable
+    # within a group, ASCII before UTF-16LE, even if most matches are omitted.
+    for pattern, width, encoding in (
+        (rb"[\x20-\x7e]{%d,}", 1, "ascii"),
+        (rb"(?:[\x20-\x7e]\x00){%d,}", 2, "utf16le"),
+    ):
+        for match in re.finditer(pattern % min_len, data):
+            total += 1
+            start = match.start()
+            preview = data[start:min(match.end(), start + 200 * width):width]
+            if _INTERESTING.search(preview):
+                flagged += 1
+                group = interesting
+            else:
+                group = regular
+            if len(group) < cap:
+                group.append({"offset": start, "encoding": encoding,
+                              "text": preview.decode("ascii")})
+    return {"count": total, "interesting_count": flagged,
+            "strings": (interesting + regular)[:cap], "truncated": total > cap}
 
 
 def crypto_constants(data: bytes) -> List[Dict[str, Any]]:

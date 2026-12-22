@@ -94,7 +94,12 @@ def _handle_update() -> None:
 
             target_rev = args.ref or f"origin/{args.branch}"
             local_hash = _git_output(["rev-parse", "HEAD"], cwd=repo_dir)
-            remote_hash = _git_output(["rev-parse", "--verify", target_rev], cwd=repo_dir)
+            try:
+                remote_hash = _git_output(["rev-parse", "--verify", target_rev], cwd=repo_dir)
+            except Exception:
+                # Shallow/single-branch checkouts (CI PRs) fetch into
+                # FETCH_HEAD without creating origin/<branch>.
+                remote_hash = _git_output(["rev-parse", "--verify", "FETCH_HEAD"], cwd=repo_dir)
 
             if local_hash == remote_hash:
                 commit_title = _git_output(["log", "-1", "--format=%s"], cwd=repo_dir)

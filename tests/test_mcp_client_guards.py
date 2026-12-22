@@ -60,7 +60,7 @@ class TestMcpClientGuards(unittest.TestCase):
                                                       CLIENT_PATH)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        self.assertEqual(len(mod.ALLOWED_TOOLS), 51)
+        self.assertEqual(len(mod.ALLOWED_TOOLS), 52)
         self.assertNotIn("bintra_registry_audit", mod.RETRYABLE_TOOLS)
         self.assertTrue(mod.RETRYABLE_TOOLS.isdisjoint(mod.WRITE_TOOLS))
         self.assertTrue(mod.RETRYABLE_TOOLS.isdisjoint(mod.EXECUTE_TOOLS))

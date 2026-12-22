@@ -39,7 +39,7 @@ Native process and file queries depend on Windows permissions. A registered comm
 ## Interfaces
 
 - `bintra` and `bintra-cli` share the [command registry](src/bintra_cli/registry.py). Its 89 names include aliases. Use `bintra <command> --help` for the accepted arguments.
-- `bintra-mcp` or `bintra mcp` starts the stdio server. It registers 51 mediated reverse engineering and Windows diagnostic tools, 4 resources and 5 prompts. The [agent guide](AGENTS.md) lists the tools and command mappings.
+- `bintra-mcp` or `bintra mcp` starts the stdio server. It registers 52 mediated reverse engineering and Windows diagnostic tools, 4 resources and 5 prompts. The [agent guide](AGENTS.md) lists the tools and command mappings.
 - [analysis_orchestrator.py](src/analysis_orchestrator.py) coordinates triage for the CLI and MCP. For a shorter MCP result use `summary_only`. To omit work use the stage-specific skip options.
 - [SCOPE.md](SCOPE.md) distinguishes supported binary analysis from archived weight experiments.
 

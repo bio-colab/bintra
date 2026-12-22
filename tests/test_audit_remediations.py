@@ -131,7 +131,7 @@ class TestAuditRemediations(unittest.TestCase):
 
         srv = BintraMcpServer()
         tools = srv.handle_tools_list({})["tools"]
-        self.assertEqual(len(tools), 51)
+        self.assertEqual(len(tools), 52)
         for t in tools:
             self.assertIn(t["name"], srv.TOOL_SECURITY_METADATA)
             self.assertIn("inputSchema", t)
@@ -650,7 +650,7 @@ class TestAuditRemediations(unittest.TestCase):
         import numpy as np
         import mcp_server as mcp_mod
 
-        self.assertEqual(len(mcp_mod.TOOLS_REGISTRY), 51)
+        self.assertEqual(len(mcp_mod.TOOLS_REGISTRY), 52)
         # Tool handlers live in per-domain mixins; inspect the handler bound for bintra_memory_scan.
         from bintra_mcp.tools import TOOL_HANDLERS
         dispatch_src = inspect.getsource(getattr(mcp_mod.BintraMcpServer, TOOL_HANDLERS["bintra_memory_scan"]))
@@ -864,7 +864,7 @@ class TestAuditRemediations(unittest.TestCase):
         import mcp_server as mcp_mod
 
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        self.assertEqual(len(mcp_mod.TOOLS_REGISTRY), 51)
+        self.assertEqual(len(mcp_mod.TOOLS_REGISTRY), 52)
 
         discovered_count = unittest.defaultTestLoader.discover(
             os.path.join(repo_root, "tests"), pattern="test_*.py"
@@ -934,14 +934,14 @@ class TestAuditRemediations(unittest.TestCase):
                     continue
                 self.assertNotIn(tok, body, f"Found stale/forbidden token '{tok}' in {rel}")
 
-        # 2. Exact MCP tool count synchronized everywhere (51 tools, v1.1 NEON evolution)
+        # 2. Exact MCP tool count synchronized everywhere (52 tools)
         for rel in (
             "AGENTS.md",
             "README.md",
             "skills/bintra/SKILL.md",
             "docs/RUNTIME_TELEMETRY_AND_CRASH_ANALYSIS.md",
         ):
-            self.assertIn("51", texts[rel], f"Expected exact '51' tool count in {rel}")
+            self.assertIn("52", texts[rel], f"Expected exact 52 tool count in {rel}")
             for stale in ("50 tools", "48 tools", "47 tools", "all 48 tools", "31 أداة", "34 أداة"):
                 self.assertNotIn(stale, texts[rel], f"Stale tool count '{stale}' in {rel}")
 

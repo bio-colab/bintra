@@ -1257,6 +1257,20 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         }
     },
     {
+        "name": "bintra_task_memory",
+        "description": "Per-target task-context memory keyed by SHA256: recall confirmed findings, hypotheses and open questions from earlier steps, or record new ones. Target stays read-only; writes go to the BINTRA workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "action": {"type": "string", "enum": ["recall", "record"], "description": "Default recall"},
+                "kind": {"type": "string", "enum": ["finding", "hypothesis", "question"]},
+                "text": {"type": "string"}
+            },
+            "required": ["file_path"]
+        }
+    },
+    {
         "name": "bintra_list_capabilities",
         "description": "Self-describing capability manifest for AI agents: returns all registered Bintra MCP tools, environment requirements (cross_platform vs windows_native vs ghidra_required), security modes, and recommended decision workflows.",
         "inputSchema": {

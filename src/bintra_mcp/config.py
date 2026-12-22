@@ -244,5 +244,6 @@ TOOL_SECURITY_METADATA: Dict[str, Tuple[str, str, Any]] = {
     "bintra_triage_binary": ("cap.file.read", "READ", "file_path"),
     "bintra_profile_process": ("cap.process.query", "QUERY", "pid"),
     "bintra_inspect_slack_space": ("cap.file.read", "READ", "file_path"),
+    "bintra_task_memory": ("cap.file.read", "READ", "file_path"),
     "bintra_list_capabilities": ("cap.file.read", "READ", None),
 }

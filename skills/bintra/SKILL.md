@@ -4,7 +4,7 @@ description: Master agent skill for Bintra v1.3.0. Autonomous, continuous semant
 metadata:
   framework: bintra
   version: "1.3.0"
-  tool_count: 51
+  tool_count: 52
   subskills:
     - bintra-binary-dissection
     - bintra-safe-binary-patching
@@ -45,7 +45,7 @@ Depending on what the user asks for in natural language, navigate to the special
 
 ## 2. Global Safety Kernel Guardrails (Complete Mediation)
 
-All 51 MCP tools and CLI commands are strictly governed by the **Safety Kernel & ExecutionGuard**:
+All 52 MCP tools and CLI commands are strictly governed by the **Safety Kernel & ExecutionGuard**:
 
 1. **Target Immutability:** Never modify source binaries in-place. Passing identical source and destination paths raises `TargetMutationError(TARGET_WRITE_FORBIDDEN)`.
 2. **Workspace Confinement:** All outputs must be written inside a designated workspace directory (e.g. `./workspace/...`). Writing into the target's original directory raises `TARGET_DIRECTORY_WRITE_FORBIDDEN`.
@@ -54,9 +54,9 @@ All 51 MCP tools and CLI commands are strictly governed by the **Safety Kernel &
 
 ---
 
-## 3. Tool Matrix: The 51 Native MCP Tools
+## 3. Tool Matrix: The 52 Native MCP Tools
 
-Bintra exposes 51 type-safe tools over JSON-RPC 2.0 stdio (`bintra-mcp`):
+Bintra exposes 52 type-safe tools over JSON-RPC 2.0 stdio (`bintra-mcp`):
 
 ### Tier 1: Core Binary & Disassembly (13 Tools)
 - `bintra_inspect_binary`: PE32/PE32+ headers, ASLR/DEP/CFG mitigations, sections, entropy.
@@ -217,9 +217,9 @@ bintra update [--check | --yes] [--branch main] [--ref <tag_or_sha>]   # alias: 
 
 ---
 
-## 5. Deep Forensics, Triage, Profiling & Capability Discovery (51 MCP Tools)
+## 5. Deep Forensics, Triage, Profiling & Capability Discovery (52 MCP Tools)
 
-- **Self-Discovery:** Start with `bintra_list_capabilities` (`bintra capabilities`) to map all 51 tools by host compatibility (`cross_platform`, `windows_native`, `ghidra_required`); `bintra_list_capabilities` publishes a structured MCP `outputSchema`.
+- **Self-Discovery:** Start with `bintra_list_capabilities` (`bintra capabilities`) to map all 52 tools by host compatibility (`cross_platform`, `windows_native`, `ghidra_required`); `bintra_list_capabilities` publishes a structured MCP `outputSchema`.
 - **Unified Triage (`bintra_triage_binary` / `bintra triage`):** Orchestrates PE inspection, deep `.pdata`/RTTI/PDB forensics, Authenticode verification, obfuscation detection, 10-Sense perception, embedded-AI scan, and trailing slack/overlay forensics via `TaskOrchestrator` (`policy_fingerprint`, bounded retries/timeouts, WAL idempotency), with optional Crash RCA, Ghidra provenance-checked fusion (`BINTRA_PROVENANCE_HMAC_KEY`), `--summary-only` / `summary_only`, and `--format md` deterministic reporting.
 - **Longitudinal Leak Profiling & Slack Auditing:** `bintra_profile_process` (`proc-profile`, bounded `samples_count` `[2, 120]` default `10` and `interval_seconds` `[0.01, 10.0]` default `0.2`) samples Private Bytes, Win32 handles, GDI/USER object counts, threads, and working set to classify sustained vs plateau growth; `bintra_inspect_slack_space` (`slack-audit`) inspects PE overlays and RTF/XML/JSON trailing EOF padding.
 - **PE Deep Forensics (`bintra_pe_deep_forensics`):** Recovers x64 `.pdata` `RUNTIME_FUNCTION` boundaries, MSVC RTTI classes/`vftables`, and offline local PDB/RSDS matches.

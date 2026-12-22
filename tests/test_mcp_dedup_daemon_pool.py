@@ -226,7 +226,7 @@ class TestDaemonLive(unittest.TestCase):
                 self.assertEqual(structured.get("status"), "success", cid)
             elif kind == "caps":
                 self.assertEqual(structured.get("status"), "ok")
-                self.assertEqual(len(structured.get("tools", [])), 51)
+                self.assertEqual(len(structured.get("tools", [])), 52)
             else:
                 self.assertTrue(
                     {"os", "devices", "security"} <= set(structured),

@@ -194,6 +194,15 @@ class ForensicsToolsMixin:
         from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
         return BinarySlackInspector.inspect_file(args["file_path"])
 
+    def _tool_task_memory(self, name: str, args: Dict[str, Any]) -> Any:
+        """bintra_task_memory: recall or record per-target task context."""
+        import task_memory as tm
+        key = tm.target_key(args["file_path"])
+        if args.get("action") == "record":
+            entry = tm.record(key, args["kind"], args["text"], "mcp")
+            return {"status": "ok", "recorded": entry}
+        return {"status": "ok", **tm.recall(key)}
+
     def _tool_list_capabilities(self, name: str, args: Dict[str, Any]) -> Any:
         """bintra_list_capabilities
 

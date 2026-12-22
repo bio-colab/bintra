@@ -106,7 +106,12 @@ def _handle_update() -> None:
                 print(f"[+] Bintra is already at the latest commit: {local_hash[:7]} (\"{commit_title}\")")
                 return
 
-            incoming_commits = _git_output(["log", f"HEAD..{remote_hash}", "--oneline"], cwd=repo_dir)
+            try:
+                incoming_commits = _git_output(["log", f"HEAD..{remote_hash}", "--oneline"], cwd=repo_dir)
+            except Exception:
+                # Shallow PR checkouts share no ancestor with the fetched
+                # branch; declare the update without listing commits.
+                incoming_commits = "(commit list unavailable in shallow checkout)"
             print(f"[!] New updates available ({local_hash[:7]} -> {remote_hash[:7]}):\n")
             for c_line in incoming_commits.splitlines():
                 print(f"    • {c_line}")

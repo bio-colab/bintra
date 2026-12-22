@@ -256,10 +256,19 @@ class BinaryTriageOrchestrator:
         )
         target_resolver: Dict[str, str] = {st.step_id: str(st.metadata.get("target") or can_path) for st in graph.steps}
 
+        _inspect_cache: Dict[str, Any] = {}
+
+        def _inspect_once() -> Dict[str, Any]:
+            # One shared inspection per triage: format checks in later
+            # stages reuse it instead of re-parsing the target.
+            if "res" not in _inspect_cache:
+                from binary_inspector import BinaryFormatInspector
+                _inspect_cache["res"] = BinaryFormatInspector.inspect(can_path)
+            return _inspect_cache["res"]
+
         def _stage_binary_inspection(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
-                from binary_neural_engine import BinaryFormatInspector
-                pe_inspect_res = BinaryFormatInspector.inspect(can_path)
+                pe_inspect_res = _inspect_once()
                 if isinstance(pe_inspect_res, dict) and max_exports > 0:
                     exports = pe_inspect_res.get("exports")
                     if isinstance(exports, dict):
@@ -277,7 +286,20 @@ class BinaryTriageOrchestrator:
                         pe_inspect_res["exports"] = exports[:max_exports]
                         pe_inspect_res["exports_truncated"] = True
                 st_inspect = pe_inspect_res.get("status", "ok") if isinstance(pe_inspect_res, dict) else "ok"
-                return {"stage": {"status": st_inspect}, "artifact": pe_inspect_res}
+                stage = {"status": st_inspect}
+                if isinstance(pe_inspect_res, dict) and pe_inspect_res.get("error"):
+                    # A declared parse error (e.g. ELF magic with no header)
+                    # is not a clean inspection; triage must not read ok.
+                    stage = {"status": "error", "error": pe_inspect_res["error"],
+                             "format": pe_inspect_res.get("format")}
+                if isinstance(pe_inspect_res, dict) and st_inspect == "ok":
+                    # Truncated/malformed headers parse "successfully" with
+                    # warnings; that is a partial inspection, not a clean ok
+                    # (cycle 2: 100-byte ELF triaged ok with 0/31 sections).
+                    warnings = pe_inspect_res.get("parse_warnings") or []
+                    if warnings or pe_inspect_res.get("sections_truncated") or pe_inspect_res.get("segments_truncated"):
+                        stage = {"status": "partial", "parse_warnings": list(warnings)}
+                return {"stage": stage, "artifact": pe_inspect_res}
             except SecurityViolationError:
                 raise
             except Exception as exc:
@@ -285,6 +307,29 @@ class BinaryTriageOrchestrator:
 
         def _stage_pe_deep_forensics(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
+                with open(can_path, "rb") as _fh:
+                    _magic = _fh.read(4)
+                if _magic == b"\x7fELF":
+                    # ELF target: deep ELF inspection is the honest
+                    # equivalent stage, not a PE parse failure.
+                    from binary_inspector import BinaryFormatInspector
+                    elf_res = BinaryFormatInspector._parse_elf(can_path)
+                    st = "error" if elf_res.get("error") else "ok"
+                    return {"stage": {"status": st, "format": elf_res.get("format", "ELF")},
+                            "artifact": elf_res}
+                if _magic[:2] != b"MZ" and not can_path.lower().endswith((".py", ".pyw", ".pyi")):
+                    # Neither PE, ELF, nor Python source (e.g. the bash
+                    # /usr/bin/git wrapper, format SCRIPT). PE deep
+                    # forensics does not apply; failing the stage with
+                    # "missing MZ header" made triage partial_success for
+                    # a correctly identified script. Declare the skip.
+                    fmt = _inspect_once().get("format", "RAW_BINARY")
+                    return {
+                        "stage": {"status": "skipped",
+                                  "reason": f"not_pe_elf_or_python:{fmt}",
+                                  "format": fmt},
+                        "artifact": None,
+                    }
                 from pe_deep_forensics import PeDeepForensicsInspector
                 pe_forensics_res = PeDeepForensicsInspector().inspect(can_path, limit=forensics_limit)
                 st_forensics = pe_forensics_res.get("status", "ok") if isinstance(pe_forensics_res, dict) else "ok"
@@ -297,6 +342,11 @@ class BinaryTriageOrchestrator:
         def _stage_signature_intelligence(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from windows_intelligence.signature_intelligence import WindowsSignatureIntelligence
+                # verify_file itself declares NOT_APPLICABLE_NON_PE for
+                # Python source / shebang scripts (with interpreter) and
+                # NOT_APPLICABLE_ELF for ELF; triage no longer patches the
+                # verdict after the fact, so direct sig-verify and triage
+                # cannot disagree on the same file.
                 sig_res = WindowsSignatureIntelligence.verify_file(can_path, check_catalog=True)
                 trust_stat = sig_res.get("trust_status", "UNKNOWN")
                 st_sig = "ok"
@@ -326,7 +376,10 @@ class BinaryTriageOrchestrator:
                     can_path, length=4096, inspection=(_deps.get("binary_inspection") or {}).get("artifact")
                 )
                 st_deobf = deobf_res.get("status", "ok") if isinstance(deobf_res, dict) else "ok"
-                return {"stage": {"status": st_deobf}, "artifact": deobf_res}
+                stage = {"status": st_deobf}
+                if st_deobf == "skipped" and isinstance(deobf_res, dict) and deobf_res.get("reason"):
+                    stage["reason"] = deobf_res["reason"]
+                return {"stage": stage, "artifact": deobf_res}
             except SecurityViolationError:
                 raise
             except Exception as exc:
@@ -362,16 +415,32 @@ class BinaryTriageOrchestrator:
         def _stage_embedded_ai_scan(_step: TaskStep, _deps: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 from binary_neural_engine import HybridBinaryDissector
+                # Engine scan deep-validates GGUF findings (shared with
+                # CLI scan-hybrid / MCP scan_hybrid): defective
+                # containers arrive downgraded to LOW with defect codes.
                 hybrid_res = HybridBinaryDissector.scan_for_embedded_logic(can_path)
                 st_hybrid = "ok" if isinstance(hybrid_res, dict) else "error"
-                return {
-                    "stage": {
-                        "status": st_hybrid,
-                        "is_hybrid_binary": bool(hybrid_res.get("is_hybrid_binary", False)) if isinstance(hybrid_res, dict) else False,
-                        "embedded_logic_assets_count": hybrid_res.get("embedded_logic_assets_count", 0) if isinstance(hybrid_res, dict) else 0,
-                    },
-                    "artifact": hybrid_res,
+                stage = {
+                    "status": st_hybrid,
+                    "is_hybrid_binary": bool(hybrid_res.get("is_hybrid_binary", False)) if isinstance(hybrid_res, dict) else False,
+                    "embedded_logic_assets_count": hybrid_res.get("embedded_logic_assets_count", 0) if isinstance(hybrid_res, dict) else 0,
                 }
+                if isinstance(hybrid_res, dict):
+                    gguf = [f for f in hybrid_res.get("findings", []) or []
+                            if isinstance(f, dict)
+                            and str(f.get("identifier", "")).startswith("GGUF")]
+                    if gguf:
+                        codes: List[str] = []
+                        for f in gguf:
+                            for d in (f.get("gguf_deep_validation") or {}).get("defects", []) or []:
+                                if d.get("code") and d["code"] not in codes:
+                                    codes.append(d["code"])
+                        stage["gguf_findings_count"] = len(gguf)
+                        stage["gguf_defective_count"] = sum(
+                            1 for f in gguf
+                            if (f.get("gguf_deep_validation") or {}).get("defects"))
+                        stage["gguf_defect_codes"] = codes
+                return {"stage": stage, "artifact": hybrid_res}
             except SecurityViolationError:
                 raise
             except Exception as exc:
@@ -597,7 +666,11 @@ class BinaryTriageOrchestrator:
             ]
             partial_stages = [
                 name for name, st in stages.items()
-                if st.get("status") in ("partial", "partial_success", "verification_error", "untrusted", "untrusted_revoked", "heuristic_unverified")
+                # "anomaly"/"warning" are stage verdicts for truncated or
+                # malformed targets (e.g. slack TRUNCATED_PE_SECTION); the
+                # overall status must not report "ok" over them (cycle 2:
+                # half-truncated PE triaged as ok).
+                if st.get("status") in ("partial", "partial_success", "verification_error", "untrusted", "untrusted_revoked", "heuristic_unverified", "anomaly", "warning")
             ]
             active_stages = [name for name, st in stages.items() if st.get("status") != "skipped"]
 
@@ -967,20 +1040,52 @@ class BinaryTriageOrchestrator:
                 if type(fallback) in (int, float) and 0 <= fallback <= 8:
                     entropy = fallback
             if entropy is None and not conflict:
-                secs = [s for s in (pe_inspect.get("sections") or []) if isinstance(s, dict) and isinstance(s.get("shannon_entropy"), (int, float))]
+                # Whole-file entropy already measured by the hybrid scan in
+                # this same triage; prefer it over any section aggregate so
+                # the summary cannot contradict the artifacts (cycle 2:
+                # ELF summary said 2.60 while whole-file entropy was 1.7832).
+                # It never overrides a declared source conflict above.
+                hybrid_entropy = (hybrid_res or {}).get("overall_shannon_entropy")
+                if type(hybrid_entropy) in (int, float) and 0 <= hybrid_entropy <= 8:
+                    entropy = hybrid_entropy
+            if entropy is None and not conflict:
+                # Size-weighted section aggregate. ELF sections carry "size",
+                # PE sections "raw_size"; zero-size sections (NULL/.bss) must
+                # not drag the mean as equal-weight 0.0 entries.
+                secs = []
+                for s in (pe_inspect.get("sections") or []):
+                    if not isinstance(s, dict) or type(s.get("shannon_entropy")) not in (int, float):
+                        continue
+                    size = s.get("raw_size", s.get("size", 0))
+                    if isinstance(size, (int, float)) and size > 0:
+                        secs.append((float(s["shannon_entropy"]), int(size)))
                 if secs:
-                    total_raw = sum(max(1, int(s.get("raw_size", 0))) for s in secs)
-                    entropy = round(sum(float(s["shannon_entropy"]) * max(1, int(s.get("raw_size", 0))) for s in secs) / total_raw, 4)
+                    total_raw = sum(size for _, size in secs)
+                    entropy = round(sum(ent * size for ent, size in secs) / total_raw, 4)
             if isinstance(entropy, (int, float)):
-                observed_facts.append(f"Observed Shannon entropy: {entropy:.2f}")
+# The hybrid scan measures only the first 512 KiB; declare the
+                # sample instead of presenting it as whole-file fact.
+                if (hybrid_res or {}).get("entropy_sample_truncated"):
+                    sample_bytes = (hybrid_res or {}).get("entropy_sample_bytes")
+                    observed_facts.append(
+                        f"Shannon entropy of first {sample_bytes} bytes (sample, "
+                        f"not whole file): {entropy:.2f}")
+                else:
+                    observed_facts.append(f"Observed Shannon entropy: {entropy:.2f}")
                 if entropy > 7.2:
                     heuristic_indicators.append("HIGH_BYTE_ENTROPY")
+                    recommended_next_tools.append("bintra_deobfuscate_binary")
 
         if slack_res and isinstance(slack_res, dict):
             if slack_res.get("has_trailing_slack"):
                 stype = slack_res.get("slack_type", "UNMAPPED_SLACK")
                 scnt = slack_res.get("slack_bytes_count", 0)
-                observed_facts.append(f"Binary slack space detected: {scnt} bytes ({stype})")
+                if slack_res.get("unknown_overlay_bytes") == 0 and "REGION" in stype:
+                    observed_facts.append(
+                        f"Known post-section region: {scnt} bytes ({stype}); no unmapped overlay"
+                    )
+                else:
+                    observed_facts.append(f"Binary slack space detected: {scnt} bytes ({stype})")
                 if "SUSPICIOUS" in stype:
                     heuristic_indicators.append(f"SUSPICIOUS_TRAILING_OVERLAY:{stype}")
 
@@ -995,24 +1100,73 @@ class BinaryTriageOrchestrator:
                     heuristic_indicators.append(f"SENSE_ANOMALY:{s_key}:{anomalies}")
 
         if hybrid_res and isinstance(hybrid_res, dict):
-            ai_cnt = hybrid_res.get("embedded_logic_assets_count", 0)
-            if hybrid_res.get("is_hybrid_binary") or ai_cnt:
+            findings = [f for f in (hybrid_res.get("findings") or []) if isinstance(f, dict)]
+            # LOW findings are unverified magic-byte candidates (chrome:
+            # one TFL3 candidate, is_hybrid_binary=False). Counting them
+            # as "assets detected" + EMBEDDED_NEURAL_INFERENCE_LOGIC_PRESENT
+            # overclaimed what the scan itself declared unverified.
+            confirmed = [f for f in findings if f.get("confidence") != "LOW"]
+            candidates = [f for f in findings if f.get("confidence") == "LOW"]
+            if hybrid_res.get("is_hybrid_binary") or confirmed:
                 frameworks = sorted({
-                    str(f.get("kind") or f.get("type") or "ASSET")
-                    for f in (hybrid_res.get("findings") or []) if isinstance(f, dict)
+                    str(f.get("kind") or f.get("type") or "ASSET") for f in confirmed
                 })
                 observed_facts.append(
-                    f"Embedded neural inference assets detected: {ai_cnt}"
+                    f"Embedded neural inference assets detected: {len(confirmed)}"
                     + (f" (kinds: {', '.join(frameworks)})" if frameworks else "")
                 )
                 heuristic_indicators.append("EMBEDDED_NEURAL_INFERENCE_LOGIC_PRESENT")
                 recommended_next_tools.append("bintra_wsp_audit")
                 recommended_next_tools.append("bintra_dump_bytes")
+            if candidates:
+                kinds = sorted({str(f.get("type") or "ASSET") for f in candidates})
+                observed_facts.append(
+                    f"Unverified embedded-asset candidates (LOW confidence, "
+                    f"not counted as detections): {len(candidates)} ({', '.join(kinds)})"
+                )
+            # GGUF deep-validation verdict declared in the summary too
+            # (survives --summary-only, which condenses artifacts):
+            # defective containers carry their codes; valid containers
+            # with unverified IQ/TQ types keep their warnings declared.
+            gguf = [f for f in findings
+                    if str(f.get("identifier", "")).startswith("GGUF")]
+            defective = [f for f in gguf
+                         if (f.get("gguf_deep_validation") or {}).get("defects")]
+            if defective:
+                codes = []
+                for f in defective:
+                    for d in f["gguf_deep_validation"]["defects"]:
+                        if d.get("code") and d["code"] not in codes:
+                            codes.append(d["code"])
+                observed_facts.append(
+                    f"GGUF deep validation failed for {len(defective)} "
+                    f"finding(s); defect codes: {', '.join(codes)} "
+                    f"(downgraded to LOW, not counted as verified "
+                    f"embedded assets)"
+                )
+                heuristic_indicators.append("GGUF_DEEP_VALIDATION_FAILED")
+            warned = [f for f in gguf if f not in defective
+                      and (f.get("gguf_deep_validation") or {}).get("warnings")]
+            if warned:
+                warnings = []
+                for f in warned:
+                    for w in f["gguf_deep_validation"]["warnings"]:
+                        if w not in warnings:
+                            warnings.append(w)
+                observed_facts.append(
+                    "GGUF deep validation passed with declared warnings "
+                    "(unverified tensor types; bounds/overlap not "
+                    f"checked for them): {'; '.join(warnings)}"
+                )
 
         if pe_forensics and pe_forensics.get("status") == "ok":
-            pdata_cnt = pe_forensics.get("pdata_functions", {}).get("total_runtime_functions", 0)
-            rtti_cnt = pe_forensics.get("msvc_rtti", {}).get("vftables_count", 0)
-            observed_facts.append(f"Recovered {pdata_cnt} .pdata runtime functions and {rtti_cnt} MSVC RTTI vftables")
+            pdata = pe_forensics.get("pdata_functions") or {}
+            # Python-source fallback artifact has no total_runtime_functions;
+            # defaulting to 0 fabricated "Recovered 0 .pdata..." for .py files.
+            if "total_runtime_functions" in pdata:
+                pdata_cnt = pdata.get("total_runtime_functions", 0)
+                rtti_cnt = pe_forensics.get("msvc_rtti", {}).get("vftables_count", 0)
+                observed_facts.append(f"Recovered {pdata_cnt} .pdata runtime functions and {rtti_cnt} MSVC RTTI vftables")
 
         if sig_intel and isinstance(sig_intel, dict):
             t_stat = sig_intel.get("trust_status", "UNKNOWN")
@@ -1149,15 +1303,18 @@ class BinaryTriageOrchestrator:
             hybrid_res.get("is_hybrid_binary") or hybrid_res.get("embedded_logic_assets_count")
         ):
             lines.append("## 6. Embedded Neural Inference Assets (Hybrid Dissection)\n")
-            lines.append("| Asset | Kind | Offset |")
-            lines.append("| :--- | :--- | :--- |")
+            lines.append("| Asset | Kind | Confidence | Offset | Details |")
+            lines.append("| :--- | :--- | :--- | :--- | :--- |")
             for f_item in hybrid_res.get("findings", []) or []:
                 if not isinstance(f_item, dict):
                     continue
+                details = str(f_item.get("details", "")).replace("|", "\\|")
                 lines.append(
-                    f"| {f_item.get('description', f_item.get('framework', 'AI asset'))} "
+                    f"| {f_item.get('description', f_item.get('framework', f_item.get('type', 'AI asset')))} "
                     f"| `{f_item.get('kind', f_item.get('type', 'ASSET'))}` "
-                    f"| `{f_item.get('offset', f_item.get('file_offset', 'N/A'))}` |"
+                    f"| `{f_item.get('confidence', 'N/A')}` "
+                    f"| `{f_item.get('offset', f_item.get('file_offset', 'N/A'))}` "
+                    f"| {details} |"
                 )
             lines.append("")
 

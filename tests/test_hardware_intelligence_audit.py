@@ -48,7 +48,10 @@ class TestHardwareIntelligenceAudit(unittest.TestCase):
         invalid_handle = ctypes.c_void_p(-1).value
         mock_setupapi.SetupDiGetClassDevsW.return_value = invalid_handle
 
-        with patch.object(NativeDeviceInspector, "_get_setupapi_library", return_value=(mock_setupapi, mock_cfgmgr32)):
+        # Linux enumerates from sysfs; pin platform so the synthetic
+        # SetupAPI handle-safety mock exercises the Windows path.
+        with patch("os.name", "nt"), patch.object(sys, "platform", "win32"), \
+             patch.object(NativeDeviceInspector, "_get_setupapi_library", return_value=(mock_setupapi, mock_cfgmgr32)):
             devs = NativeDeviceInspector.enumerate_devices()
 
         self.assertEqual(devs, [])
@@ -59,7 +62,8 @@ class TestHardwareIntelligenceAudit(unittest.TestCase):
         mock_setupapi2 = MagicMock()
         mock_setupapi2.SetupDiGetClassDevsW.return_value = 0x12345678
         mock_setupapi2.SetupDiEnumDeviceInfo.side_effect = RuntimeError("boom")
-        with patch.object(NativeDeviceInspector, "_get_setupapi_library", return_value=(mock_setupapi2, mock_cfgmgr32)):
+        with patch("os.name", "nt"), patch.object(sys, "platform", "win32"), \
+             patch.object(NativeDeviceInspector, "_get_setupapi_library", return_value=(mock_setupapi2, mock_cfgmgr32)):
             with self.assertRaises(RuntimeError):
                 NativeDeviceInspector.enumerate_devices()
         mock_setupapi2.SetupDiDestroyDeviceInfoList.assert_called_once_with(0x12345678)

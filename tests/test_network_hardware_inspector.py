@@ -34,15 +34,42 @@ from windows_intelligence.system_introspection.network_inspector import (
     IP_ADAPTER_ADDRESSES,
 )
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def windows_platform():
+    """Route synthetic Windows-structure tests to the Windows code path.
+
+    The inspector now dispatches on sys.platform first (Linux has its own
+    sysfs/proc implementation), so patching os.name alone no longer reaches
+    the Win32 parsing code these mocks exercise.
+    """
+    with patch("os.name", "nt"):
+        with patch.object(sys, "platform", "win32"):
+            yield
+
 
 class TestNetworkHardwareInspector(unittest.TestCase):
     def test_non_windows_graceful_degradation(self):
+        # Non-Windows, non-Linux: still graceful not_applicable, no fabricated data.
         with patch("os.name", "posix"):
+            with patch.object(sys, "platform", "darwin"):
+                res = NetworkHardwareInspector.audit_network_adapters()
+                self.assertEqual(res["status"], "not_applicable")
+                self.assertEqual(res["total_adapters"], 0)
+                self.assertEqual(res["adapters"], [])
+                self.assertIn("Windows NT", res["message"])
+        # Linux: real sysfs implementation, honestly labelled.
+        if sys.platform.startswith("linux"):
             res = NetworkHardwareInspector.audit_network_adapters()
-            self.assertEqual(res["status"], "not_applicable")
-            self.assertEqual(res["total_adapters"], 0)
-            self.assertEqual(res["adapters"], [])
-            self.assertIn("Windows NT", res["message"])
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["audit_method"], "LINUX_SYSFS_NET_AND_IP_ADDR")
+            self.assertEqual(res["total_adapters"], len(res["adapters"]))
+            self.assertGreater(res["total_adapters"], 0)
+            for adapter in res["adapters"]:
+                self.assertIn("friendly_name", adapter)
+                self.assertIn("physical_mac_address", adapter)
 
     def test_ctypes_structure_layout_and_offsets(self):
         """Verifies binary layout and field offsets match Microsoft SDK specifications."""
@@ -126,7 +153,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
         mock_dll = MagicMock()
         mock_dll.GetAdaptersAddresses.side_effect = fake_get_adapters
 
-        with patch("os.name", "nt"):
+        with windows_platform():
             with patch.object(NetworkHardwareInspector, "_load_iphlpapi", return_value=mock_dll):
                 report = NetworkHardwareInspector.audit_network_adapters(include_virtual=True)
 
@@ -179,7 +206,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
         mock_dll = MagicMock()
         mock_dll.GetAdaptersAddresses.side_effect = fake_get_adapters
 
-        with patch("os.name", "nt"):
+        with windows_platform():
             with patch.object(NetworkHardwareInspector, "_load_iphlpapi", return_value=mock_dll):
                 # When include_virtual=False, virtual Wi-Fi Direct must be excluded
                 rep_no_virt = NetworkHardwareInspector.audit_network_adapters(include_virtual=False)
@@ -244,7 +271,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
             "epistemic_classification": "WIN32_IPHLPAPI_ADAPTERS_ADDRESSES",
         }
 
-        with patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
+        with windows_platform(), patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
             with patch.object(NetworkHardwareInspector, "audit_network_adapters", return_value=mock_ndis):
                 with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.get_service_config", return_value={"binary_path": "\\SystemRoot\\System32\\drivers\\Netwtw06.sys", "display_name": "Intel Wireless", "start_type": "DEMAND"}):
                     with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.enumerate_services", return_value=[{"service_name": "Netwtw06", "state": "RUNNING"}]):
@@ -295,7 +322,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
             }
         ]
 
-        with patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
+        with windows_platform(), patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
             with patch.object(NetworkHardwareInspector, "audit_network_adapters", return_value={"total_adapters": 0, "adapters": []}):
                 with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.get_service_config", return_value={"binary_path": "\\SystemRoot\\System32\\e1d.sys"}):
                     with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.enumerate_services", return_value=[{"service_name": "e1dexpress", "state": "STOPPED"}]):
@@ -334,7 +361,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
             }
         ]
 
-        with patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
+        with windows_platform(), patch("windows_intelligence.system_introspection.device_inspector.NativeDeviceInspector.enumerate_devices", return_value=mock_pnp):
             with patch.object(NetworkHardwareInspector, "audit_network_adapters", return_value={"total_adapters": 0, "adapters": []}):
                 with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.get_service_config", return_value=mock_scm_cfg):
                     with patch("windows_intelligence.system_introspection.service_inspector.ServiceManagerInspector.enumerate_services", return_value=[{"service_name": "e1dexpress", "state": "RUNNING"}]):
@@ -352,7 +379,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
     def test_mcp_registration_and_dispatch(self):
         from mcp_server import TOOLS_REGISTRY, BintraMcpServer
         tool_names = [t["name"] for t in TOOLS_REGISTRY]
-        self.assertEqual(len(tool_names), 51)
+        self.assertEqual(len(tool_names), 52)
         self.assertIn("bintra_network_audit", tool_names)
         self.assertIn("bintra_network_hardware_dissect", tool_names)
         self.assertIn("bintra_network_connections", tool_names)
@@ -379,11 +406,21 @@ class TestNetworkHardwareInspector(unittest.TestCase):
 
     def test_audit_tcp_connections_synthetic_and_degradation(self):
         """Verifies TCP connections inspection, PID filtering, and non-NT degradation."""
-        # Non-NT degradation
+        # Non-NT, non-Linux degradation: not_applicable, nothing fabricated.
         with patch("os.name", "posix"):
+            with patch.object(sys, "platform", "darwin"):
+                res = NetworkHardwareInspector.audit_tcp_connections()
+                self.assertEqual(res["status"], "not_applicable")
+                self.assertEqual(res["total_connections"], 0)
+        # Linux: real /proc/net/tcp implementation, honestly labelled.
+        if sys.platform.startswith("linux"):
             res = NetworkHardwareInspector.audit_tcp_connections()
-            self.assertEqual(res["status"], "not_applicable")
-            self.assertEqual(res["total_connections"], 0)
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["audit_method"], "LINUX_PROC_NET_TCP_UDP")
+            self.assertEqual(res["total_connections"], len(res["connections"]))
+            for conn in res["connections"]:
+                self.assertIn("state", conn)
+                self.assertIn("local_address", conn)
 
         # Synthetic buffer mocking
         from windows_intelligence.system_introspection.network_inspector import MIB_TCPROW_OWNER_PID
@@ -423,7 +460,7 @@ class TestNetworkHardwareInspector(unittest.TestCase):
         mock_dll = MagicMock()
         mock_dll.GetExtendedTcpTable.side_effect = fake_get_tcp_table
 
-        with patch("os.name", "nt"):
+        with windows_platform():
             with patch.object(NetworkHardwareInspector, "_load_iphlpapi", return_value=mock_dll):
                 # Filter by PID 10324
                 rep_filtered = NetworkHardwareInspector.audit_tcp_connections(pid=10324)

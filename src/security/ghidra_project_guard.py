@@ -78,6 +78,18 @@ class GhidraProjectGuard:
 
         can_dir = PathIdentity.canonicalize(target_dir)
 
+        # Ghidra ProjectLocator rejects dot-prefixed path components
+        # (e.g. ~/.bintra, ~/workspace/.tmp). Refuse here with the reason
+        # instead of letting analyzeHeadless fail obscurely later.
+        dot_parts = [part for part in can_dir.replace("\\", "/").split("/")
+                     if part.startswith(".") and part not in (".", "..")]
+        if dot_parts:
+            raise SecurityViolationError(
+                f"Ghidra project directory '{can_dir}' contains dot-prefixed "
+                f"component(s) {dot_parts} that Ghidra ProjectLocator rejects; "
+                "choose a workspace path without dot-prefixed components."
+            )
+
         if scope:
             if not scope.is_inside_workspace(can_dir):
                 raise SecurityViolationError(

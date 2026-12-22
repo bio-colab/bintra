@@ -7,7 +7,10 @@ Extracts Event ID 1000 (Application Crash), 1001 (Windows Error Reporting),
 1002 (Application Hang), and System Event 41/1001 (Kernel Power / BugCheck BSOD).
 """
 
+import json
 import os
+import subprocess
+import sys
 import time
 import datetime
 import ctypes
@@ -506,9 +509,162 @@ class EventLogCollector:
         return events
 
     @classmethod
+    def query_linux_events(
+        cls,
+        limit: int = 20,
+        priority: Optional[str] = None,
+        unit: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read-only Linux system event collector via journalctl (JSON) with /var/log/* fallback."""
+        bounded_limit = max(1, min(int(limit), 200))
+        events: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        has_filter = priority is not None or bool(unit)
+
+        if priority is not None and str(priority).startswith("-"):
+            return {
+                "status": "error", "platform": sys.platform, "backend": "none",
+                "events": [], "errors": ["Invalid priority filter (cannot start with '-')."],
+            }
+        if unit and str(unit).startswith("-"):
+            return {
+                "status": "error", "platform": sys.platform, "backend": "none",
+                "events": [], "errors": ["Invalid unit filter (cannot start with '-')."],
+            }
+
+        journalctl = None
+        for d in ("/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+            cand = os.path.join(d, "journalctl")
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                journalctl = cand
+                break
+
+        if journalctl:
+            argv = [journalctl, "--no-pager", "-o", "json", "-n", str(bounded_limit)]
+            if priority is not None:
+                argv.append(f"--priority={priority}")
+            if unit:
+                argv.append(f"--unit={unit}")
+            try:
+                proc = subprocess.run(
+                    argv, capture_output=True, text=True, timeout=10, check=False
+                )
+                if proc.returncode == 0:
+                    for line in (proc.stdout or "").splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        ts_us = rec.get("__REALTIME_TIMESTAMP")
+                        ts_iso = None
+                        if ts_us and str(ts_us).isdigit():
+                            ts_iso = datetime.datetime.fromtimestamp(
+                                int(ts_us) / 1_000_000, tz=datetime.timezone.utc
+                            ).isoformat()
+                        raw_msg = rec.get("MESSAGE", "")
+                        if isinstance(raw_msg, list) and all(isinstance(x, int) and 0 <= x <= 255 for x in raw_msg):
+                            msg_str = bytes(raw_msg).decode("utf-8", errors="replace")[:1000]
+                        else:
+                            msg_str = str(raw_msg)[:1000]
+                        events.append({
+                            "time_created": ts_iso,
+                            "provider": rec.get("_SYSTEMD_UNIT") or rec.get("SYSLOG_IDENTIFIER") or "journald",
+                            "priority": rec.get("PRIORITY"),
+                            "pid": int(rec["_PID"]) if str(rec.get("_PID", "")).isdigit() else None,
+                            "message": msg_str,
+                            "source": "journald",
+                        })
+                    return {
+                        "status": "success",
+                        "platform": sys.platform,
+                        "backend": "journalctl_json",
+                        "filter_applied": has_filter,
+                        "events": events,
+                        "errors": errors,
+                    }
+                stderr_hint = (proc.stderr or "").strip().splitlines()
+                errors.append(stderr_hint[0] if stderr_hint else f"journalctl exited {proc.returncode}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                errors.append(f"journalctl unavailable: {exc}")
+
+        # Fallback: tail readable classic syslog files (bounded 256 KB per file)
+        candidates = ("/var/log/syslog", "/var/log/messages", "/var/log/kern.log", "/var/log/auth.log")
+        for path in candidates:
+            if not (os.path.isfile(path) and os.access(path, os.R_OK)):
+                continue
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    start_pos = max(0, size - 256 * 1024)
+                    fh.seek(start_pos)
+                    chunk = fh.read().decode("utf-8", errors="replace")
+                lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
+                if start_pos > 0 and len(lines) > 1:
+                    lines = lines[1:]
+                for ln in lines[-bounded_limit:]:
+                    events.append({
+                        "time_created": None,
+                        "provider": os.path.basename(path),
+                        "priority": None,
+                        "pid": None,
+                        "message": ln[:1000],
+                        "source": path,
+                    })
+                    if len(events) >= bounded_limit:
+                        break
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+            if len(events) >= bounded_limit:
+                break
+
+        if events:
+            return {
+                "status": "partial" if (errors or has_filter) else "success",
+                "platform": sys.platform,
+                "backend": "var_log_syslog_fallback",
+                "filter_applied": False if has_filter else None,
+                "events": events[:bounded_limit],
+                "errors": errors,
+            }
+        return {
+            "status": "error" if errors else "unsupported",
+            "platform": sys.platform,
+            "backend": "none",
+            "events": [],
+            "errors": errors or ["No accessible journalctl stream or readable /var/log/* syslog files."],
+        }
+
+    @classmethod
     def collect_all_telemetry(cls, app_name_filter: Optional[str] = None) -> Dict[str, Any]:
         """Gathers unified event log failure telemetry across all failure categories."""
         cls.LAST_QUERY_ERRORS = []
+        if sys.platform.startswith("linux"):
+            res = cls.query_linux_events(limit=20, unit=app_name_filter)
+            cls._backend_used = res["backend"]
+            cls.LAST_QUERY_ERRORS = list(res["errors"])
+            return {
+                "status": res["status"],
+                "platform": sys.platform,
+                "backend": res["backend"],
+                "filter": app_name_filter,
+                "query_errors": list(res["errors"]),
+                "counts": {
+                    "linux_system_events": len(res["events"]),
+                    "application_crashes_1000": 0,
+                    "wer_events_1001": 0,
+                    "application_hangs_1002": 0,
+                    "system_crashes": 0,
+                },
+                "events": res["events"],
+                "application_crashes": [],
+                "wer_events": [],
+                "application_hangs": [],
+                "system_crashes": [],
+            }
         crashes = cls.query_application_errors(app_name_filter)
         wers = cls.query_wer_events(app_name_filter)
         hangs = cls.query_application_hangs(app_name_filter)

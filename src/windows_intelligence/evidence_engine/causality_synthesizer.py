@@ -10,7 +10,9 @@ Implements strict epistemic rigor: partitioning findings into FACTS, OBSERVATION
 import os
 from typing import Dict, Any, List, Optional
 
-from binary_neural_engine import BinaryFormatInspector
+def _inspector():
+    from binary_inspector import BinaryFormatInspector
+    return BinaryFormatInspector
 from .graph_model import EvidenceGraph
 from ..os_profiler import WindowsOSProfiler
 from ..dependency_resolver import WindowsDependencyResolver
@@ -70,7 +72,7 @@ class CausalitySynthesizer:
         bin_id = f"TARGET:{bin_name}"
 
         # 1. Target Binary Node
-        pe_info = BinaryFormatInspector.inspect(norm_path)
+        pe_info = _inspector().inspect(norm_path)
         img_base_str = pe_info.get("image_base", "0x400000")
         img_base = int(img_base_str, 16) if isinstance(img_base_str, str) else img_base_str
 
@@ -87,10 +89,18 @@ class CausalitySynthesizer:
         os_prof = pre.get("os_profile") or WindowsOSProfiler.profile(norm_path)
         kernel_info = os_prof.get("kernel", {})
         os_node_id = "HOST_OS"
+        # Cycle 7: on Linux the profiler returns the real distro/kernel;
+        # labelling the node "Windows NT" fabricated a Windows host.
+        _is_win = kernel_info.get("is_windows", True)
+        _os_label = (f"Windows {kernel_info.get('build_number', 'NT')}" if _is_win
+                     else str(kernel_info.get("friendly_name")
+                              or os_prof.get("platform") or "Linux"))
         graph.add_node(
             os_node_id,
             node_type="HOST_OS",
-            label=f"Windows {kernel_info.get('build_number', 'NT')}",
+            label=_os_label,
+            platform=os_prof.get("platform"),
+            is_windows=_is_win,
             build_number=kernel_info.get("build_number"),
             is_wow64=_observer_wow64(os_prof),
             compat_layer=os_prof.get("appcompat_flags", {}).get("applied_layers")
@@ -511,7 +521,7 @@ class CausalitySynthesizer:
                 }
 
         # 3. Static Binary Mapping with Strict Epistemic Module Attribution
-        pe_info = BinaryFormatInspector.inspect(norm_path)
+        pe_info = _inspector().inspect(norm_path)
         target_name = bin_name.lower()
 
         is_internal_fault = False
@@ -551,7 +561,7 @@ class CausalitySynthesizer:
                 fault_rva = fault_offset
                 image_base = int(pe_info.get("image_base", "0x400000"), 16)
                 va = image_base + fault_rva
-                file_offset = BinaryFormatInspector.rva_to_offset(pe_info, fault_rva)
+                file_offset = _inspector().rva_to_offset(pe_info, fault_rva)
 
                 def _to_int(val):
                     if isinstance(val, int):
@@ -657,6 +667,20 @@ class CausalitySynthesizer:
         remediation_steps: List[str] = []
         verdict = "HEALTHY_ENVIRONMENT"
         severity = "INFO"
+        # Memory pressure gate (parity round 2026-12-22): diagnose said
+        # HEALTHY while balloon left 18% of effective RAM available.
+        try:
+            _mem = WindowsOSProfiler.get_resources().get("memory", {})
+            if _mem.get("pressure") in ("high", "critical"):
+                verdict = "MEMORY_PRESSURE_" + _mem["pressure"].upper()
+                severity = "WARNING" if _mem["pressure"] == "high" else "CRITICAL"
+                observations.append(
+                    f"Memory pressure {_mem['pressure']}: available "
+                    f"{_mem.get('available_bytes')} of effective "
+                    f"{_mem.get('effective_bytes')} bytes "
+                    f"(balloon {_mem.get('balloon_bytes')}).")
+        except Exception:
+            pass
 
         # (A) Empirical Facts
         if crash_record:
@@ -688,9 +712,16 @@ class CausalitySynthesizer:
         # (B) Environmental Observations
         k_info = os_data.get("kernel", {})
         observer_wow64 = _observer_wow64(os_data)
-        observations.append(
-            f"Host OS: Windows Build {k_info.get('build_number')} (Architecture: {os_data.get('architecture', {}).get('native_architecture')}, observer WOW64: {observer_wow64 if observer_wow64 is not None else 'unknown'})."
-        )
+        if k_info.get("is_windows", True):
+            observations.append(
+                f"Host OS: Windows Build {k_info.get('build_number')} (Architecture: {os_data.get('architecture', {}).get('native_architecture')}, observer WOW64: {observer_wow64 if observer_wow64 is not None else 'unknown'})."
+            )
+        else:
+            observations.append(
+                f"Host OS: {k_info.get('friendly_name') or os_data.get('platform') or 'Linux'} "
+                f"(kernel {k_info.get('kernel_release')}, Architecture: "
+                f"{os_data.get('architecture', {}).get('native_architecture')})."
+            )
         observations.append(
             f"Dependency Resolution: {dep_data.get('resolved_dlls_count')}/{dep_data.get('total_imported_dlls')} DLLs resolved. "
             f"Missing DLLs: {dep_data.get('missing_dlls_count')}, Architecture Mismatches: {dep_data.get('architecture_mismatches_count')}."

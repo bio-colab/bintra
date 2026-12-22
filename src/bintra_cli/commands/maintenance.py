@@ -92,16 +92,23 @@ def _handle_update() -> None:
                 print(f"[-] Git fetch error: {fetch_res.stderr.strip()}")
                 sys.exit(1)
 
-            target_rev = args.ref or f"origin/{args.branch}"
+            # FETCH_HEAD is the branch just fetched, even in a shallow checkout.
+            # A missing explicit pin must stop here, never fall back to the branch.
+            target_rev = args.ref or "FETCH_HEAD"
             local_hash = _git_output(["rev-parse", "HEAD"], cwd=repo_dir)
-            remote_hash = _git_output(["rev-parse", "--verify", target_rev], cwd=repo_dir)
+            remote_hash = _git_output(["rev-parse", "--verify", target_rev + "^{commit}"], cwd=repo_dir)
 
             if local_hash == remote_hash:
                 commit_title = _git_output(["log", "-1", "--format=%s"], cwd=repo_dir)
                 print(f"[+] Bintra is already at the latest commit: {local_hash[:7]} (\"{commit_title}\")")
                 return
 
-            incoming_commits = _git_output(["log", f"HEAD..{remote_hash}", "--oneline"], cwd=repo_dir)
+            try:
+                incoming_commits = _git_output(["log", f"HEAD..{remote_hash}", "--oneline"], cwd=repo_dir)
+            except Exception:
+                # Shallow PR checkouts share no ancestor with the fetched
+                # branch; declare the update without listing commits.
+                incoming_commits = "(commit list unavailable in shallow checkout)"
             print(f"[!] New updates available ({local_hash[:7]} -> {remote_hash[:7]}):\n")
             for c_line in incoming_commits.splitlines():
                 print(f"    • {c_line}")
@@ -115,12 +122,8 @@ def _handle_update() -> None:
                 print("[!] Refusing unconfirmed remote code update. Re-run with '--yes' (or '--confirm') to apply.")
                 sys.exit(2)
 
-            if args.ref:
-                print(f"[*] Fast-forwarding to verified ref '{args.ref}' ({remote_hash[:12]})...")
-                _run_subprocess(["git", "merge", "--ff-only", remote_hash], cwd=repo_dir, timeout=_GIT_LOCAL_TIMEOUT)
-            else:
-                print(f"[*] Fast-forwarding latest commits from origin/{args.branch}...")
-                _run_subprocess(["git", "pull", "--ff-only", "origin", "--", args.branch], cwd=repo_dir, timeout=_GIT_NETWORK_TIMEOUT)
+            print(f"[*] Fast-forwarding to {args.ref or args.branch} ({remote_hash[:12]})...")
+            _run_subprocess(["git", "merge", "--ff-only", remote_hash], cwd=repo_dir, timeout=_GIT_LOCAL_TIMEOUT)
 
             print("[*] Refreshing package entry points and dependencies...")
             _run_subprocess([sys.executable, "-m", "pip", "install", "--no-deps", "-e", "."], cwd=repo_dir, timeout=_PIP_TIMEOUT)
@@ -145,8 +148,7 @@ def _handle_update() -> None:
             sys.exit(2)
 
         pkg_spec = "git+https://github.com/bio-colab/bintra.git"
-        if args.ref:
-            pkg_spec = f"{pkg_spec}@{args.ref}"
+        pkg_spec = f"{pkg_spec}@{args.ref or args.branch}"
         print(f"[*] Updating Bintra via pip from {pkg_spec}...")
         try:
             _run_subprocess([sys.executable, "-m", "pip", "install", "--upgrade", pkg_spec], timeout=_PIP_TIMEOUT)
@@ -158,3 +160,22 @@ def _handle_update() -> None:
             print(f"[-] Pip update failed: {e}")
             sys.exit(1)
 
+
+
+def cmd_memory(cmd: str) -> None:
+    """bintra memory-recall <file> | memory-record <file> <kind> <text>"""
+    import json as _json
+    import task_memory as tm
+    args = [a for a in sys.argv[2:] if not a.startswith("--")]
+    if not args:
+        print(_json.dumps({"status": "error", "message": "usage: memory-recall <file> | memory-record <file> <finding|hypothesis|question> <text>"}))
+        sys.exit(2)
+    key = tm.target_key(args[0])
+    if cmd == "memory-record":
+        if len(args) < 3:
+            print(_json.dumps({"status": "error", "message": "kind and text required"}))
+            sys.exit(2)
+        entry = tm.record(key, args[1], " ".join(args[2:]), "cli")
+        print(_json.dumps({"status": "ok", "recorded": entry}, ensure_ascii=False))
+    else:
+        print(_json.dumps({"status": "ok", **tm.recall(key)}, ensure_ascii=False))

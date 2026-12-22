@@ -32,6 +32,75 @@ SENSITIVE_API_PATTERNS = (
     "RtlCopyMemory", "memcpy", "strcpy", "sprintf",
 )
 
+_SENSITIVE_SUFFIXES = ("", "a", "w", "ex", "exa", "exw")
+
+def is_sensitive_api(name: Any) -> bool:
+    """Exact API-name match (cycle 4): substring matching flagged
+    ``disconnect_handler``/``reconnect`` via the ``connect`` pattern and
+    ``my_memcpy_helper`` via ``memcpy``. Accepts decorated/thunk/qualified
+    forms (``_VirtualAlloc@8``, ``j_VirtualAlloc``,
+    ``kernel32.dll::VirtualAllocExW``) and A/W/Ex suffixes only."""
+    if not isinstance(name, str) or not name:
+        return False
+    base = name.strip().split("::")[-1].split(":")[-1]
+    base = base.split("@")[0].lstrip("_")
+    if base.lower().startswith("j_"):
+        base = base[2:].lstrip("_")
+    low = base.lower()
+    return any(low == pat.lower() + suf for pat in SENSITIVE_API_PATTERNS for suf in _SENSITIVE_SUFFIXES)
+
+def _effective_callees(fn: Any) -> List[str]:
+    """Callees plus P-Code CALL targets (cycle 7): the SQLite ingest
+    already merges CALL target_name into callees, but in-memory search/
+    inspect/profile only read ``callees``, so a function whose export
+    records VirtualAlloc solely as a P-Code CALL target was missed by
+    sensitive_only while call-graph reachability reported it."""
+    if not isinstance(fn, dict):
+        return []
+    out: List[str] = []
+    for c in _as_list(fn.get("callees", [])):
+        if isinstance(c, str) and c not in out:
+            out.append(c)
+    for op in _as_list(fn.get("pcode_ops", [])):
+        if isinstance(op, dict) and str(op.get("opcode", "")).upper() == "CALL":
+            tgt = op.get("target_name") or op.get("target_address")
+            if isinstance(tgt, str) and tgt and tgt not in out:
+                out.append(tgt)
+    return out
+
+
+def _sensitive_apis(fn: Any) -> List[str]:
+    return [c for c in _effective_callees(fn) if is_sensitive_api(c)]
+
+
+def _as_list(val: Any) -> List[Any]:
+    """Export fields that must be lists; a bare string is one malformed
+    value, never an iterable of characters (cycle 4)."""
+    return val if isinstance(val, list) else []
+
+def normalize_addr_key(val: Any) -> Optional[str]:
+    """Canonical key for an address spelled as int / 0x.. / decimal string,
+    so a callee recorded as ``0x002000`` resolves to entry ``0x2000``."""
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return hex(val)
+    if isinstance(val, str):
+        t = val.strip().lower()
+        try:
+            return hex(int(t, 16)) if t.startswith("0x") else hex(int(t))
+        except ValueError:
+            return None
+    return None
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
 
 class GhidraExportStore:
     """
@@ -143,11 +212,11 @@ class GhidraExportStore:
             if scope and getattr(scope, "workspace_dir", None):
                 cache_dir = os.path.join(scope.workspace_dir, "exports_cache")
             else:
-                user_home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
-                cache_dir = os.path.join(user_home, ".bintra", "workspace", "exports_cache")
+                from security.config import default_workspace_dir
+                cache_dir = os.path.join(default_workspace_dir(), "exports_cache")
         except Exception:
-            user_home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
-            cache_dir = os.path.join(user_home, ".bintra", "workspace", "exports_cache")
+            from security.config import default_workspace_dir
+            cache_dir = os.path.join(default_workspace_dir(), "exports_cache")
 
         try:
             os.makedirs(cache_dir, exist_ok=True)
@@ -369,19 +438,32 @@ class GhidraExportStore:
             xref_batch: List[Tuple[Any, ...]] = []
             opcode_batch: List[Tuple[str, str]] = []
 
+            _seen_entries = set()
+            _dup_entries = [0]
             def _process_function(fn: Dict[str, Any]):
+                if not isinstance(fn, dict):
+                    return
                 name = str(fn.get("name", "unknown"))
                 entry = str(fn.get("entry_point", fn.get("address", "0x0")))
-                size = int(fn.get("size", 0))
-                param_cnt = int(fn.get("parameter_count", 0))
+                if entry in _seen_entries:
+                    # INSERT OR REPLACE silently dropped the earlier function
+                    # while keeping both functions' edges (cycle 4): skip the
+                    # duplicate whole and record the count in metadata.
+                    _dup_entries[0] += 1
+                    return
+                _seen_entries.add(entry)
+                size = _safe_int(fn.get("size", 0))
+                param_cnt = _safe_int(fn.get("parameter_count", 0))
                 ret_type = str(fn.get("return_type", "void"))
-                pcode = fn.get("pcode_ops", [])
-                blocks = fn.get("basic_blocks", [])
+                pcode = _as_list(fn.get("pcode_ops", []))
+                blocks = _as_list(fn.get("basic_blocks", []))
 
                 # Check sensitive APIs & index opcodes
-                callees = list(fn.get("callees", []))
+                callees = [str(c) for c in _as_list(fn.get("callees", []))]
                 unique_opcs = set()
                 for op in pcode:
+                    if not isinstance(op, dict):
+                        continue
                     opc = str(op.get("opcode", "")).upper()
                     if opc:
                         unique_opcs.add(opc)
@@ -395,12 +477,14 @@ class GhidraExportStore:
                 for opc in unique_opcs:
                     opcode_batch.append((entry, opc))
 
-                has_sens = 1 if any(any(pat.lower() in str(c).lower() for pat in SENSITIVE_API_PATTERNS) for c in callees) else 0
+                has_sens = 1 if any(is_sensitive_api(c) for c in callees) else 0
 
                 for c in callees:
                     edge_batch.append((name, entry, str(c), "", 0, entry))
 
-                for xr in fn.get("xrefs", []):
+                for xr in _as_list(fn.get("xrefs", [])):
+                    if not isinstance(xr, dict):
+                        continue
                     xref_batch.append((
                         name,
                         str(xr.get("from", entry)),
@@ -435,6 +519,8 @@ class GhidraExportStore:
                         if not line:
                             continue
                         obj = json.loads(line)
+                        if not isinstance(obj, dict):
+                            continue
                         if "program_name" in obj or "image_base" in obj:
                             for k, v in obj.items():
                                 if k != "functions":
@@ -461,6 +547,9 @@ class GhidraExportStore:
 
             if func_batch or edge_batch or xref_batch or opcode_batch:
                 _insert_func_batch(func_batch, edge_batch, xref_batch, opcode_batch)
+            if _dup_entries[0]:
+                cur.execute("INSERT OR REPLACE INTO program_metadata VALUES (?, ?)",
+                            ("duplicate_entry_points_skipped", str(_dup_entries[0])))
 
             con.commit()
             cur.close()
@@ -647,8 +736,7 @@ class GhidraExportStore:
         if sensitive_only:
             filtered = []
             for fn in funcs:
-                callees = fn.get("callees", [])
-                if any(any(pat.lower() in str(c).lower() for pat in SENSITIVE_API_PATTERNS) for c in callees):
+                if _sensitive_apis(fn):
                     filtered.append(fn)
             return filtered[offset : offset + limit]
         return funcs[offset : offset + limit]
@@ -783,13 +871,13 @@ class GhidraExportStore:
             entry = str(fn.get("entry_point", fn.get("address", "0x0")))
             sig = str(fn.get("signature", ""))
             decomp_c = str(fn.get("decompiled_c", ""))
-            callees = fn.get("callees", [])
-            pcode = fn.get("pcode_ops", [])
-            blocks = fn.get("basic_blocks", [])
+            _callees = _as_list(fn.get("callees", []))
+            pcode = _as_list(fn.get("pcode_ops", []))
+            blocks = _as_list(fn.get("basic_blocks", []))
             reasons = []
 
             # 1. Sensitive API filter
-            has_sens = any(any(pat.lower() in str(c).lower() for pat in SENSITIVE_API_PATTERNS) for c in callees)
+            has_sens = bool(_sensitive_apis(fn))
             if sensitive_only and not has_sens:
                 return None
 
@@ -815,7 +903,7 @@ class GhidraExportStore:
             if clean_opcode:
                 op_found = False
                 for op in pcode:
-                    if str(op.get("opcode", "")).upper() == clean_opcode:
+                    if isinstance(op, dict) and str(op.get("opcode", "")).upper() == clean_opcode:
                         op_found = True
                         break
                 if not op_found:
@@ -825,7 +913,9 @@ class GhidraExportStore:
             # 4. XREF target filter
             if clean_xref:
                 xref_found = False
-                for xr in fn.get("xrefs", []):
+                for xr in _as_list(fn.get("xrefs", [])):
+                    if not isinstance(xr, dict):
+                        continue
                     to_s = str(xr.get("to", "")).lower()
                     sym_s = str(xr.get("symbol", "")).lower()
                     from_s = str(xr.get("from", "")).lower()
@@ -843,9 +933,9 @@ class GhidraExportStore:
                 "name": fn_name,
                 "demangled_name": demangled if demangled != fn_name else None,
                 "entry_point": entry,
-                "size": int(fn.get("size", 0)),
+                "size": _safe_int(fn.get("size", 0)),
                 "signature": sig or None,
-                "parameter_count": int(fn.get("parameter_count", 0)),
+                "parameter_count": _safe_int(fn.get("parameter_count", 0)),
                 "return_type": str(fn.get("return_type", "void")),
                 "has_sensitive_api": has_sens,
                 "pcode_ops_count": len(pcode),
@@ -863,9 +953,11 @@ class GhidraExportStore:
             if sensitive_only:
                 query_conds.append("f.has_sensitive_api = 1")
 
+            def _like(term):
+                return "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             if clean_query:
-                query_conds.append("(f.name LIKE ? OR f.entry_point LIKE ? OR f.data LIKE ?)")
-                like_p = f"%{clean_query}%"
+                query_conds.append("(f.name LIKE ? ESCAPE '\\' OR f.entry_point LIKE ? ESCAPE '\\' OR f.data LIKE ? ESCAPE '\\')")
+                like_p = _like(clean_query)
                 params.extend([like_p, like_p, like_p])
 
             if clean_opcode:
@@ -874,10 +966,10 @@ class GhidraExportStore:
 
             if clean_xref:
                 query_conds.append(
-                    "(f.name IN (SELECT function_name FROM xrefs WHERE to_addr LIKE ? OR symbol LIKE ? OR from_addr LIKE ?) "
-                    "OR f.entry_point IN (SELECT from_addr FROM xrefs WHERE to_addr LIKE ? OR symbol LIKE ?))"
+                    "(f.name IN (SELECT function_name FROM xrefs WHERE to_addr LIKE ? ESCAPE '\\' OR symbol LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\') "
+                    "OR f.entry_point IN (SELECT from_addr FROM xrefs WHERE to_addr LIKE ? ESCAPE '\\' OR symbol LIKE ? ESCAPE '\\'))"
                 )
-                like_x = f"%{clean_xref}%"
+                like_x = _like(clean_xref)
                 params.extend([like_x, like_x, like_x, like_x, like_x])
 
             where_clause = " WHERE " + " AND ".join(query_conds) if query_conds else ""
@@ -931,44 +1023,57 @@ class GhidraExportStore:
 
         fn_name = str(fn.get("name", "unknown"))
         entry = str(fn.get("entry_point", fn.get("address", "0x0")))
-        pcode = fn.get("pcode_ops", [])
-        blocks = fn.get("basic_blocks", [])
-        callees = fn.get("callees", [])
-        xrefs = fn.get("xrefs", [])
+        pcode = _as_list(fn.get("pcode_ops", []))
+        blocks = _as_list(fn.get("basic_blocks", []))
+        callees = _as_list(fn.get("callees", []))
+        xrefs = _as_list(fn.get("xrefs", []))
         c_code = fn.get("decompiled_c", "")
         locals_list = fn.get("local_variables", [])
 
         # 1. P-Code category distribution
         cat_counts = {cat: 0 for cat in PCODE_CATEGORIES}
         opcode_counts: Dict[str, int] = {}
+        unknown_opcode_count = 0
         for op in pcode:
+            if not isinstance(op, dict):
+                unknown_opcode_count += 1
+                continue
             opc = str(op.get("opcode", "")).upper()
             opcode_counts[opc] = opcode_counts.get(opc, 0) + 1
-            cat = OPCODE_MAP.get(opc, "SUBPIECE_CAST")
+            cat = OPCODE_MAP.get(opc)
+            if cat is None:
+                # Unknown opcodes were silently counted as SUBPIECE_CAST.
+                unknown_opcode_count += 1
+                continue
             cat_counts[cat] = cat_counts.get(cat, 0) + 1
 
         # 2. Control flow metrics
         num_blocks = len(blocks)
-        total_out = sum(b.get("out_degree", len(b.get("successors", []))) for b in blocks)
-        cyclomatic = max(1, total_out - num_blocks + 2) if num_blocks > 0 else 1
+        total_out = sum(
+            _safe_int(b.get("out_degree", len(_as_list(b.get("successors", [])))))
+            for b in blocks if isinstance(b, dict)
+        )
+        # No CFG data -> complexity unknown, not a fabricated 1.
+        cyclomatic = max(1, total_out - num_blocks + 2) if num_blocks > 0 else None
 
         # 3. Callers discovery
         callers = []
         if self.is_sqlite:
             con = self._get_connection()
             cur = con.cursor()
-            cur.execute("SELECT DISTINCT caller_name FROM call_edges WHERE callee_name = ? LIMIT 50", (fn_name,))
+            cur.execute("SELECT DISTINCT caller_name FROM call_edges WHERE callee_name IN (?, ?) LIMIT 50", (fn_name, entry))
             callers = [r["caller_name"] for r in cur.fetchall()]
         else:
             funcs = self._in_memory.get("functions", []) if self._in_memory else []
             for other_fn in funcs:
-                if fn_name in other_fn.get("callees", []):
+                _callees = _effective_callees(other_fn)
+                if fn_name in _callees or normalize_addr_key(entry) in {normalize_addr_key(c) for c in _callees}:
                     callers.append(str(other_fn.get("name", other_fn.get("entry_point"))))
                 if len(callers) >= 50:
                     break
 
         # 4. Sensitive API reachability
-        sensitive_apis = [c for c in callees if any(pat.lower() in str(c).lower() for pat in SENSITIVE_API_PATTERNS)]
+        sensitive_apis = _sensitive_apis(fn)
 
         demangled = GhidraDeepAnalyzer.demangle_msvc_symbol(fn_name)
 
@@ -977,10 +1082,10 @@ class GhidraExportStore:
             "name": fn_name,
             "demangled_name": demangled if demangled != fn_name else None,
             "entry_point": entry,
-            "size_bytes": int(fn.get("size", 0)),
+            "size_bytes": _safe_int(fn.get("size", 0)),
             "signature": fn.get("signature"),
             "return_type": fn.get("return_type", "void"),
-            "parameter_count": int(fn.get("parameter_count", 0)),
+            "parameter_count": _safe_int(fn.get("parameter_count", 0)),
             "parameters": fn.get("parameters", []),
             "local_variables_count": len(locals_list) if isinstance(locals_list, list) else 0,
             "local_variables": locals_list[:30] if isinstance(locals_list, list) else [],
@@ -988,6 +1093,9 @@ class GhidraExportStore:
             "basic_blocks_count": num_blocks,
             "pcode_ops_total": len(pcode),
             "pcode_category_distribution": cat_counts,
+            "unknown_opcode_count": unknown_opcode_count,
+            "callees_truncated": len(callees) > 50,
+            "callers_truncated": len(callers) >= 50,
             "top_opcodes": sorted(opcode_counts.items(), key=lambda x: x[1], reverse=True)[:10],
             "callees": callees[:50],
             "callers": callers[:50],
@@ -995,7 +1103,7 @@ class GhidraExportStore:
             "xrefs_count": len(xrefs),
             "xrefs_sample": xrefs[:20],
             "has_decompiled_c": bool(c_code),
-            "decompiled_c_preview": c_code[:4000] if c_code else None,
+            "decompiled_c_preview": c_code[:4000] if isinstance(c_code, str) and c_code else None,
             "epistemic_classification": "GHIDRA_DEEP_FUNCTION_INSPECTION",
         }
 
@@ -1005,9 +1113,10 @@ class GhidraExportStore:
         if self.is_sqlite:
             con = self._get_connection()
             cur = con.cursor()
+            _esc = "%" + clean_target.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             cur.execute(
-                "SELECT function_name, from_addr, to_addr, xref_type, symbol FROM xrefs WHERE to_addr LIKE ? OR symbol LIKE ? OR from_addr LIKE ? LIMIT ?",
-                (f"%{clean_target}%", f"%{clean_target}%", f"%{clean_target}%", limit)
+                "SELECT function_name, from_addr, to_addr, xref_type, symbol FROM xrefs WHERE to_addr LIKE ? ESCAPE '\\' OR symbol LIKE ? ESCAPE '\\' OR from_addr LIKE ? ESCAPE '\\' LIMIT ?",
+                (_esc, _esc, _esc, limit)
             )
             return [
                 {
@@ -1024,7 +1133,9 @@ class GhidraExportStore:
         funcs = self._in_memory.get("functions", []) if self._in_memory else []
         for fn in funcs:
             fn_name = fn.get("name", "unknown")
-            for xr in fn.get("xrefs", []):
+            for xr in _as_list(fn.get("xrefs", [])) if isinstance(fn, dict) else []:
+                if not isinstance(xr, dict):
+                    continue
                 t = str(xr.get("to", "")).lower()
                 s = str(xr.get("symbol", "")).lower()
                 f = str(xr.get("from", "")).lower()
@@ -1053,17 +1164,25 @@ class GhidraExportStore:
         cat_counts = {cat: 0 for cat in PCODE_CATEGORIES}
         sensitive_funcs = 0
 
+        unknown_opcode_count = 0
         for fn in self.iter_functions():
+            if not isinstance(fn, dict):
+                continue
             total_funcs += 1
-            pcode = fn.get("pcode_ops", [])
+            pcode = _as_list(fn.get("pcode_ops", []))
             total_pcode_ops += len(pcode)
-            total_blocks += len(fn.get("basic_blocks", []))
-            callees = fn.get("callees", [])
-            if any(any(pat.lower() in str(c).lower() for pat in SENSITIVE_API_PATTERNS) for c in callees):
+            total_blocks += len(_as_list(fn.get("basic_blocks", [])))
+            if _sensitive_apis(fn):
                 sensitive_funcs += 1
             for op in pcode:
+                if not isinstance(op, dict):
+                    unknown_opcode_count += 1
+                    continue
                 opc = str(op.get("opcode", "")).upper()
-                cat = OPCODE_MAP.get(opc, "SUBPIECE_CAST")
+                cat = OPCODE_MAP.get(opc)
+                if cat is None:
+                    unknown_opcode_count += 1
+                    continue
                 cat_counts[cat] = cat_counts.get(cat, 0) + 1
 
         arith_ops = cat_counts.get("ALU_ARITH", 0) + cat_counts.get("ALU_LOGIC", 0) + cat_counts.get("BIT_SHIFT", 0)
@@ -1073,7 +1192,9 @@ class GhidraExportStore:
         arith_to_ctrl = round(arith_ops / max(1, control_ops), 3)
         mem_to_total = round(mem_ops / max(1, total_pcode_ops), 3)
 
-        if arith_to_ctrl > 2.0:
+        if total_funcs == 0 or total_pcode_ops == 0:
+            profile = "INSUFFICIENT_EVIDENCE"
+        elif arith_to_ctrl > 2.0:
             profile = "ALGORITHMIC_COMPUTE_INTENSIVE"
         elif control_ops > arith_ops:
             profile = "LOGIC_AND_STATE_MACHINE_HEAVY"
@@ -1083,15 +1204,16 @@ class GhidraExportStore:
             profile = "BALANCED_SYSTEM_CODE"
 
         return {
-            "status": "ok",
+            "status": "ok" if total_funcs else "empty_export",
             "total_functions": total_funcs,
+            "unknown_opcode_count": unknown_opcode_count,
             "total_pcode_ops": total_pcode_ops,
             "total_basic_blocks": total_blocks,
             "sensitive_api_functions_count": sensitive_funcs,
             "arithmetic_to_control_ratio": arith_to_ctrl,
             "memory_io_ratio": mem_to_total,
             "architectural_classification": profile,
-            "confidence_score": 0.85,
+            "confidence_score": 0.85 if total_pcode_ops else 0.0,
             "threshold_criteria": {
                 "algorithmic_compute": "arith_to_ctrl > 2.0",
                 "logic_state_machine": "control_ops > arith_ops",
@@ -1120,69 +1242,70 @@ class GhidraExportStore:
 
         con = self._get_connection()
         cur = con.cursor()
+        max_depth = max(0, _safe_int(max_depth, 4))
 
-        # 1. Total functions count
         cur.execute("SELECT COUNT(*) FROM functions")
         total_funcs = int(cur.fetchone()[0])
-
-        # 2. Call edges and maps
-        cur.execute("SELECT caller_name, callee_name, is_indirect, call_site_addr FROM call_edges WHERE callee_name != ''")
-        edge_rows = cur.fetchall()
-
-        callers_of: Dict[str, List[str]] = {}
+        cur.execute("SELECT name, entry_point FROM functions")
+        name_by_addr: Dict[str, str] = {}
+        addr_by_name: Dict[str, str] = {}
         callees_of: Dict[str, List[str]] = {}
+        for r in cur.fetchall():
+            nm, ep = str(r["name"]), str(r["entry_point"])
+            addr_by_name.setdefault(nm, ep)
+            callees_of.setdefault(nm, [])
+            key = normalize_addr_key(ep)
+            if key:
+                name_by_addr[key] = nm
+
+        def _resolve(callee: str) -> str:
+            key = normalize_addr_key(callee)
+            return name_by_addr.get(key, callee) if key else callee
+
+        cur.execute("SELECT caller_name, callee_name, is_indirect, call_site_addr FROM call_edges WHERE callee_name != ''")
+        callers_of: Dict[str, List[str]] = {}
         indirect_calls: List[Dict[str, Any]] = []
-
-        for r in edge_rows:
+        for r in cur.fetchall():
             c_name = r["caller_name"]
-            e_name = r["callee_name"]
-            is_ind = r["is_indirect"]
-            if is_ind:
-                indirect_calls.append({
-                    "function": c_name,
-                    "address": r["call_site_addr"],
-                    "inputs": [],
-                })
-            else:
-                callees_of.setdefault(c_name, [])
-                if e_name not in callees_of[c_name]:
-                    callees_of[c_name].append(e_name)
+            if r["is_indirect"]:
+                indirect_calls.append({"function": c_name, "address": r["call_site_addr"], "inputs": []})
+                continue
+            e_name = _resolve(str(r["callee_name"]))
+            callees_of.setdefault(c_name, [])
+            if e_name not in callees_of[c_name]:
+                callees_of[c_name].append(e_name)
+            callers_of.setdefault(e_name, [])
+            if c_name not in callers_of[e_name]:
+                callers_of[e_name].append(c_name)
 
-                callers_of.setdefault(e_name, [])
-                if c_name not in callers_of[e_name]:
-                    callers_of[e_name].append(c_name)
-
-        # 3. XREFs
-        cur.execute("SELECT function_name, from_addr, to_addr, xref_type, symbol FROM xrefs LIMIT 500")
-        xref_rows = cur.fetchall()
+        # True total, not the size of a LIMITed sample (was capped at 500).
+        cur.execute("SELECT COUNT(*) FROM xrefs")
+        xrefs_total = int(cur.fetchone()[0])
+        cur.execute("SELECT function_name, from_addr, to_addr, xref_type, symbol FROM xrefs LIMIT 100")
         xref_records = [
-            {
-                "function": r["function_name"],
-                "from": r["from_addr"],
-                "to": r["to_addr"],
-                "type": r["xref_type"],
-                "symbol": r["symbol"],
-            }
-            for r in xref_rows
+            {"function": r["function_name"], "from": r["from_addr"], "to": r["to_addr"],
+             "type": r["xref_type"], "symbol": r["symbol"]}
+            for r in cur.fetchall()
         ]
 
-        # 4. Sensitive API reachability
         api_reachability: List[Dict[str, Any]] = []
         for c_name, dests in callees_of.items():
             for d in dests:
-                if any(pat.lower() in d.lower() for pat in SENSITIVE_API_PATTERNS):
+                if is_sensitive_api(d):
                     api_reachability.append({
                         "api": d,
                         "direct_caller": c_name,
-                        "caller_address": "",
+                        "caller_address": addr_by_name.get(c_name, ""),
                         "upstream_callers": callers_of.get(c_name, [])[:10],
+                        "upstream_callers_truncated": len(callers_of.get(c_name, [])) > 10,
                     })
 
-        # 5. BFS subgraph around target_function
         subgraph = None
         if target_function:
-            visited = {target_function}
-            q = deque([(target_function, 0)])
+            root = _resolve(str(target_function))
+            found = root in callees_of
+            visited = {root} if found else set()
+            q = deque([(root, 0)]) if found else deque()
             edges: List[Dict[str, Any]] = []
             while q:
                 curr, d = q.popleft()
@@ -1194,7 +1317,9 @@ class GhidraExportStore:
                         visited.add(nxt)
                         q.append((nxt, d + 1))
             subgraph = {
-                "root": target_function,
+                "root": root,
+                "requested_root": target_function,
+                "target_found": found,
                 "max_depth": max_depth,
                 "reachable_nodes": sorted(visited),
                 "edges": edges,
@@ -1206,11 +1331,17 @@ class GhidraExportStore:
             "call_edges_count": sum(len(v) for v in callees_of.values()),
             "indirect_calls_count": len(indirect_calls),
             "indirect_calls_sample": indirect_calls[:50],
-            "xrefs_count": len(xref_records),
-            "xrefs_sample": xref_records[:100],
+            "indirect_calls_truncated": len(indirect_calls) > 50,
+            "xrefs_count": xrefs_total,
+            "xrefs_sample": xref_records,
+            "xrefs_truncated": xrefs_total > len(xref_records),
             "sensitive_api_reachability": api_reachability[:50],
+            "sensitive_api_reachability_count": len(api_reachability),
+            "sensitive_api_reachability_truncated": len(api_reachability) > 50,
             "callees_map": {k: v for k, v in list(callees_of.items())[:100]},
+            "callees_map_truncated": len(callees_of) > 100,
             "callers_map": {k: v for k, v in list(callers_of.items())[:100]},
+            "callers_map_truncated": len(callers_of) > 100,
             "target_subgraph": subgraph,
             "epistemic_classification": "GHIDRA_STATIC_TOPOLOGY_PARSE",
         }

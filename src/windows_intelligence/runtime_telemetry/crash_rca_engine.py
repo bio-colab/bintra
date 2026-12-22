@@ -17,11 +17,43 @@ from security.capability_registry import Capability
 from .minidump_parser import MiniDumpParser
 from .virtual_memory_inspector import VirtualMemoryInspector
 
-try:
-    from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
-    HAS_CAPSTONE = True
-except ImportError:
-    HAS_CAPSTONE = False
+# Capstone is loaded lazily on first actual disassembly, not at import:
+# this module is pulled in by the runtime_telemetry package __init__, so an
+# eager import taxed every host-audit CLI path (etw-audit, dmp-inspect, ...)
+# with capstone's import cost even when no crash disassembly ever ran.
+# Measured 2026-12-19 (median of 5 fresh processes): runtime_telemetry
+# package import 88.3ms inner / 147.0ms wall with capstone loaded.
+_CAPSTONE_CACHE: Any = None  # None = not probed yet; False = unavailable
+
+
+def _load_capstone():
+    """Import capstone once, on demand. Returns (Cs, CS_ARCH_X86,
+    CS_MODE_64, CS_MODE_32) or None when capstone is not installed."""
+    global _CAPSTONE_CACHE
+    if _CAPSTONE_CACHE is None:
+        try:
+            from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
+            _CAPSTONE_CACHE = (Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32)
+        except ImportError:
+            _CAPSTONE_CACHE = False
+    return _CAPSTONE_CACHE or None
+
+
+def __getattr__(name: str) -> Any:
+    # PEP 562 lazy compatibility surface: HAS_CAPSTONE / Cs / CS_* used to
+    # be module globals set by the eager import. Accessing them now probes
+    # (and therefore loads) capstone; merely importing this module does not.
+    if name == "HAS_CAPSTONE":
+        return _load_capstone() is not None
+    if name in ("Cs", "CS_ARCH_X86", "CS_MODE_64", "CS_MODE_32"):
+        loaded = _load_capstone()
+        if loaded is None:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r} "
+                "(capstone is not installed)"
+            )
+        return loaded[("Cs", "CS_ARCH_X86", "CS_MODE_64", "CS_MODE_32").index(name)]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class CrashRootCauseAnalyzer:
@@ -73,6 +105,20 @@ class CrashRootCauseAnalyzer:
             }
 
         exc_info = parsed_dump.get("exception_info") or {}
+        if not exc_info or exc_info.get("exception_code") in (None, "", "0x0", "0x00000000", 0):
+            # Cycle-4 ground truth: a stream-less/truncated dump (and an
+            # empty dict claiming status=success) produced a "successful"
+            # RCA with exception 0x00000000. No exception record means no
+            # root cause can be attributed.
+            return {
+                "status": "incomplete",
+                "message": "MiniDump has no exception record; root cause cannot be attributed.",
+                "root_cause_classification": "UNKNOWN_NO_EXCEPTION_RECORD",
+                "confidence": "NONE",
+                "culprit_register": None,
+                "culprit_register_value": None,
+                "dump_result": parsed_dump,
+            }
         exc_code_raw = exc_info.get("exception_code", "0x0")
         try:
             exc_code = int(exc_code_raw, 16) if isinstance(exc_code_raw, str) else int(exc_code_raw)
@@ -126,29 +172,42 @@ class CrashRootCauseAnalyzer:
         )
 
         # 4. Operand and Register Blame Analysis
-        control_transfer = cls._classify_control_transfer_fault(
-            access_type=access_type,
-            target_vaddr=target_vaddr,
-            fault_va=fault_va_int,
-            registers=registers,
-            parsed_dump=parsed_dump,
-        )
-        if control_transfer is not None:
-            blame_analysis = control_transfer
-        else:
-            blame_analysis = cls._attribute_culprit_register(
-                disasm_report=disasm_report,
-                registers=registers,
-                target_vaddr=target_vaddr,
-                access_type=access_type,
-                spatial_verdict=spatial_verdict
-            )
-
-        # 4b. Non access-violation exceptions carry their root cause in the code itself.
-        if blame_analysis.get("root_cause") == "UNKNOWN_TARGET_ADDRESS":
+        # Access-violation blame (null/poison/wild pointer) is only valid
+        # for an actual AV. Cycle-4 ground truth: exception 0xDEADBEEF with
+        # a poison target address was classified USE_AFTER_FREE at
+        # HIGH_HEURISTIC. Known non-AV codes carry their cause in the code;
+        # unknown non-AV codes are declared unknown.
+        if exc_code != 0xC0000005:
             non_av = cls._classify_non_av_exception(exc_code, exc_info.get("parameters") or [])
-            if non_av is not None:
-                blame_analysis = non_av
+            blame_analysis = non_av if non_av is not None else {
+                "root_cause": "UNKNOWN_EXCEPTION_CODE",
+                "confidence": "LOW_NON_MEMORY_OR_INCOMPLETE",
+                "culprit_register": None,
+                "culprit_value": None,
+                "details": (
+                    f"Exception code 0x{exc_code:08X} is not an access violation and is "
+                    "not in the known non-AV table; no root cause is attributed from "
+                    "the target address alone."
+                ),
+            }
+        else:
+            control_transfer = cls._classify_control_transfer_fault(
+                access_type=access_type,
+                target_vaddr=target_vaddr,
+                fault_va=fault_va_int,
+                registers=registers,
+                parsed_dump=parsed_dump,
+            )
+            if control_transfer is not None:
+                blame_analysis = control_transfer
+            else:
+                blame_analysis = cls._attribute_culprit_register(
+                    disasm_report=disasm_report,
+                    registers=registers,
+                    target_vaddr=target_vaddr,
+                    access_type=access_type,
+                    spatial_verdict=spatial_verdict
+                )
 
         # 5. Build RCA Dossier
         root_cause = blame_analysis["root_cause"]
@@ -424,7 +483,7 @@ class CrashRootCauseAnalyzer:
         if exp_pdb and exp_pdb.get("signature") == "RSDS" and exp_pdb.get("guid"):
             if pe_info is None:
                 try:
-                    from binary_neural_engine import BinaryFormatInspector
+                    from binary_inspector import BinaryFormatInspector
                     pe_info = BinaryFormatInspector.inspect(path)
                 except Exception:
                     pe_info = None
@@ -503,10 +562,16 @@ class CrashRootCauseAnalyzer:
           2. ON_DISK_IMAGE of the *faulting module* (never another module), identity-checked
              against the dump's module record; a proven version MISMATCH is refused.
         """
-        if not HAS_CAPSTONE:
-            return {"available": False, "reason": "Capstone disassembler is not installed."}
         if fault_rva == 0:
+            # Checked before loading capstone: with no module image there
+            # is nothing to disassemble, so the lazy import stays unloaded.
             return {"available": False, "reason": "Fault address is not inside any loaded module (unmapped/unloaded code or a jump to an invalid address); there is no module image to disassemble."}
+        # An explicitly monkeypatched HAS_CAPSTONE=False (the old eager
+        # global) still forces the unavailable path without importing.
+        capstone = None if globals().get("HAS_CAPSTONE") is False else _load_capstone()
+        if capstone is None:
+            return {"available": False, "reason": "Capstone disassembler is not installed."}
+        Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32 = capstone
 
         mode = CS_MODE_64 if arch == "x64" else CS_MODE_32
         md = Cs(CS_ARCH_X86, mode)
@@ -556,7 +621,7 @@ class CrashRootCauseAnalyzer:
                 last_reason = f"{identity_detail} ('{resolved_bin}'). Disassembling it would describe different code than what crashed."
                 continue
             try:
-                from binary_neural_engine import BinaryFormatInspector
+                from binary_inspector import BinaryFormatInspector
                 pe_info = BinaryFormatInspector.inspect(resolved_bin)
                 file_offset = BinaryFormatInspector.rva_to_offset(pe_info, fault_rva)
                 if file_offset is None:

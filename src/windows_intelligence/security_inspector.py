@@ -34,6 +34,8 @@ class WindowsSecurityInspector:
     @classmethod
     def is_elevated(cls) -> bool:
         """Determines if the current process is running with administrative elevation."""
+        if sys.platform.startswith("linux"):
+            return hasattr(os, "geteuid") and os.geteuid() == 0
         if os.name != "nt":
             return False
         try:
@@ -44,6 +46,30 @@ class WindowsSecurityInspector:
     @classmethod
     def get_token_integrity_level(cls) -> Dict[str, Any]:
         """Queries the security token of the current process for its Integrity Level."""
+        if sys.platform.startswith("linux"):
+            uid = os.getuid() if hasattr(os, "getuid") else None
+            euid = os.geteuid() if hasattr(os, "geteuid") else None
+            caps = {}
+            try:
+                with open("/proc/self/status", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith(("CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:")):
+                            k, _, v = line.partition(":")
+                            caps[k.strip()] = v.strip()
+            except OSError:
+                pass
+            return {
+                "integrity_level": "Linux root (uid 0)" if euid == 0 else f"Linux user (uid {euid})",
+                "is_windows": False,
+                "is_elevated": euid == 0,
+                "uid": uid,
+                "euid": euid,
+                "gid": os.getgid() if hasattr(os, "getgid") else None,
+                "groups": os.getgroups() if hasattr(os, "getgroups") else [],
+                "capabilities": caps,
+                "audit_method": "LINUX_PROC_SELF_STATUS",
+                "note": "POSIX uid/capabilities, not a Windows token integrity level.",
+            }
         if os.name != "nt":
             return {"integrity_level": "N/A", "is_windows": False}
 
@@ -131,6 +157,26 @@ class WindowsSecurityInspector:
                 "notice": "Target directory does not exist on disk."
             }
 
+        if sys.platform.startswith("linux"):
+            mode = None
+            try:
+                mode = oct(os.stat(target_dir).st_mode & 0o7777)
+            except OSError:
+                pass
+            return {
+                "directory": target_dir,
+                "exists": True,
+                "is_writable": os.access(target_dir, os.W_OK),
+                "is_readable": os.access(target_dir, os.R_OK),
+                "is_executable": os.access(target_dir, os.X_OK),
+                "mode": mode,
+                "is_read_only_audit": True,
+                "evaluation_type": "POSIX_ACCESS_CHECK",
+                "methodology": "os.access against the process credentials; no probe file created",
+                "audit_method": "LINUX_POSIX_ACCESS",
+                "is_program_files_path": False,
+                "is_elevated_admin": cls.is_elevated(),
+            }
         norm_dir = os.path.abspath(target_dir).lower()
         is_program_files = (
             r"program files" in norm_dir or
@@ -158,6 +204,17 @@ class WindowsSecurityInspector:
     @classmethod
     def audit(cls, binary_path: Optional[str] = None) -> Dict[str, Any]:
         """Runs security and privilege audit for application context."""
+        if sys.platform.startswith("linux"):
+            app_dir = os.path.dirname(os.path.abspath(binary_path)) if binary_path else None
+            return {
+                "status": "success",
+                "platform": sys.platform,
+                "audit_method": "LINUX_PROC_SELF_STATUS",
+                "is_elevated_admin": cls.is_elevated(),
+                "token_integrity": cls.get_token_integrity_level(),
+                "directory_write_permissions": (
+                    cls.test_directory_write_access(app_dir) if app_dir else None),
+            }
         if sys.platform != "win32":
             return {
                 "status": "not_applicable",

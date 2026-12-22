@@ -45,10 +45,12 @@ class TestEtwCaptureEngine(unittest.TestCase):
 
     def test_session_lifecycle_and_ring_buffer(self):
         """Verifies session startup, event ingestion, PID filtering, and teardown."""
-        session = EtwLiveCaptureSession(session_name="TestDiagnosticTrace", target_pid=4242, max_buffer_events=10)
+        # allow_simulated: explicit opt-in so the manual-event ring buffer
+        # can be exercised on non-Windows hosts; default is unsupported.
+        session = EtwLiveCaptureSession(session_name="TestDiagnosticTrace", target_pid=4242, max_buffer_events=10, allow_simulated=True)
         start_res = session.start_session()
         self.assertTrue(session.is_running)
-        self.assertIn(start_res["status"], ["success", "non_elevated"])
+        self.assertIn(start_res["status"], ["success", "non_elevated", "simulated"])
 
         t0 = time.time()
         # Ingest events: matching PID and non-matching PID
@@ -72,7 +74,7 @@ class TestEtwCaptureEngine(unittest.TestCase):
 
     def test_context_manager_clean_teardown(self):
         """Verifies that EtwLiveCaptureSession context manager closes handles automatically."""
-        with EtwLiveCaptureSession(session_name="CtxTestTrace") as s:
+        with EtwLiveCaptureSession(session_name="CtxTestTrace", allow_simulated=True) as s:
             self.assertTrue(s.is_running)
         self.assertFalse(s.is_running)
 
@@ -141,7 +143,17 @@ class TestEtwCaptureEngine(unittest.TestCase):
         from windows_intelligence.runtime_telemetry.etw_controller import EtwController
         res = EtwController.enumerate_registered_providers(limit=10)
         self.assertIn(res["status"], ["success", "not_applicable"])
-        if res["status"] == "success":
+        if sys.platform.startswith("linux"):
+            # Tracefs categories, explicitly not ETW providers; counts must
+            # match what was actually readable, never inflated.
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["audit_method"], "LINUX_TELEMETRY_AUDIT")
+            self.assertIn("not ETW providers", res["note"])
+            self.assertEqual(res["matched_count"], len(res["providers"]))
+            if not res["tracefs_events_readable"]:
+                self.assertEqual(res["total_system_providers"], 0)
+                self.assertEqual(res["providers"], [])
+        elif res["status"] == "success":
             self.assertGreater(res["total_system_providers"], 100)
             self.assertGreaterEqual(len(res["providers"]), 1)
 
@@ -150,7 +162,15 @@ class TestEtwCaptureEngine(unittest.TestCase):
         from windows_intelligence.runtime_telemetry.etw_controller import EtwController
         res = EtwController.audit_active_kernel_providers(limit=10)
         self.assertIn(res["status"], ["success", "not_applicable"])
-        if res["status"] == "success":
+        if sys.platform.startswith("linux"):
+            # ftrace state, explicitly not ETW kernel providers; no GUIDs
+            # are fabricated on Linux.
+            self.assertEqual(res["status"], "success")
+            self.assertEqual(res["audit_method"], "LINUX_TELEMETRY_AUDIT")
+            self.assertIn("not ETW kernel providers", res["note"])
+            self.assertEqual(res["active_kernel_providers_count"], 0)
+            self.assertEqual(res["sample_guids"], [])
+        elif res["status"] == "success":
             self.assertGreater(res["active_kernel_providers_count"], 100)
             self.assertGreaterEqual(len(res["sample_guids"]), 1)
 
@@ -158,7 +178,13 @@ class TestEtwCaptureEngine(unittest.TestCase):
         """Verifies querying instance PIDs and enable counts for a specific provider."""
         from windows_intelligence.runtime_telemetry.etw_controller import EtwController
         res = EtwController.query_provider_instances("{E13C0D23-CCBC-4E12-931B-D9CC2EEE27E4}")
-        self.assertIn(res["status"], ["active", "dormant", "not_applicable"])
+        if sys.platform.startswith("linux"):
+            # No Linux equivalent: honest unsupported, with the reason named.
+            self.assertEqual(res["status"], "unsupported")
+            self.assertEqual(res["audit_method"], "LINUX_TELEMETRY_AUDIT")
+            self.assertIn("no Linux equivalent", res["reason"])
+        else:
+            self.assertIn(res["status"], ["active", "dormant", "not_applicable"])
 
     def test_timeline_correlator_extended_causality(self):
         """Verifies detection of RestartManager file lock contention and GPU TDR resets."""

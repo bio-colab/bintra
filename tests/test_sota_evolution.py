@@ -57,7 +57,7 @@ class TestSotaMcpCapabilities(unittest.TestCase):
     def test_all_51_tools_have_authoritative_mcp_annotations(self):
         res = self.srv.handle_tools_list({})
         tools = res["tools"]
-        self.assertEqual(len(tools), 51)
+        self.assertEqual(len(tools), 52)
         by_name = {t["name"]: t for t in tools}
         self.assertIn("bintra_triage_binary", by_name)
 

@@ -6,6 +6,7 @@ to determine matching fidelity, Driver Rank, and whether a generic fallback driv
 """
 
 import os
+import sys
 from typing import Dict, Any, List, Optional
 from ..system_introspection.device_inspector import NativeDeviceInspector
 from .device_identity import DeviceIdentity
@@ -41,6 +42,8 @@ class DriverMatcher:
         evaluating driver rank, and detecting missing driver packages.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._audit_linux(device_query, class_filter, problems_only, max_devices)
             return {
                 "status": "not_applicable",
                 "reason": "Device and driver matching requires Windows NT platform with SetupAPI/CfgMgr32.",
@@ -195,4 +198,96 @@ class DriverMatcher:
             "driver_rank": best_rank,
             "rank_description": cls.RANK_DESCRIPTIONS.get(best_rank),
             "matched_inf": best_match,
+        }
+
+    @classmethod
+    def _audit_linux(cls, device_query=None, class_filter=None,
+                     problems_only=False, max_devices=512) -> Dict[str, Any]:
+        """Linux driver binding audit from sysfs driver symlinks.
+
+        A bound driver is the kernel's own modalias match, reported as
+        such. It is not a Windows Driver Rank and is never labeled one.
+        """
+        from .device_manager import DeviceManagerInspector
+        raw = DeviceManagerInspector._linux_devices()
+
+        # Registered drivers per bus, for candidate counts.
+        bus_drivers: Dict[str, List[str]] = {}
+        try:
+            for bus in os.listdir("/sys/bus"):
+                drv_dir = os.path.join("/sys/bus", bus, "drivers")
+                try:
+                    bus_drivers[bus] = sorted(os.listdir(drv_dir))
+                except OSError:
+                    bus_drivers[bus] = []
+        except OSError:
+            pass
+        total_drivers = sum(len(v) for v in bus_drivers.values())
+
+        results = []
+        for dev in raw:
+            if class_filter and dev["class"].lower() != class_filter.lower():
+                continue
+            if problems_only and not dev["has_problem"]:
+                continue
+            if device_query:
+                q = device_query.lower()
+                hay = " ".join(str(dev.get(k) or "") for k in
+                               ("name", "device_instance_id", "hardware_id", "driver")).lower()
+                if q not in hay:
+                    continue
+            driver = dev.get("driver")
+            bound = driver is not None
+            candidates = bus_drivers.get(dev.get("bus_enumerator") or "", [])
+            results.append({
+                "identity": {
+                    "device_name": dev["name"],
+                    "device_instance_id": dev["device_instance_id"],
+                    "device_class": dev["class"],
+                    "hardware_ids": dev["hardware_ids"],
+                    "compatible_ids": [],
+                    "bound_service": driver,
+                    "driver_key": None,
+                    "has_problem": False,
+                    "problem_code": 0,
+                    "problem_name": dev["problem_name"],
+                },
+                "driver_binding": {
+                    "active_service": driver,
+                    "driver_key": None,
+                    "match_status": "MATCHED_LINUX_DRIVER" if bound else "NO_DRIVER_BOUND",
+                    "estimated_driver_rank": -1,
+                    "rank_description": "Linux sysfs driver symlink binding; "
+                                        "Windows Driver Rank does not apply",
+                    "rank_basis": "LINUX_SYSFS_DRIVER_SYMLINK_NOT_WINDOWS_RANK",
+                    "candidates_matching_rule": "REGISTERED_DRIVERS_ON_SAME_BUS",
+                    "is_generic_fallback": False,
+                    "provider_type": "KERNEL_DRIVER" if bound else "NONE",
+                    "has_problem": False,
+                    "problem_code": 0,
+                    "problem_name": dev["problem_name"],
+                    "is_cryptographically_verified_whql": False,
+                    "whql_verification_note": "WHQL does not apply on Linux.",
+                },
+                "hardware_ids_match_evaluation": {
+                    "hardware_ids_count": len(dev["hardware_ids"]),
+                    "compatible_ids_count": 0,
+                    "match_tier": "KERNEL_MODALIAS_MATCH" if bound else "UNBOUND",
+                },
+                "candidate_packages_count": len(candidates),
+                "candidate_packages_sample": candidates[:3],
+            })
+            if len(results) >= max_devices:
+                break
+
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_DRIVER_BINDING",
+            "devices_audited": len(results),
+            "total_evaluated": len(results),
+            "problem_devices_count": 0,
+            "driver_packages_cataloged": total_drivers,
+            "device_reports": results,
+            "results": results,
         }

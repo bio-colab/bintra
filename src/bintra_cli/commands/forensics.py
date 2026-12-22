@@ -13,7 +13,8 @@ def cmd_evidence_graph(cmd: str) -> None:
     """bintra evidence-graph"""
     parser = argparse.ArgumentParser(description="Synthesize cross-layer evidence causality dossier and Mermaid graph")
     parser.add_argument("command")
-    parser.add_argument("--target", "--file", dest="target", required=True, help="Target PE/DLL or dump path")
+    parser.add_argument("--file", "--target", "--binary", "--input", dest="target", required=True,
+                        help="Target PE/DLL or dump path (canonical: --file)")
     parser.add_argument("--format", choices=["json", "mermaid"], default="json", help="Output format")
     args = parser.parse_args()
 
@@ -65,6 +66,12 @@ def cmd_sig_verify(cmd: str) -> None:
             f"- **WHQL Certified:** `{report.get('is_whql_certified')}`",
             f"- **Kernel Driver:** `{report.get('is_driver')}`"
         ]
+        if report.get("format"):
+            lines.append(f"- **Format:** `{report.get('format')}`")
+        if report.get("interpreter"):
+            lines.append(f"- **Interpreter:** `{report.get('interpreter')}` (declared by {report.get('interpreter_source')})")
+        if report.get("signature_note"):
+            lines.append(f"- **Note:** {report.get('signature_note')}")
         if report.get("catalog_file"):
             lines.append(f"- **Security Catalog:** `{os.path.basename(report['catalog_file'])}`")
         if report.get("primary_signer"):
@@ -85,7 +92,8 @@ def cmd_sig_audit(cmd: str) -> None:
     parser = argparse.ArgumentParser(prog="bintra sig-audit", description="Audit digital signatures across a directory of executables or drivers")
     parser.add_argument("command")
     parser.add_argument("dir_path", nargs="?", default=None, help="Target directory path (e.g. C:\\Windows\\System32\\drivers)")
-    parser.add_argument("--dir", "-d", "--path", "-p", "--target", "-t", dest="flag_dir", default=None, help="Target directory path")
+    parser.add_argument("--dir", "-d", "--path", "-p", "--target", "-t", dest="flag_dir", default=None,
+                        help="Target directory path (directory, not a file: canonical --file does not apply)")
     parser.add_argument("--pattern", default="*.sys", help="File glob pattern (default: *.sys)")
     parser.add_argument("--recursive", action="store_true", help="Recursively traverse subdirectories")
     parser.add_argument("--limit", type=int, default=100, help="Maximum files to audit (default: 100)")
@@ -112,6 +120,7 @@ def cmd_sig_audit(cmd: str) -> None:
             f"- **Trusted (Embedded):** {m.get('trusted_embedded')}",
             f"- **Trusted (Catalog):** {m.get('trusted_catalog')}",
             f"- **Unsigned:** {m.get('unsigned')}",
+            f"- **Not Applicable (ELF/script):** {m.get('not_applicable')}",
             f"- **Untrusted / Expired:** {m.get('untrusted_or_expired')}",
             f"- **Microsoft Binaries:** {m.get('microsoft_system_binaries')}"
         ]
@@ -166,7 +175,8 @@ def cmd_slack_audit(cmd: str) -> None:
 def cmd_py_bytecode(cmd: str) -> None:
     """bintra py-bytecode, py-dissect"""
     ap = argparse.ArgumentParser(prog=f"bintra {cmd}")
-    ap.add_argument("--file", "-f", "--path", "-p", dest="file", required=True, help="Path to .py, .pyc, or package directory")
+    ap.add_argument("--file", "-f", "--path", "-p", "--input", dest="file", required=True,
+                    help="Path to .py, .pyc, or package directory (canonical: --file)")
     ap.add_argument("--compare-with", dest="compare_with", default=None, help="Optional second file for bytecode diffing")
     ap.add_argument("--limit", type=int, default=50, help="Maximum code objects to inspect (default 50)")
     ap.add_argument("--threshold", type=int, default=15, help="Complexity threshold for hotspots (default 15)")
@@ -195,7 +205,8 @@ def cmd_py_mem_inspect(cmd: str) -> None:
 def cmd_pe_forensics(cmd: str) -> None:
     """bintra pe-forensics"""
     ap = argparse.ArgumentParser(prog="bintra pe-forensics")
-    ap.add_argument("--file", "--binary", dest="file", required=True)
+    ap.add_argument("--file", "--binary", "--input", "--target", dest="file", required=True,
+                    help="Target PE binary (canonical: --file)")
     ap.add_argument("--pdb", dest="pdb", default=None)
     ap.add_argument("--limit", type=int, default=500)
     ns = ap.parse_args(sys.argv[2:])
@@ -206,8 +217,9 @@ def cmd_pe_forensics(cmd: str) -> None:
 def cmd_diff_binaries(cmd: str) -> None:
     """bintra diff-binaries"""
     ap = argparse.ArgumentParser(prog="bintra diff-binaries")
-    ap.add_argument("--baseline", required=True)
-    ap.add_argument("--target", required=True)
+    ap.add_argument("--baseline", required=True,
+                    help="Baseline binary/export path (peer file: no canonical --file; use --baseline/--target)")
+    ap.add_argument("--target", required=True, help="Target binary/export path (peer file)")
     ap.add_argument("--mode", choices=["pe", "raw", "ghidra_export"], default="pe")
     ap.add_argument("--integer-inputs", type=int, nargs="+", help="Predict supported Int32 console expressions statically")
     ns = ap.parse_args(sys.argv[2:])
@@ -228,9 +240,10 @@ def cmd_fuse_evidence(cmd: str) -> None:
     """bintra fuse-evidence"""
     ap = argparse.ArgumentParser(prog="bintra fuse-evidence")
     ap.add_argument("--assess-evidence", action="store_true", help="Include target identity and origin checks")
-    ap.add_argument("--binary", default=None)
-    ap.add_argument("--dmp", default=None)
-    ap.add_argument("--ghidra-json", default=None)
+    ap.add_argument("--file", "--binary", dest="binary", default=None,
+                    help="Primary target binary (canonical: --file; --binary kept)")
+    ap.add_argument("--dmp", default=None, help="Optional MiniDump (.dmp) file (secondary, semantic name kept)")
+    ap.add_argument("--ghidra-json", default=None, help="Optional Ghidra export JSON (secondary, semantic name kept)")
     ap.add_argument("--function", default=None)
     ns = ap.parse_args(sys.argv[2:])
     from mcp_server import BintraMcpServer
@@ -256,7 +269,8 @@ def cmd_triage(cmd: str) -> None:
     ap.add_argument("--dmp", default=None, help="Optional MiniDump (.dmp) file for crash RCA correlation")
     ap.add_argument("--ghidra", default=None, help="Optional Ghidra export (.json, .jsonl, .db)")
     ap.add_argument("--function", default=None, help="Optional target function name for Ghidra slicing")
-    ap.add_argument("--summary-only", action="store_true", help="Summarize artifacts and graph in JSON, or print the Markdown summary")
+    ap.add_argument("--summary", "--summary-only", dest="summary_only", action="store_true",
+                    help="Summary view: summarize artifacts and graph in JSON (omissions declared by summarize_triage), or print the Markdown summary")
     ap.add_argument("--skip-deobf", action="store_true", help="Skip entry-point obfuscation analysis")
     ap.add_argument("--skip-sensory", action="store_true", help="Skip 10-sense Sensory Cortex perception stage")
     ap.add_argument("--skip-hybrid-scan", action="store_true", help="Skip embedded neural inference asset scan")
@@ -348,9 +362,26 @@ def cmd_capabilities(cmd: str) -> None:
     """bintra capabilities"""
     ap = argparse.ArgumentParser(prog="bintra capabilities")
     ap.add_argument("--platform", choices=["all", "cross_platform", "windows_native", "ghidra_required"], default="all")
+    ap.add_argument("--summary", action="store_true",
+                    help="names/environments/access only; descriptions omitted (declared)")
+    ap.add_argument("--format", choices=["json"], default="json", help="Output format (JSON only)")
     ns = ap.parse_args(sys.argv[2:])
     from mcp_server import BintraMcpServer
     srv = BintraMcpServer()
     resp = srv.handle_tools_call({"name": "bintra_list_capabilities", "arguments": {"platform_filter": ns.platform}})
-    print(resp["content"][0]["text"])
+    text = resp["content"][0]["text"]
+    if ns.summary:
+        data = json.loads(text)
+        # Under the upstream report contract the manifest nests in data["data"];
+        # project whichever container actually holds the tools list.
+        container = data.get("data") if isinstance(data.get("data"), dict) and "tools" in data["data"] else data
+        container["tools"] = [{k: t.get(k) for k in ("name", "environment", "access_mode", "host_supported")}
+                              for t in container.get("tools", [])]
+        container["summary"] = True
+        container["descriptions_omitted"] = True
+        if container is not data:
+            data["view"] = {"mode": "summary",
+                            "omissions": [{"path": "/data/tools", "reason": "summary"}]}
+        text = json.dumps(data, separators=(",", ":"))
+    print(text)
 

@@ -8,6 +8,7 @@ PCIe Hardware -> SetupAPI DevNode -> SCM Driver Service -> Driver PE32+ Binary -
 
 import os
 import sys
+from itertools import islice
 import ntpath
 import socket
 import struct
@@ -182,6 +183,376 @@ class NetworkHardwareInspector:
             ]
         return iphlpapi
 
+
+    @staticmethod
+    def _linux_getifaddrs() -> Dict[str, Dict[str, list]]:
+        """Native Linux IPv4/IPv6 interface address lookup via libc getifaddrs()."""
+        import ctypes.util
+
+        class _Sockaddr(ctypes.Structure):
+            _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+        class _Ifaddrs(ctypes.Structure):
+            pass
+
+        _Ifaddrs._fields_ = [
+            ("ifa_next", ctypes.POINTER(_Ifaddrs)),
+            ("ifa_name", ctypes.c_char_p),
+            ("ifa_flags", ctypes.c_uint),
+            ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+            ("ifa_netmask", ctypes.POINTER(_Sockaddr)),
+            ("ifa_ifu", ctypes.c_void_p),
+            ("ifa_data", ctypes.c_void_p),
+        ]
+
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        try:
+            libc = ctypes.CDLL(libc_name)
+        except OSError:
+            return {}
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(_Ifaddrs)]
+        libc.freeifaddrs.restype = None
+
+        ifap = ctypes.POINTER(_Ifaddrs)()
+        if libc.getifaddrs(ctypes.byref(ifap)) != 0:
+            return {}
+
+        def _prefix_len(mask_ptr, family, byte_len):
+            if not mask_ptr or mask_ptr.contents.sa_family != family:
+                return None
+            raw_addr = ctypes.string_at(ctypes.addressof(mask_ptr.contents) + (4 if family == socket.AF_INET else 8), byte_len)
+            return sum(bin(b).count("1") for b in raw_addr)
+
+        result: Dict[str, Dict[str, list]] = {}
+        try:
+            curr = ifap
+            while curr:
+                ifa = curr.contents
+                name = ifa.ifa_name.decode("utf-8", errors="replace") if ifa.ifa_name else None
+                if name and ifa.ifa_addr:
+                    fam = ifa.ifa_addr.contents.sa_family
+                    if fam == socket.AF_INET:
+                        ip_bytes = ctypes.string_at(ctypes.addressof(ifa.ifa_addr.contents) + 4, 4)
+                        ip_str = socket.inet_ntop(socket.AF_INET, ip_bytes)
+                        pfx = _prefix_len(ifa.ifa_netmask, fam, 4)
+                        entry = f"{ip_str}/{pfx}" if pfx is not None else ip_str
+                        result.setdefault(name, {"ipv4": [], "ipv6": []})["ipv4"].append(entry)
+                    elif fam == socket.AF_INET6:
+                        ip_bytes = ctypes.string_at(ctypes.addressof(ifa.ifa_addr.contents) + 8, 16)
+                        ip_str = socket.inet_ntop(socket.AF_INET6, ip_bytes)
+                        pfx = _prefix_len(ifa.ifa_netmask, fam, 16)
+                        entry = f"{ip_str}/{pfx}" if pfx is not None else ip_str
+                        result.setdefault(name, {"ipv4": [], "ipv6": []})["ipv6"].append(entry)
+                curr = ifa.ifa_next
+        finally:
+            if ifap:
+                libc.freeifaddrs(ifap)
+        return result
+
+    @classmethod
+    def _audit_network_adapters_linux(cls, include_virtual: bool = True) -> Dict[str, Any]:
+        """Adapters from /sys/class/net plus addresses from `ip -j addr`
+        when available (argv list, no shell), else IPv6 from /proc/net/if_inet6."""
+        import json as _json
+        import shutil
+        import subprocess
+        addr_by_iface: Dict[str, Dict[str, list]] = {}
+        address_source = "none"
+        ip_bin = shutil.which("ip")
+        if ip_bin:
+            try:
+                proc = subprocess.run([ip_bin, "-j", "addr"], capture_output=True,
+                                      text=True, timeout=15)
+                for iface in _json.loads(proc.stdout or "[]"):
+                    v4, v6 = [], []
+                    for info in iface.get("addr_info", []):
+                        entry = f"{info.get('local')}/{info.get('prefixlen')}"
+                        (v4 if info.get("family") == "inet" else v6).append(entry)
+                    addr_by_iface[iface.get("ifname")] = {"ipv4": v4, "ipv6": v6}
+                if addr_by_iface:
+                    address_source = "ip_json"
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                addr_by_iface = {}
+        if not addr_by_iface:
+            addr_by_iface = cls._linux_getifaddrs()
+            if addr_by_iface:
+                address_source = "getifaddrs"
+        if not addr_by_iface:
+            try:
+                with open("/proc/net/if_inet6", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) >= 6:
+                            raw = parts[0]
+                            addr = ":".join(raw[i:i + 4] for i in range(0, 32, 4))
+                            addr_by_iface.setdefault(parts[5], {"ipv4": [], "ipv6": []})
+                            addr_by_iface[parts[5]]["ipv6"].append(
+                                f"{addr}/{int(parts[2], 16)}")
+                if addr_by_iface:
+                    address_source = "proc_if_inet6"
+            except OSError:
+                pass
+
+        adapters = []
+        hidden_virtual = []
+        inaccessible = 0
+        try:
+            entries = sorted(os.listdir("/sys/class/net"))
+        except OSError:
+            entries = []
+            inaccessible += 1
+        for name in entries[:256]:
+            base = os.path.join("/sys/class/net", name)
+            def _read(fname):
+                try:
+                    with open(os.path.join(base, fname), encoding="utf-8",
+                              errors="replace") as fh:
+                        return fh.read().strip()
+                except OSError:
+                    return None
+            operstate = _read("operstate")
+            if operstate is None:
+                inaccessible += 1
+            type_code_raw = _read("type")
+            type_code = int(type_code_raw) if (type_code_raw or "").isdigit() else None
+            _has_device = os.path.exists(os.path.join(base, "device"))
+            # Ground truth: virtual interfaces resolve under
+            # /sys/devices/virtual/net/ (e.g. this VM's host0, which no
+            # name-prefix list catches); physical ones resolve under a
+            # bus device and carry a device symlink.
+            real_base = os.path.realpath(base)
+            is_virtual = (
+                "/devices/virtual/" in real_base
+                or name == "lo"
+                or name.startswith(
+                    ("docker", "veth", "virbr", "tun", "tap", "wg",
+                     "br-", "dummy")))
+            if not include_virtual and is_virtual:
+                hidden_virtual.append(name)
+                continue
+            speed_raw = _read("speed")
+            speed = int(speed_raw) if (speed_raw or "").lstrip("-").isdigit() else None
+            driver = None
+            try:
+                driver = os.path.basename(os.readlink(os.path.join(base, "device", "driver")))
+            except OSError:
+                pass
+            addrs = addr_by_iface.get(name, {"ipv4": [], "ipv6": []})
+            adapters.append({
+                "interface_guid": None,
+                "friendly_name": name,
+                "description": f"Linux interface {name}" + (f" driver {driver}" if driver else ""),
+                "physical_mac_address": _read("address"),
+                "interface_index": int(_read("ifindex")) if (_read("ifindex") or "").isdigit() else None,
+                "interface_type": cls.IF_TYPE_NAMES.get(type_code, f"ARPHRD_{type_code}"),
+                "interface_type_code": type_code,
+                "is_wireless": os.path.isdir(os.path.join(base, "wireless")) or name.startswith("wl"),
+                "is_virtual": is_virtual,
+                "operational_status": (operstate or "unknown").upper(),
+                "operational_status_code": None,
+                "is_connected": operstate == "up",
+                "receive_link_speed_mbps": speed if speed and speed > 0 else None,
+                "transmit_link_speed_mbps": speed if speed and speed > 0 else None,
+                "mtu_bytes": int(_read("mtu")) if (_read("mtu") or "").isdigit() else None,
+                "ipv4_addresses": addrs["ipv4"],
+                "ipv6_addresses": addrs["ipv6"],
+                "driver": driver,
+                "sysfs_path": base,
+            })
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_NET_AND_IP_ADDR",
+            "address_source": address_source,
+            "total_adapters": len(adapters),
+            "hidden_virtual_adapters": hidden_virtual,
+            "hidden_virtual_count": len(hidden_virtual),
+            "adapters": adapters,
+            "inaccessible_count": inaccessible,
+            "epistemic_classification": "LINUX_SYSFS_NET",
+        }
+
+    _LINUX_TCP_STATES = {
+        1: "ESTABLISHED", 2: "SYN_SENT", 3: "SYN_RECV", 4: "FIN_WAIT1",
+        5: "FIN_WAIT2", 6: "TIME_WAIT", 7: "CLOSE", 8: "CLOSE_WAIT",
+        9: "LAST_ACK", 10: "LISTEN", 11: "CLOSING", 12: "NEW_SYN_RECV",
+    }
+
+    _LINUX_UDP_STATES = {1: "ESTABLISHED", 7: "UNCONN"}
+
+    @classmethod
+    def _audit_tcp_connections_linux(cls, pid: Optional[int] = None, *, tcp_only=False) -> Dict[str, Any]:
+        """TCP+UDP tables from /proc/net/{tcp,udp}{,6}; owning PID resolved
+        by matching socket inodes against /proc/<pid>/fd. Unreadable
+        processes are counted, and unresolved owners stay null rather
+        than guessed. Cycle 4 ground truth: a bound UDP socket was
+        invisible here (TCP only), so env drift auditing was blind to
+        UDP listeners; UDP state 07 is UNCONN (bound, the ss -uln
+        listening equivalent), 01 is a connected UDP socket."""
+        # inode -> owning pids (bounded scan). A socket inherited across
+        # fork has several owners; keeping only the first made a pid
+        # filter for any other owner return nothing (ss shows them all).
+        inode_pid: Dict[str, list] = {}
+        inaccessible = 0
+        unavailable = []
+        truncated = []
+
+        def table(path, limit):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    # Skip the header and read one extra record to detect truncation.
+                    rows = list(islice(fh, 1, limit + 2))
+            except OSError:
+                unavailable.append(path)
+                return []
+            if len(rows) > limit:
+                truncated.append(path)
+                rows.pop()
+            return rows
+
+        try:
+            proc_entries = [str(pid)] if tcp_only and pid is not None else [e for e in os.listdir("/proc") if e.isdigit()]
+            if len(proc_entries) > 8192:
+                truncated.append("/proc")
+                if pid is not None and str(pid) in proc_entries[8192:]:
+                    proc_entries[0] = str(pid)
+                proc_entries = proc_entries[:8192]
+        except OSError:
+            proc_entries = []
+            unavailable.append("/proc")
+        for entry in proc_entries:
+            fd_dir = f"/proc/{entry}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                inaccessible += 1
+                continue
+            if len(fds) > 4096:
+                truncated.append(fd_dir)
+            for fd in fds[:4096]:
+                try:
+                    dest = os.readlink(os.path.join(fd_dir, fd))
+                except OSError:
+                    continue
+                if dest.startswith("socket:[") and dest.endswith("]"):
+                    owners = inode_pid.setdefault(dest[8:-1], [])
+                    if int(entry) not in owners:
+                        owners.append(int(entry))
+
+        def _parse_addr(raw, family):
+            hex_ip, _, hex_port = raw.partition(":")
+            port = int(hex_port, 16)
+            if family == "IPv4":
+                ip = socket.inet_ntoa(struct.pack("=I", int(hex_ip, 16)))
+            else:
+                # /proc/net/tcp6: four native-endian 32-bit words
+                words = [int(hex_ip[i:i + 8], 16) for i in range(0, 32, 8)]
+                packed = b"".join(struct.pack("=I", w) for w in words)
+                ip = socket.inet_ntop(socket.AF_INET6, packed)
+            return ip, port
+
+        connections = []
+        counts = {"IPv4": 0, "IPv6": 0, "TCP": 0, "UDP": 0}
+        for protocol, family, path in (
+                ("TCP", "IPv4", "/proc/net/tcp"), ("TCP", "IPv6", "/proc/net/tcp6"),
+                ("UDP", "IPv4", "/proc/net/udp"), ("UDP", "IPv6", "/proc/net/udp6")):
+            if tcp_only and protocol != "TCP":
+                continue
+            for line in table(path, 8192):
+                parts = line.split()
+                if len(parts) < 10:
+                    continue
+                try:
+                    local_ip, local_port = _parse_addr(parts[1], family)
+                    remote_ip, remote_port = _parse_addr(parts[2], family)
+                    state_code = int(parts[3], 16)
+                except (ValueError, OSError, struct.error):
+                    continue
+                inode = parts[9]
+                owners = inode_pid.get(inode, [])
+                if pid is not None and pid not in owners:
+                    continue
+                owner = pid if pid is not None else (owners[0] if owners else None)
+                fmt = (lambda ip, p: f"[{ip}]:{p}") if family == "IPv6" else (lambda ip, p: f"{ip}:{p}")
+                states = cls._LINUX_TCP_STATES if protocol == "TCP" else cls._LINUX_UDP_STATES
+                connections.append({
+                    "protocol": protocol,
+                    "family": family,
+                    "pid": owner,
+                    "pids": owners,
+                    "local_address": fmt(local_ip, local_port),
+                    "local_ip": local_ip,
+                    "local_port": local_port,
+                    "remote_address": fmt(remote_ip, remote_port),
+                    "remote_ip": remote_ip,
+                    "remote_port": remote_port,
+                    "state": states.get(state_code, f"UNKNOWN_{state_code}"),
+                    "state_code": state_code,
+                    "socket_inode": inode,
+                })
+                counts[family] += 1
+                counts[protocol] += 1
+        # Unix sockets: the real local surfaces in a VM/container are
+        # AF_UNIX listeners (systemd, sandbox, MCP), invisible to the
+        # TCP/UDP tables above (measured 2026-12-22: 0 TCP/UDP, ~12
+        # unix listeners). Flags bit 0x10000 = SO_ACCEPTCON (listening),
+        # St 01 unconnected, 03 connected; type 1 stream, 2 datagram.
+        unix_sockets = []
+        unix_total = unix_named = unix_listening = 0
+        for line in ([] if tcp_only else table("/proc/net/unix", 16384)):
+            parts = line.rstrip("\n").split(None, 7)
+            if len(parts) < 7:
+                continue
+            owners = inode_pid.get(parts[6], [])
+            if pid is not None and pid not in owners:
+                continue
+            try:
+                flags = int(parts[3], 16)
+                socket_type = int(parts[4], 16)
+            except ValueError:
+                continue
+            unix_total += 1
+            listening = bool(flags & 0x10000)
+            path = parts[7] if len(parts) > 7 else None
+            if path:
+                unix_named += 1
+            if listening:
+                unix_listening += 1
+            if not path or len(unix_sockets) >= 256:
+                continue
+            unix_sockets.append({
+                "path": path,
+                "type": {1: "stream", 2: "datagram"}.get(socket_type, parts[4]),
+                "state": "LISTEN" if listening else {"01": "UNCONNECTED", "03": "CONNECTED"}.get(parts[5], parts[5]),
+                "listening": listening,
+                "pid": pid if pid is not None else (owners[0] if owners else None),
+                "pids": owners,
+                "socket_inode": parts[6],
+            })
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_PROC_NET_TCP_UDP",
+            "unix_socket_count": unix_total,
+            "unix_named_count": unix_named,
+            "unix_listening_count": unix_listening,
+            "unix_sockets": unix_sockets,
+            "unix_sockets_truncated": unix_named > len(unix_sockets) or "/proc/net/unix" in truncated,
+            "unavailable_tables": unavailable,
+            "truncated_sources": truncated,
+            "filter_pid": pid,
+            "total_connections": len(connections),
+            "tcp_count": counts["TCP"],
+            "udp_count": counts["UDP"],
+            "ipv4_count": counts["IPv4"],
+            "ipv6_count": counts["IPv6"],
+            "connections": connections,
+            "inaccessible_process_count": inaccessible,
+            "epistemic_classification": "LINUX_PROC_NET_TCP_UDP",
+        }
+
     @classmethod
     def audit_network_adapters(cls, include_virtual: bool = True) -> Dict[str, Any]:
         """
@@ -189,6 +560,8 @@ class NetworkHardwareInspector:
         Extracts interface GUID, friendly name, physical MAC address, operational status,
         link speed, MTU, IPv4 and IPv6 addresses.
         """
+        if sys.platform.startswith("linux"):
+            return cls._audit_network_adapters_linux(include_virtual=include_virtual)
         if os.name != "nt":
             return {
                 "status": "not_applicable",
@@ -327,6 +700,8 @@ class NetworkHardwareInspector:
         return {
             "status": "success",
             "total_adapters": len(adapters),
+            "hidden_virtual_adapters": [],
+            "hidden_virtual_count": 0,
             "adapters": adapters,
             "epistemic_classification": "WIN32_IPHLPAPI_ADAPTERS_ADDRESSES"
         }
@@ -338,6 +713,8 @@ class NetworkHardwareInspector:
         Extracts local/remote endpoints, port numbers, connection state, and owning process PID.
         Optionally filters by owning process PID.
         """
+        if sys.platform.startswith("linux"):
+            return cls._audit_tcp_connections_linux(pid=pid)
         if os.name != "nt":
             return {
                 "status": "not_applicable",
@@ -492,6 +869,89 @@ class NetworkHardwareInspector:
             "epistemic_classification": "WIN32_IPHLPAPI_EXTENDED_TCP_TABLE"
         }
 
+
+    @classmethod
+    def _deep_dissect_linux(cls, target_query: str) -> Dict[str, Any]:
+        """Linux network-device dossier. Layers that are Windows-only by
+        construction (PnP registry, SCM, driver PE, KASLR slide) are
+        reported UNAVAILABLE with reasons, never synthesized."""
+        from windows_intelligence.system_introspection.device_inspector import NativeDeviceInspector
+        from windows_intelligence.system_introspection.driver_inspector import KernelDriverInspector
+
+        adapters = cls.audit_network_adapters(include_virtual=True).get("adapters", [])
+        net_devs = NativeDeviceInspector.enumerate_devices(class_filter="Net")
+        q = (target_query or "").strip().lower()
+        synonyms = {"wifi", "wi-fi", "wireless", "wlan", "802.11", "wlan0"}
+        eth_synonyms = {"eth", "ethernet", "lan", "gigabit", "eth0"}
+
+        def _matches(adapter):
+            name = (adapter.get("friendly_name") or "").lower()
+            if q in name:
+                return True
+            if q in synonyms:
+                return bool(adapter.get("is_wireless"))
+            if q in eth_synonyms:
+                return not adapter.get("is_virtual") and not adapter.get("is_wireless")
+            return False
+
+        target = next((a for a in adapters if _matches(a)), None)
+        if target is None:
+            target = next((a for a in adapters if not a.get("is_virtual")), None)
+        if target is None:
+            # VM/container hosts may have only a virtual uplink (this
+            # VM's host0); dissect that rather than erroring, with
+            # is_virtual declared on the adapter itself.
+            target = next((a for a in adapters
+                           if a.get("is_connected")
+                           and a.get("friendly_name") != "lo"), None)
+        if target is None:
+            return {
+                "status": "error",
+                "dossier_completeness": "TARGET_NOT_FOUND",
+                "platform": sys.platform,
+                "audit_method": "LINUX_SYSFS_NET",
+                "message": f"No network device matching query '{target_query}' found.",
+            }
+        driver_name = target.get("driver")
+        driver_info = KernelDriverInspector.find_driver(driver_name) if driver_name else None
+        pci_dev = next((d for d in net_devs if d.get("service") == driver_name), None)
+        unavailable = lambda reason: {"layer_status": "UNAVAILABLE", "reason": reason}
+        return {
+            "status": "PARTIAL",
+            "dossier_completeness": "LINUX_LAYERS_1_2_OF_6",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_NET_AND_PCI",
+            "target_query": target_query,
+            "adapter": target,
+            "layers": {
+                "layer_1_bus_topology": {
+                    "layer_status": "COMPLETE" if pci_dev else "UNAVAILABLE",
+                    "pci_device": pci_dev,
+                },
+                "layer_2_ip_telemetry": {
+                    "layer_status": "COMPLETE",
+                    "mac_address": target.get("physical_mac_address"),
+                    "operational_status": target.get("operational_status"),
+                    "ipv4_addresses": target.get("ipv4_addresses"),
+                    "ipv6_addresses": target.get("ipv6_addresses"),
+                    "mtu_bytes": target.get("mtu_bytes"),
+                },
+                "layer_3_driver_registry": unavailable(
+                    "Windows PnP registry/INF metadata does not exist on Linux; "
+                    f"bound driver is {driver_name!r} via sysfs."),
+                "layer_4_service_state": unavailable(
+                    "Windows SCM driver service does not exist on Linux."),
+                "layer_5_driver_binary": {
+                    "layer_status": "UNAVAILABLE",
+                    "reason": "Linux driver is a kernel module/built-in, not a PE32+ binary.",
+                    "driver": driver_info,
+                },
+                "layer_6_kernel_runtime": unavailable(
+                    "Ring-0 KASLR slide extraction is a Windows-specific layer; "
+                    "kernel addresses are not exposed on this Linux host."),
+            },
+        }
+
     @classmethod
     def deep_dissect_network_device(cls, target_query: str = "wifi") -> Dict[str, Any]:
         """
@@ -503,10 +963,12 @@ class NetworkHardwareInspector:
         Layer 5: Kernel Driver Binary Dissection (PE32+, Sections, Imports, PDB RSDS)
         Layer 6: Ring-0 Kernel Runtime Memory & KASLR Slide Calculation
         """
+        if sys.platform.startswith("linux"):
+            return cls._deep_dissect_linux(target_query)
         from windows_intelligence.system_introspection.device_inspector import NativeDeviceInspector
         from windows_intelligence.system_introspection.driver_inspector import KernelDriverInspector
         from windows_intelligence.system_introspection.service_inspector import ServiceManagerInspector
-        from binary_neural_engine import BinaryFormatInspector
+        from binary_inspector import BinaryFormatInspector
         from pe_deep_forensics import PeDeepForensicsInspector
 
         # 1. Enumerate PnP Net Devices and NDIS adapters upfront for holistic correlation

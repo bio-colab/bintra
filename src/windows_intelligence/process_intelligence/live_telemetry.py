@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import os
 import shutil
 import struct
+import sys
 import time
 
 from .process_counters import snapshot
@@ -244,6 +245,170 @@ def _findings(timeline, volumes):
     return signals
 
 
+def _linux_machine_snapshot():
+    """Read Linux CPU ticks (excluding duplicate guest counters), memory, and uptime."""
+    total_ticks = idle_ticks = None
+    with open("/proc/stat", "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("cpu "):
+                parts = [int(x) for x in line.split()[1:]]
+                # Exclude guest (index 8) and guest_nice (index 9) already counted in user/nice
+                core = parts[:8]
+                total_ticks = sum(core)
+                idle_ticks = (core[3] if len(core) > 3 else 0) + (core[4] if len(core) > 4 else 0)
+                break
+    mem_kb = {}
+    with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if ":" not in line:
+                continue
+            k, v = line.split(":", 1)
+            tok = v.strip().split()
+            if tok and tok[0].isdigit():
+                mem_kb[k.strip()] = int(tok[0])
+    total_b = mem_kb.get("MemTotal", 0) * 1024
+    if "MemAvailable" in mem_kb:
+        avail_b = mem_kb["MemAvailable"] * 1024
+        ram_source = "MemAvailable"
+    elif "MemFree" in mem_kb:
+        avail_b = mem_kb["MemFree"] * 1024
+        ram_source = "MemFree_fallback"
+    else:
+        avail_b = 0
+        ram_source = "unavailable"
+    used_b = max(0, total_b - avail_b) if (total_b and ram_source != "unavailable") else None
+    ram_pct = round(100.0 * used_b / total_b, 2) if (total_b and used_b is not None) else None
+    return dict(
+        utc=datetime.now(timezone.utc).isoformat(),
+        ticks=time.monotonic(),
+        total=total_ticks,
+        idle=idle_ticks,
+        total_bytes=total_b or None,
+        available_bytes=avail_b if (total_b and ram_source != "unavailable") else None,
+        used_bytes=used_b,
+        ram_pct=ram_pct,
+        ram_source=ram_source,
+    )
+
+
+def _linux_pid_snapshot(pid):
+    """Best-effort read-only /proc/<pid> snapshot with explicit semantic labels."""
+    info = dict(pid=pid, accessible=False, rss_bytes=None, vmsize_bytes=None,
+                threads=None, fd_count=None, fd_accessible=False)
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                tok = v.strip().split()
+                if not tok:
+                    continue
+                if k == "VmRSS" and tok[0].isdigit():
+                    info["rss_bytes"] = int(tok[0]) * 1024
+                elif k == "VmSize" and tok[0].isdigit():
+                    info["vmsize_bytes"] = int(tok[0]) * 1024
+                elif k == "Threads" and tok[0].isdigit():
+                    info["threads"] = int(tok[0])
+        info["accessible"] = True
+    except OSError:
+        return info
+    try:
+        info["fd_count"] = len(os.listdir(f"/proc/{pid}/fd"))
+        info["fd_accessible"] = True
+    except OSError:
+        pass
+    starttime = None
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 2:].split()
+            if len(fields) > 19 and fields[19].isdigit():
+                starttime = int(fields[19])
+    except OSError:
+        pass
+    info["starttime"] = starttime
+    info["identity"] = f"{pid}:{starttime}" if starttime is not None else None
+    return info
+
+
+def _performance_linux(samples, interval_ms, pid=None):
+    """Real multi-sample Linux telemetry via procfs (/proc/stat, /proc/meminfo)."""
+    prev = _linux_machine_snapshot()
+    prev_pid = _linux_pid_snapshot(pid) if pid is not None else None
+    timeline = []
+    for _ in range(samples - 1):
+        time.sleep(max(0, prev["ticks"] + interval_ms / 1000.0 - time.monotonic()))
+        curr = _linux_machine_snapshot()
+        elapsed = max(0.0001, curr["ticks"] - prev["ticks"])
+        cpu_pct = None
+        if prev["total"] is not None and curr["total"] is not None:
+            dt = curr["total"] - prev["total"]
+            di = curr["idle"] - prev["idle"]
+            if dt > 0 and 0 <= di <= dt:
+                cpu_pct = round(100.0 * (dt - di) / dt, 2)
+        entry = dict(
+            start_utc=prev["utc"],
+            end_utc=curr["utc"],
+            seconds=round(elapsed, 4),
+            system=dict(
+                cpu_pct=cpu_pct,
+                ram_pct=curr["ram_pct"],
+                ram_source=curr["ram_source"],
+                total_bytes=curr["total_bytes"],
+                available_bytes=curr["available_bytes"],
+                used_bytes=curr["used_bytes"],
+            ),
+        )
+        if pid is not None:
+            curr_pid = _linux_pid_snapshot(pid)
+            same_proc = (
+                prev_pid
+                and curr_pid["identity"] is not None
+                and curr_pid["identity"] == prev_pid["identity"]
+            )
+            rss_delta = (
+                curr_pid["rss_bytes"] - prev_pid["rss_bytes"]
+                if same_proc and curr_pid["rss_bytes"] is not None and prev_pid["rss_bytes"] is not None
+                else None
+            )
+            entry["target_process"] = {**curr_pid, "rss_delta_bytes": rss_delta}
+            prev_pid = curr_pid
+        timeline.append(entry)
+        prev = curr
+
+    volumes = []
+    try:
+        usage = shutil.disk_usage("/")
+        volumes.append(dict(volume="/", total_bytes=usage.total, free_bytes=usage.free))
+    except OSError:
+        volumes.append(dict(volume="/", total_bytes=None, free_bytes=None))
+
+    incomplete = any(
+        t["system"]["cpu_pct"] is None
+        or t["system"]["ram_pct"] is None
+        or (pid is not None and not t.get("target_process", {}).get("accessible"))
+        for t in timeline
+    )
+    return dict(
+        status="partial" if incomplete else "success",
+        platform=sys.platform,
+        audit_method="LINUX_PROC_MULTI_SAMPLE",
+        samples=samples,
+        interval_ms=interval_ms,
+        timeline=timeline,
+        volumes=volumes,
+        findings=_findings(timeline, volumes),
+        semantic_notes=dict(
+            vmsize_note="vmsize_bytes reports virtual address space (VmSize), not committed memory.",
+            fd_count_note="fd_count may be null when /proc/<pid>/fd is restricted by permissions.",
+            cpu_note="CPU ticks exclude duplicate guest/guest_nice counters.",
+        ),
+    )
+
+
 def performance(samples=None, interval_ms=1000, pid=None, file_path=None):
     if samples is None and pid is None and file_path is None and interval_ms == 1000:
         return TaskManagerInspector.get_system_performance()
@@ -255,6 +420,8 @@ def performance(samples=None, interval_ms=1000, pid=None, file_path=None):
         raise ValueError("interval_ms must be 100..5000 and total requested delay at most 30 seconds")
     if pid is not None and (type(pid) is not int or not 4 < pid <= 0xffffffff):
         raise ValueError("region PID must be greater than 4")
+    if sys.platform.startswith("linux"):
+        return _performance_linux(samples=samples, interval_ms=interval_ms, pid=pid)
     if os.name != "nt" or c.sizeof(c.c_void_p) != 8:
         return dict(status="not_applicable", reason="live_samples_require_64_bit_windows")
     if file_path is not None:

@@ -77,7 +77,7 @@ class GhidraToolsMixin:
         from ghidra_headless_runner import GhidraHeadlessRunner
         bin_path = args["binary_path"]
         apply_flag = bool(args.get("apply", False))
-        timeout_sec = int(args.get("timeout_seconds", 300))
+        timeout_sec = int(args["timeout_seconds"]) if args.get("timeout_seconds") else None
         delete_proj = bool(args.get("delete_project", True))
 
         ExecutionGuard.request_access(
@@ -121,6 +121,7 @@ class GhidraToolsMixin:
             "exit_code": run_res["exit_code"],
             "status": run_res.get("status", "error" if run_res["is_error"] else "ok"),
             "analysis_warnings": run_res.get("analysis_warnings", []),
+            "analysis_warnings_count": run_res.get("analysis_warnings_count", len(run_res.get("analysis_warnings", []))),
             "bridge_completed": run_res.get("bridge_completed"),
             "precompiled_bridge": run_res.get("precompiled_bridge"),
             "is_timeout": run_res["is_timeout"],
@@ -223,7 +224,16 @@ class GhidraToolsMixin:
                     import time
                     from windows_intelligence import EtwLiveCaptureSession, EtwTimelineCorrelator
                     sess = EtwLiveCaptureSession(session_name="QuickProbe")
-                    sess.start_session()
+                    s_info = sess.start_session()
+                    if s_info.get("status") == "unsupported":
+                        # No ETW on this host: do not inject an empty
+                        # timeline into Ghidra as if a capture ran.
+                        return {
+                            "status": "unsupported",
+                            "action": "inject_etw",
+                            "session_info": s_info,
+                            "reason": s_info.get("reason"),
+                        }
                     time.sleep(0.5)
                     sess.stop_session()
                     tl = EtwTimelineCorrelator.correlate_crash_timeline(sess.get_timeline())

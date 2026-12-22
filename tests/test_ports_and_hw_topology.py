@@ -99,8 +99,26 @@ class TestPortsAndHardwareTopology(unittest.TestCase):
         if storage_rep["status"] == "success" and storage_rep["physical_drives"]:
             drive0 = storage_rep["physical_drives"][0]
             self.assertIn("bus_type", drive0)
-            self.assertIn("product_id", drive0)
-            self.assertIn("device_path", drive0)
+            if sys.platform.startswith("linux"):
+                # Linux sysfs contract: real device node + sysfs path + size;
+                # model is None when sysfs exposes none, never fabricated.
+                self.assertEqual(storage_rep["audit_method"],
+                                 "LINUX_SYSFS_BLOCK_AND_PROC_MOUNTS")
+                self.assertTrue(drive0["device_name"].startswith("/dev/"))
+                self.assertTrue(drive0["sysfs_path"].startswith("/sys/block/"))
+                self.assertLessEqual(len(storage_rep["physical_drives"]), 4)
+                for drive in storage_rep["physical_drives"]:
+                    if drive["total_bytes"] is None:
+                        self.assertGreater(storage_rep["inaccessible_count"], 0)
+                    else:
+                        self.assertGreaterEqual(drive["total_bytes"], 0)
+                        self.assertEqual(drive["total_bytes"] % 512, 0)
+                    if drive["is_placeholder"]:
+                        self.assertEqual(drive["total_bytes"], 0)
+                self.assertIn("model", drive0)
+            else:
+                self.assertIn("product_id", drive0)
+                self.assertIn("device_path", drive0)
 
     def test_etw_payload_decoding_and_hardware_providers(self):
         """Validates ETW payload decoding and inclusion of hardware diagnostic providers."""

@@ -56,7 +56,7 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
     },
     {
         "name": "bintra_dump_bytes",
-        "description": "Extracts and displays raw bytes/machine code hex and ASCII preview from a binary executable at a given offset.",
+        "description": "Extracts raw bytes/machine code hex and ASCII preview at a given offset. Set disassemble=true to also return linear-sweep assembly text (instruction bodies) for the window, with ret_offsets; use it to read function logic instead of guessing from hex.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,6 +71,10 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                 "length": {
                     "type": "integer",
                     "description": "Number of bytes to read (default 64, max 65536)"
+                },
+                "disassemble": {
+                    "type": "boolean",
+                    "description": "Also return disassembly lines for the window (default false). Offset must be an instruction boundary."
                 }
             },
             "required": ["file_path", "offset"]
@@ -1253,12 +1257,27 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
         }
     },
     {
+        "name": "bintra_task_memory",
+        "description": "Per-target task-context memory keyed by SHA256: recall confirmed findings, hypotheses and open questions from earlier steps, or record new ones. Target stays read-only; writes go to the BINTRA workspace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string"},
+                "action": {"type": "string", "enum": ["recall", "record"], "description": "Default recall"},
+                "kind": {"type": "string", "enum": ["finding", "hypothesis", "question"]},
+                "text": {"type": "string"}
+            },
+            "required": ["file_path"]
+        }
+    },
+    {
         "name": "bintra_list_capabilities",
         "description": "Self-describing capability manifest for AI agents: returns all registered Bintra MCP tools, environment requirements (cross_platform vs windows_native vs ghidra_required), security modes, and recommended decision workflows.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "platform_filter": {"type": "string", "enum": ["all", "cross_platform", "windows_native", "ghidra_required"], "description": "Filter tools by execution environment"},
+                "summary": {"type": "boolean", "description": "Summary negotiation: return name/environment/access_mode/host_supported per tool with descriptions omitted (declared via summary/descriptions_omitted), mirroring CLI capabilities --summary; default false returns the full manifest"},
                 "include_runtime_probe": {"type": "boolean", "description": "Attach live host memory, worker budget, and domain readiness checks (default false)"}
             }
         },
@@ -1275,13 +1294,22 @@ TOOLS_REGISTRY: List[Dict[str, Any]] = [
                         "properties": {
                             "name": {"type": "string"},
                             "environment": {"type": "string", "enum": ["cross_platform", "windows_native", "ghidra_required"]},
-                            "capability": {"type": "string"},
-                            "access_mode": {"type": "string"}
+                            "capability": {"type": "string", "description": "Present in full mode; omitted in summary mode"},
+                            "access_mode": {"type": "string"},
+                            "host_supported": {"type": "boolean"},
+                            "description": {"type": "string", "description": "Present in full mode; omitted in summary mode"}
                         },
-                        "required": ["name", "environment", "capability", "access_mode"]
+                        "required": ["name", "environment", "access_mode"]
                     }
                 },
-                "recommended_workflows": {"type": "object"}
+                "recommended_workflows": {"type": "object"},
+                "summary": {"type": "boolean", "description": "True only when summary mode was negotiated"},
+                "descriptions_omitted": {"type": "boolean", "description": "True only when tool descriptions were omitted in summary mode"},
+                "tools_total": {"type": "integer", "minimum": 0, "description": "Present only when the token diet truncated the tools list (legacy compact/summary_only): total tools before truncation"},
+                "tools_returned": {"type": "integer", "minimum": 0, "description": "Present only when truncated: tools actually returned in this response"},
+                "tools_omitted": {"type": "integer", "minimum": 0, "description": "Present only when truncated: number of tools omitted"},
+                "truncated": {"type": "boolean", "description": "True only when the tools list was truncated by the token diet"},
+                "omitted_tool_names": {"type": "array", "items": {"type": "string"}, "description": "Present only when truncated: names of the omitted tools"}
             },
             "required": ["status", "host_os", "total_tools", "tools"]
         }

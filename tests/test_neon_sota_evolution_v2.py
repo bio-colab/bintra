@@ -426,7 +426,7 @@ class TestMcpServerEvolution(unittest.TestCase):
         from mcp_server import TOOLS_REGISTRY, BintraMcpServer
         names = {t["name"] for t in TOOLS_REGISTRY}
         self.assertIn("bintra_ghidra_similar_functions", names)
-        self.assertEqual(len(TOOLS_REGISTRY), 51)
+        self.assertEqual(len(TOOLS_REGISTRY), 52)
         self.assertIn("bintra_ghidra_similar_functions", BintraMcpServer.TOOL_SECURITY_METADATA)
 
     def test_new_tool_dispatch(self):

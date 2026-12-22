@@ -246,8 +246,13 @@ def default_bintra_home() -> str:
 
 
 def default_workspace_dir() -> str:
-    """Returns the default sandboxed workspace directory."""
-    return os.path.join(default_bintra_home(), "workspace")
+    """Returns the default sandboxed workspace directory.
+
+    Non-dot path: Ghidra ProjectLocator rejects dot-prefixed components,
+    so the previous ~/.bintra/workspace default could not host Ghidra
+    projects. Audit logs stay under ~/.bintra (not Ghidra projects).
+    """
+    return os.path.join(os.path.expanduser("~"), "Bintra", "Workspace")
 
 
 def default_headless_workspace() -> str:
@@ -256,8 +261,12 @@ def default_headless_workspace() -> str:
 
 
 def default_ghidra_projects_dir() -> str:
-    """Returns the default directory for transient Ghidra projects."""
-    return os.path.join(default_workspace_dir(), "ghidra_projects")
+    """Returns the default directory for transient Ghidra projects.
+
+    Non-dot path (see default_headless_workspace): the previous
+    ~/.bintra/workspace default is rejected by Ghidra ProjectLocator.
+    """
+    return os.path.join(default_headless_workspace(), "ghidra_projects")
 
 
 def default_audit_log_dir() -> str:

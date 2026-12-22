@@ -21,6 +21,30 @@ class CommandExecutor:
     argument whitelisting, and structured output parsing.
     """
 
+    @staticmethod
+    def _format_proc_modules_as_lsmod(max_bytes: int = 5 * 1024 * 1024) -> Tuple[str, bool]:
+        """Read /proc/modules directly and format as lsmod-compatible text with truncation tracking."""
+        lines = ["Module                  Size  Used by"]
+        with open("/proc/modules", "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(max_bytes + 1)
+        is_truncated = len(raw) > max_bytes
+        if is_truncated:
+            raw = raw[:max_bytes]
+            last_nl = raw.rfind("\n")
+            if last_nl != -1:
+                raw = raw[:last_nl]
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mod_name, size, refcount = parts[0], parts[1], parts[2]
+            deps = parts[3].rstrip(",") if len(parts) >= 4 else ""
+            if deps == "-":
+                deps = ""
+            used_by = f"{refcount} {deps}".rstrip()
+            lines.append(f"{mod_name:<23} {size:>6}  {used_by}")
+        return "\n".join(lines) + "\n", is_truncated
+
     @classmethod
     def execute(
         cls,
@@ -31,14 +55,6 @@ class CommandExecutor:
         """
         Executes a registered command safely and returns parsed JSON.
         """
-        if sys.platform != "win32":
-            return {
-                "status": "not_applicable",
-                "platform": sys.platform,
-                "command_id": command_id,
-                "error": "Windows Command Execution harness requires a Windows host system."
-            }
-
         spec = CommandCatalog.get_spec(command_id)
         if not spec:
             return {
@@ -46,6 +62,37 @@ class CommandExecutor:
                 "command_id": command_id,
                 "error": f"Command '{command_id}' is not registered in the immutable CommandCatalog."
             }
+
+        # 0. Platform gate: a spec only runs on its own platform. Windows-only
+        # IDs on Linux (and vice versa) are unsupported, never emulated.
+        host_platform = "linux" if sys.platform.startswith("linux") else (
+            "windows" if sys.platform == "win32" else sys.platform)
+        if spec.platform != host_platform:
+            return {
+                "status": "unsupported",
+                "platform": sys.platform,
+                "command_id": command_id,
+                "error": f"Command '{command_id}' is a {spec.platform} catalog command "
+                         f"with no honest {host_platform} equivalent."
+            }
+
+        # 0b. Required kernel/systemd interface (cycle 4): lsmod is
+        # installed on this VM but /proc/modules is absent, so every
+        # driver_list execution failed while list claimed supported.
+        # Report unsupported honestly instead of a raw nonzero exit;
+        # never synthesize module data the kernel does not expose.
+        if spec.requires_path:
+            import os
+            if not os.path.exists(spec.requires_path):
+                return {
+                    "status": "unsupported",
+                    "platform": sys.platform,
+                    "command_id": command_id,
+                    "requires_path": spec.requires_path,
+                    "error": f"Command '{command_id}' requires {spec.requires_path}, "
+                             f"which is absent on this host; {spec.binary_name} "
+                             f"cannot enumerate it here.",
+                }
 
         # 1. Build Compatibility Check
         actual_build = current_build
@@ -55,7 +102,7 @@ class CommandExecutor:
             except Exception:
                 actual_build = None
 
-        if actual_build is not None and actual_build < spec.min_windows_build:
+        if spec.platform == "windows" and actual_build is not None and actual_build < spec.min_windows_build:
             return {
                 "status": "error",
                 "command_id": command_id,
@@ -92,13 +139,69 @@ class CommandExecutor:
                     }
                 validated_extra.append(flag)
 
-        # 3. Resolve System Binary Path
+        # 3. Resolve System Binary Path (with safe procfs fallback for Linux driver_list)
         binary_path = CommandCatalog.resolve_executable_path(spec.binary_name)
         if not binary_path:
+            if spec.platform == "linux" and command_id == "driver_list":
+                import os
+                if os.path.isfile("/proc/modules") and os.access("/proc/modules", os.R_OK):
+                    start_time = time.time()
+                    from security import ExecutionGuard, Capability, SecurityViolationError
+                    try:
+                        ExecutionGuard.request_access(
+                            component="cmd_executor",
+                            operation="execute_command",
+                            target=f"{command_id} (/proc/modules)",
+                            capability=Capability.SUBPROCESS_CATALOG_EXEC,
+                            access_mode="EXECUTE",
+                            metadata={"command_id": command_id, "shell": False, "is_catalog_command": True, "fallback": True},
+                        )
+                    except SecurityViolationError as sec_exc:
+                        return {
+                            "status": "error",
+                            "command_id": command_id,
+                            "error": f"Execution blocked by Safety Kernel: {str(sec_exc)}",
+                            "decision": "DENY",
+                        }
+                    try:
+                        lsmod_text, is_truncated = cls._format_proc_modules_as_lsmod()
+                        elapsed_ms = round((time.time() - start_time) * 1000, 2)
+                        parsed_data = OutputParsers.dispatch_parser(spec.parser_name, lsmod_text)
+                        return {
+                            "status": "success",
+                            "subprocess_status": "fallback",
+                            "platform": sys.platform,
+                            "audit_method": "LINUX_PROC_MODULES_FALLBACK",
+                            "command_id": command_id,
+                            "schema": spec.output_schema,
+                            "executable": "/proc/modules",
+                            "arguments": [],
+                            "exit_code": 0,
+                            "duration_ms": elapsed_ms,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "is_truncated": is_truncated,
+                            "data": parsed_data,
+                        }
+                    except OSError as exc:
+                        return {
+                            "status": "unsupported",
+                            "platform": sys.platform,
+                            "command_id": command_id,
+                            "missing_binary": spec.binary_name,
+                            "error": f"System executable '{spec.binary_name}' not found and /proc/modules could not be read: {exc}",
+                        }
+            if spec.platform == "linux":
+                return {
+                    "status": "unsupported",
+                    "platform": sys.platform,
+                    "command_id": command_id,
+                    "missing_binary": spec.binary_name,
+                    "error": f"Command '{command_id}' requires '{spec.binary_name}', which is not installed in trusted system paths.",
+                }
             return {
                 "status": "error",
                 "command_id": command_id,
-                "error": f"System executable '{spec.binary_name}' could not be located in System32 or PATH."
+                "error": f"System executable '{spec.binary_name}' could not be located in trusted system paths."
             }
 
         # 4. Construct Command Vector (No shell=True)
@@ -175,6 +278,8 @@ class CommandExecutor:
             return {
                 "status": "success",
                 "subprocess_status": "success",
+                "platform": sys.platform,
+                "audit_method": "LINUX_COMMAND_CATALOG" if spec.platform == "linux" else "WINDOWS_COMMAND_CATALOG",
                 "command_id": command_id,
                 "schema": spec.output_schema,
                 "executable": binary_path,

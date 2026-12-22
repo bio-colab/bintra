@@ -8,12 +8,13 @@ version = "1.3.0"
 authors = [
   { name="bio-colab", email="contact@bio-colab.org" },
 ]
-description = "Bintra — Agent-native continuous semantic reverse engineering and binary analysis framework for Windows PE/DLL binaries with 10-Sense Sensory Cortex and runtime telemetry."
+description = "Bintra — Agent-native continuous semantic reverse engineering and binary analysis framework for Linux (ELF/procfs) and Windows (PE/DLL) with 10-Sense Sensory Cortex and runtime telemetry."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
     "Operating System :: Microsoft :: Windows",
     "Topic :: Security",
     "Topic :: Software Development :: Disassemblers",
@@ -30,7 +31,7 @@ bintra-mcp = "mcp_server:main"
 
 [tool.setuptools]
 package-dir = {"" = "src", ghidra_scripts = "ghidra_scripts"}
-py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "binary_patterns", "bintra_engine", "sensory_cortex", "ghidra_export_store", "ghidra_pcode_vectorizer", "ghidra_headless_runner", "ghidra_live_bridge", "mcp_server", "pe_deep_forensics", "python_intelligence", "python_package_intelligence", "token_telemetry"]
+py-modules = ["analysis_orchestrator", "cli", "binary_neural_engine", "binary_inspector", "bintra_engine", "sensory_cortex", "ghidra_export_store", "ghidra_pcode_vectorizer", "ghidra_headless_runner", "ghidra_live_bridge", "mcp_server", "pe_deep_forensics", "python_intelligence", "python_package_intelligence", "token_telemetry", "gguf_deep_validation", "embedded_data_audit", "binary_patterns", "model_ir"]
 
 [tool.setuptools.packages.find]
 where = ["src", "."]

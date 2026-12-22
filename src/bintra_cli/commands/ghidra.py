@@ -48,7 +48,8 @@ def cmd_deobfuscate_pcode(cmd: str) -> None:
     """bintra deobfuscate-pcode"""
     parser = argparse.ArgumentParser(description="Detect and simplify P-code opaque predicates")
     parser.add_argument("command")
-    parser.add_argument("--file", default=None, help="JSON file containing P-code ops")
+    parser.add_argument("--file", "--input", dest="file", default=None,
+                        help="JSON file containing P-code ops (canonical: --file)")
     parser.add_argument("--pcode", default=None, help="Inline JSON string of P-code ops")
     args = parser.parse_args()
     if args.file and os.path.exists(args.file):
@@ -84,7 +85,8 @@ def cmd_ghidra_analyze(cmd: str) -> None:
     """bintra ghidra-analyze"""
     parser = argparse.ArgumentParser(description="Analyze Ghidra exported High P-Code and emit mutation plan, search functions, or profile binary")
     parser.add_argument("command")
-    parser.add_argument("--input", "--file", dest="input", required=True, help="Path to exported Ghidra JSON/JSONL/DB file")
+    parser.add_argument("--file", "--input", dest="input", required=True,
+                        help="Path to exported Ghidra JSON/JSONL/DB file (canonical: --file)")
     parser.add_argument("--output", default=None, help="Path to write the generated mutation plan JSON")
     parser.add_argument("--to-sqlite", default=None, help="Optional path to convert export to indexed SQLite database")
     parser.add_argument("--workspace", default=None, help="Optional workspace directory override")
@@ -166,14 +168,15 @@ def cmd_ghidra_analyze(cmd: str) -> None:
 def cmd_ghidra_headless(cmd: str) -> None:
     """bintra ghidra-headless"""
     parser = argparse.ArgumentParser(prog="bintra ghidra-headless", description="Run Ghidra headless analysis with Bintra bridge script")
-    parser.add_argument("--binary", "--file", "--input", dest="binary", required=True, help="Path to target executable (PE/ELF)")
+    parser.add_argument("--file", "--binary", "--input", dest="binary", required=True,
+                        help="Path to target executable (PE/ELF) (canonical: --file)")
     parser.add_argument("--ghidra-path", default=None, help="Ghidra installation directory (default: auto-discover)")
     parser.add_argument("--project-dir", default=None, help="Ghidra project directory (default: temp)")
     parser.add_argument("--project-name", default=None, help="Ghidra project name (default: auto-generated isolated)")
     parser.add_argument("--format", choices=["json", "text"], default="json", help="Structured result or console log")
     parser.add_argument("--post-script", default="BintraGhidraBridge.java", help="Bridge script to execute (default: BintraGhidraBridge.java)")
     parser.add_argument("--apply", action="store_true", help="Automatically commit mutations to Ghidra database")
-    parser.add_argument("--timeout", type=int, default=300, help="Timeout in seconds for headless analysis (default: 300)")
+    parser.add_argument("--timeout", type=int, default=None, help="Timeout in seconds (default: size-scaled, 120s + 60s/MiB, cap 1800s)")
     parser.add_argument("--max-cpu", type=int, default=None, help="Max CPU cores for Ghidra analysis threads")
     parser.add_argument("--preflight", choices=["headless", "live"], help="Check environment without importing the binary")
     parser.add_argument("--keep-project", action="store_true", help="Do not delete temporary Ghidra project files after run")
@@ -230,7 +233,7 @@ def cmd_ghidra_headless(cmd: str) -> None:
         sys.exit(run_res["exit_code"])
 
     if run_res["is_timeout"]:
-        sys.stderr.write(f"[Bintra] Ghidra Headless Analyzer timed out after {args.timeout}s.\n")
+        sys.stderr.write(f"[Bintra] Ghidra Headless Analyzer timed out after {run_res.get('timeout_seconds')}s.\n")
     if run_res["project_cleaned"]:
         print(f"[Bintra] Transient Ghidra project '{run_res['project_name']}' safely cleaned.")
 
@@ -419,7 +422,8 @@ def cmd_ghidra_similar(cmd: str) -> None:
         prog="bintra ghidra-similar",
         description="Behavioral nearest-routine search: rank all functions in a Ghidra export against a reference (64-D High P-Code cosine similarity)"
     )
-    ap.add_argument("--input", required=True, help="Path to Ghidra export (.json, .jsonl, or .db)")
+    ap.add_argument("--file", "--input", dest="input", required=True,
+                    help="Path to Ghidra export (.json, .jsonl, or .db) (canonical: --file)")
     ap.add_argument("--function", default=None, help="Reference function name or entry address inside the export")
     ap.add_argument("--pcode-file", default=None, help="Path to a JSON file containing an external P-code operation stream (list of ops or {pcode_ops: [...]})")
     ap.add_argument("--threshold", type=float, default=0.75, help="Minimum cosine similarity to report (default 0.75)")
@@ -475,7 +479,8 @@ def cmd_ghidra_similar(cmd: str) -> None:
 def cmd_ghidra_callgraph(cmd: str) -> None:
     """bintra ghidra-callgraph"""
     ap = argparse.ArgumentParser(prog="bintra ghidra-callgraph")
-    ap.add_argument("--input", required=True, help="Path to Ghidra export (.json, .jsonl, or .db)")
+    ap.add_argument("--file", "--input", dest="input", required=True,
+                    help="Path to Ghidra export (.json, .jsonl, or .db) (canonical: --file)")
     ap.add_argument("--function", default=None)
     ap.add_argument("--max-depth", type=int, default=4)
     ns = ap.parse_args(sys.argv[2:])
@@ -488,7 +493,8 @@ def cmd_ghidra_callgraph(cmd: str) -> None:
 def cmd_ghidra_dataflow(cmd: str) -> None:
     """bintra ghidra-dataflow"""
     ap = argparse.ArgumentParser(prog="bintra ghidra-dataflow")
-    ap.add_argument("--input", required=True, help="Path to Ghidra export (.json, .jsonl, or .db)")
+    ap.add_argument("--file", "--input", dest="input", required=True,
+                    help="Path to Ghidra export (.json, .jsonl, or .db) (canonical: --file)")
     ap.add_argument("--function", required=True)
     ap.add_argument("--var", default=None)
     ns = ap.parse_args(sys.argv[2:])

@@ -48,7 +48,11 @@ class BridgeContracts(unittest.TestCase):
             "INFO BintraGhidraBridge.class> Extracted High P-Code & Full CFG for 3 / 4 functions. (GhidraScript)\n"
             "INFO BintraGhidraBridge.class> * Proven Invariant Tautologies (Opaque Predicates): 2 (GhidraScript)\n"
             "INFO BintraGhidraBridge.class> * Control Flow Flattening (CFF) Backbones: 1 (GhidraScript)")
-        self.assertEqual(list(report.values()), [3,2,1])
+        self.assertEqual(report['analyzed_functions_count'],3)
+        self.assertEqual(report['total_functions_count'],4)
+        self.assertFalse(report['extraction_partial'])
+        self.assertEqual(report['opaque_predicates_detected'],2)
+        self.assertEqual(report['cff_backbones_detected'],1)
 
     def test_auxiliary_script_warning_is_not_bridge_failure(self):
         from ghidra_headless_runner import GhidraHeadlessRunner as Runner
@@ -93,3 +97,37 @@ class BridgeContracts(unittest.TestCase):
         _, total, diagnostics = Runner._bridge_summary(log)
         self.assertIsNone(total)
         self.assertEqual(diagnostics, ["invalid_symbol_count", "nt_header_mapping_failed", "pcode_warning"])
+
+    def test_generic_warn_lines_are_declared_not_dropped(self):
+        # Measured 2026-12-18: 9 WARN lines in stdout, zero declared.
+        from ghidra_headless_runner import GhidraHeadlessRunner as Runner
+        from subprocess import CompletedProcess
+        log = ('WARN  Failed to load PDB symbols for fixture (PdbUniversalAnalyzer)\n'
+               'WARN  No symbols were loaded (SymbolAnalyzer)\n'
+               'INFO  REPORT: Analysis succeeded for file: fixture\n'
+               'INFO BintraGhidraBridge.class> [Bintra] Analysis Complete: (GhidraScript)\n'
+               'INFO  REPORT: Post-analysis succeeded for file: fixture')
+        # stderr mirrors the first warning without the WARN prefix form.
+        mirror = 'WARN  Failed to load PDB symbols for fixture (PdbUniversalAnalyzer) (java)'
+        with ExecutionGuard.scoped_session(target_binary_path=sys.executable), \
+                patch.object(Runner,'discover_headless_binary',return_value=Path(sys.executable)), \
+                patch('subprocess.run',return_value=CompletedProcess([],0,log,mirror)):
+            d=Runner.run(sys.executable)
+        self.assertFalse(d['is_error'])
+        self.assertEqual(d['analysis_warnings_count'], 2)
+        self.assertEqual(len(d['analysis_warnings']), 2)
+        self.assertEqual(d['status'], 'partial_success')
+
+    def test_warn_with_script_error_marker_still_fails(self):
+        from ghidra_headless_runner import GhidraHeadlessRunner as Runner
+        from subprocess import CompletedProcess
+        log = ('WARN  java.lang.NullPointerException in analyzer (java)\n'
+               'INFO  REPORT: Analysis succeeded for file: fixture\n'
+               'INFO BintraGhidraBridge.class> [Bintra] Analysis Complete: (GhidraScript)\n'
+               'INFO  REPORT: Post-analysis succeeded for file: fixture')
+        with ExecutionGuard.scoped_session(target_binary_path=sys.executable), \
+                patch.object(Runner,'discover_headless_binary',return_value=Path(sys.executable)), \
+                patch('subprocess.run',return_value=CompletedProcess([],0,log,'')):
+            d=Runner.run(sys.executable)
+        self.assertTrue(d['is_error'])
+        self.assertEqual(d['analysis_warnings_count'], 1)

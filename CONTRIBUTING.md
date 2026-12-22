@@ -139,7 +139,7 @@ Every contribution must preserve Bintra's foundational safety and reliability in
 
 ## Testing Guidelines
 
-Run the suite before submitting a change. Report the interpreter, OS, skipped checks and failures. The [CI workflow](.github/workflows/windows-ci.yml) uses unittest. A local run does not establish the remote CI result.
+Run the suite before submitting a change. Report the interpreter, OS, skipped checks and failures. The [CI workflow](.github/workflows/linux-ci.yml) uses unittest. A local run does not establish the remote CI result.
 
 ### Run Full Test Suite
 ```powershell

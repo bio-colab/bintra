@@ -10,6 +10,9 @@ import os
 import sys
 import re
 import glob
+import shutil
+import struct
+import subprocess
 from typing import Dict, Any, List, Optional, Set
 
 try:
@@ -22,7 +25,11 @@ sys_path_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if sys_path_dir not in sys.path:
     sys.path.insert(0, sys_path_dir)
 
-from binary_neural_engine import BinaryFormatInspector
+def _inspector():
+    # Lazy: only dependency resolution needs the inspector; binary_inspector
+    # is stdlib-only at import (no numpy/capstone/matcher), keep host audits lean.
+    from binary_inspector import BinaryFormatInspector
+    return BinaryFormatInspector
 
 
 class WindowsDependencyResolver:
@@ -413,7 +420,7 @@ class WindowsDependencyResolver:
 
             # Verify DLL architecture and exported symbols
             try:
-                dll_pe = BinaryFormatInspector.inspect(located_path)
+                dll_pe = _inspector().inspect(located_path)
                 dll_is_64 = dll_pe.get("pe_type", "").startswith("PE32+")
                 if dll_pe.get("format") == "PE" and dll_is_64 != is_binary_64:
                     architecture_mismatches.append({
@@ -488,6 +495,8 @@ class WindowsDependencyResolver:
         - KnownDLLs priority enforcement.
         """
         if sys.platform != "win32":
+            if sys.platform.startswith("linux"):
+                return cls._audit_dependencies_linux(binary_path, custom_imports, app_dir)
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -500,7 +509,7 @@ class WindowsDependencyResolver:
                 "error": f"File not found: {binary_path}"
             }
 
-        pe_info = BinaryFormatInspector.inspect(binary_path) if os.path.isfile(binary_path) else {}
+        pe_info = _inspector().inspect(binary_path) if os.path.isfile(binary_path) else {}
         if custom_imports is None and pe_info.get("format") != "PE":
             return {
                 "status": "error",
@@ -604,4 +613,422 @@ class WindowsDependencyResolver:
             "delay_architecture_mismatches": delay_res["architecture_mismatches"],
             "delay_missing_exports": delay_res["missing_exports"],
             "search_directories": search_dirs[:8]
+        }
+
+    # ------------------------------------------------------------------
+    # Linux ELF path. Honest equivalent of the Windows loader audit:
+    # DT_NEEDED entries resolved in glibc search order. This is not the
+    # Windows loader and reports itself as such.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_elf_dynamic(path: str) -> Optional[Dict[str, Any]]:
+        """Parse ELF header + PT_DYNAMIC. Returns None for non-ELF files.
+
+        Cycle 3: incompleteness is declared in parse_warnings. A phdr
+        table / PT_DYNAMIC / DT_NEEDED string that cannot be read must
+        never collapse into "no dependencies, HEALTHY" -- that verdict
+        is reserved for a fully read table (a genuinely static ELF has
+        e_phnum entries read cleanly and no PT_DYNAMIC)."""
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(64 * 1024 * 1024)
+        except OSError:
+            return None
+        if len(data) < 64 or data[:4] != b"\x7fELF":
+            return None
+        ei_class, ei_data = data[4], data[5]
+        if ei_class not in (1, 2) or ei_data not in (1, 2):
+            return None
+        is64 = ei_class == 2
+        en = "<" if ei_data == 1 else ">"
+        warnings: List[str] = []
+        try:
+            e_machine = struct.unpack_from(en + "H", data, 18)[0]
+            if is64:
+                e_phoff = struct.unpack_from(en + "Q", data, 32)[0]
+                e_shoff = struct.unpack_from(en + "Q", data, 40)[0]
+                e_phentsize = struct.unpack_from(en + "H", data, 54)[0]
+                e_phnum = struct.unpack_from(en + "H", data, 56)[0]
+            else:
+                e_phoff = struct.unpack_from(en + "I", data, 28)[0]
+                e_shoff = struct.unpack_from(en + "I", data, 32)[0]
+                e_phentsize = struct.unpack_from(en + "H", data, 42)[0]
+                e_phnum = struct.unpack_from(en + "H", data, 44)[0]
+            if e_phnum == 0xFFFF:  # PN_XNUM: real count in sh_info of shdr 0
+                info_off = e_shoff + (44 if is64 else 28)
+                if e_shoff and info_off + 4 <= len(data):
+                    e_phnum = struct.unpack_from(en + "I", data, info_off)[0]
+                else:
+                    e_phnum = 0
+                if e_phnum == 0 and e_phoff:
+                    warnings.append(
+                        "extended program header count resolves to 0 "
+                        "but e_phoff is nonzero; dependencies unreadable")
+            phdr_min = 56 if is64 else 32
+            if e_phnum and e_phentsize < phdr_min:
+                warnings.append(
+                    f"program header entry size {e_phentsize} too small")
+            if e_phnum > 256:
+                warnings.append(
+                    f"program header count {e_phnum} exceeds cap 256")
+            loads, dynamic = [], None
+            parsed_phdrs = 0
+            for i in range(min(e_phnum, 256)):
+                off = e_phoff + i * e_phentsize
+                if e_phentsize < phdr_min or off + phdr_min > len(data):
+                    break
+                p_type = struct.unpack_from(en + "I", data, off)[0]
+                if is64:
+                    p_offset, p_vaddr = struct.unpack_from(en + "QQ", data, off + 8)
+                    p_filesz = struct.unpack_from(en + "Q", data, off + 32)[0]
+                else:
+                    p_offset, p_vaddr = struct.unpack_from(en + "II", data, off + 4)
+                    p_filesz = struct.unpack_from(en + "I", data, off + 16)[0]
+                parsed_phdrs += 1
+                if p_type == 1:  # PT_LOAD
+                    loads.append((p_vaddr, p_offset, p_filesz))
+                elif p_type == 2:  # PT_DYNAMIC
+                    dynamic = (p_offset, p_filesz)
+            if parsed_phdrs < min(e_phnum, 256):
+                warnings.append(
+                    f"program header table truncated: parsed "
+                    f"{parsed_phdrs} of {e_phnum} declared headers")
+
+            def v2o(vaddr):
+                for va, off, sz in loads:
+                    if va <= vaddr < va + sz:
+                        return off + (vaddr - va)
+                return vaddr if vaddr < len(data) else None
+
+            needed_off, rpath_off, runpath_off, soname_off, strtab = [], None, None, None, None
+            if dynamic:
+                d_off, d_sz = dynamic
+                ent = 16 if is64 else 8
+                fmt = en + ("qQ" if is64 else "iI")
+                if d_off + d_sz > len(data):
+                    warnings.append(
+                        "PT_DYNAMIC range exceeds file size; dynamic "
+                        "entries truncated")
+                readable = max(0, min(d_sz, len(data) - d_off)) // ent
+                terminated = False
+                for j in range(readable):
+                    tag, val = struct.unpack_from(fmt, data, d_off + j * ent)
+                    if tag == 0:
+                        terminated = True
+                        break
+                    elif tag == 1:    # DT_NEEDED
+                        needed_off.append(val)
+                    elif tag == 14:   # DT_SONAME
+                        soname_off = val
+                    elif tag == 15:   # DT_RPATH
+                        rpath_off = val
+                    elif tag == 29:   # DT_RUNPATH
+                        runpath_off = val
+                    elif tag == 5:    # DT_STRTAB
+                        strtab = v2o(val)
+                if not terminated and readable < d_sz // ent:
+                    warnings.append("dynamic entry table truncated")
+
+            def dyn_str(off):
+                if strtab is None or off is None:
+                    return None
+                start = strtab + off
+                if start >= len(data):
+                    return None
+                end = data.find(b"\x00", start)
+                if end < 0:
+                    return None
+                return data[start:end].decode("utf-8", "replace")
+
+            needed = [dyn_str(o) for o in needed_off]
+            unreadable = sum(1 for n in needed if not n)
+            if unreadable:
+                warnings.append(
+                    f"{unreadable} DT_NEEDED entries unreadable "
+                    "(dynamic string table missing or truncated)")
+            machine_names = {3: "x86", 62: "x86-64", 40: "ARM", 183: "AArch64",
+                             243: "RISC-V", 8: "MIPS", 20: "PowerPC", 21: "PowerPC64"}
+            return {
+                "is_64": is64,
+                "machine": machine_names.get(e_machine, f"machine_{e_machine}"),
+                "needed": [n for n in needed if n],
+                "rpath": dyn_str(rpath_off),
+                "runpath": dyn_str(runpath_off),
+                "soname": dyn_str(soname_off),
+                "has_dynamic": dynamic is not None,
+                "parse_warnings": warnings,
+            }
+        except (struct.error, IndexError, OverflowError):
+            return None
+
+    @staticmethod
+    def _ld_cache_map() -> Dict[str, str]:
+        """soname -> path from `ldconfig -p` (read-only, shell=False)."""
+        exe = shutil.which("ldconfig") or ("/usr/sbin/ldconfig" if os.path.isfile("/usr/sbin/ldconfig") else None)
+        if not exe:
+            return {}
+        try:
+            res = subprocess.run([exe, "-p"], capture_output=True, text=True,
+                                 timeout=15, shell=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        cache: Dict[str, str] = {}
+        for line in res.stdout.splitlines():
+            m = re.match(r"\s*(\S+)\s+\([^)]*\)\s+=>\s+(\S+)", line)
+            if m and m.group(1) not in cache:
+                cache[m.group(1)] = m.group(2)
+        return cache
+
+
+    @staticmethod
+    def _parse_pe_imports(binary_path):
+        """Imported DLL names from a PE import directory, or None if not PE.
+        Lets the Linux path audit a Windows binary's declared dependencies
+        honestly: names are read from the file, resolution against a
+        Windows system directory is not claimed.
+
+        Cycle 3: incompleteness is declared in parse_warnings. A declared
+        import directory that cannot be mapped/read must never collapse
+        into "0 imports, HEALTHY"; that verdict requires either no import
+        directory at all or a fully read descriptor chain."""
+        try:
+            with open(binary_path, "rb") as fh:
+                data = fh.read(64 * 1024 * 1024)
+        except OSError:
+            return None
+        if len(data) < 0x40 or data[:2] != b"MZ":
+            return None
+        import struct as _st
+        pe_off = _st.unpack_from("<I", data, 0x3C)[0]
+        if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\0\0":
+            return None
+        warnings: List[str] = []
+        n_sections = _st.unpack_from("<H", data, pe_off + 6)[0]
+        opt_size = _st.unpack_from("<H", data, pe_off + 20)[0]
+        opt = pe_off + 24
+        if opt + 2 > len(data):
+            return {"is_64": False, "imports": [],
+                    "parse_warnings": ["optional header truncated: "
+                                       "magic unreadable"]}
+        magic = _st.unpack_from("<H", data, opt)[0]
+        if magic not in (0x10B, 0x20B):
+            warnings.append(f"unknown optional header magic {magic:#x}")
+        is64 = magic == 0x20B
+        if opt_size and opt + opt_size > len(data):
+            warnings.append(
+                f"optional header truncated: declared {opt_size} bytes "
+                f"at offset {opt}, file is {len(data)} bytes")
+        dd_base = opt + (112 if is64 else 96)
+        if dd_base + 16 > len(data):
+            warnings.append("data directories truncated; import "
+                            "directory unreadable")
+            return {"is_64": is64, "imports": [],
+                    "parse_warnings": warnings}
+        import_rva, _import_size = _st.unpack_from("<II", data, dd_base + 8)
+        if n_sections > 96:
+            warnings.append(f"section count {n_sections} exceeds cap 96")
+        sections = []
+        sec_base = opt + opt_size
+        for i in range(min(n_sections, 96)):
+            off = sec_base + i * 40
+            if off + 40 > len(data):
+                break
+            vsize, vaddr, raw_size, raw_ptr = _st.unpack_from("<IIII", data, off + 8)
+            sections.append((vaddr, max(vsize, raw_size), raw_ptr))
+        if len(sections) < min(n_sections, 96):
+            warnings.append(
+                f"section table truncated: parsed {len(sections)} of "
+                f"{n_sections} declared sections")
+
+        def rva_to_off(rva):
+            for vaddr, span, raw_ptr in sections:
+                if vaddr <= rva < vaddr + span:
+                    return raw_ptr + (rva - vaddr)
+            return None
+
+        names = []
+        if import_rva:
+            desc = rva_to_off(import_rva)
+            if desc is None:
+                warnings.append(
+                    f"import directory RVA {import_rva:#x} not mapped "
+                    "by any parsed section; imports unreadable")
+            while desc is not None:
+                if desc + 20 > len(data):
+                    warnings.append("import descriptor table truncated")
+                    break
+                _oft, _ts, _fwd, name_rva, _ft = _st.unpack_from("<IIIII", data, desc)
+                if name_rva == 0:
+                    break
+                name_off = rva_to_off(name_rva)
+                if name_off is None or name_off >= len(data):
+                    warnings.append("import DLL name RVA not mapped; "
+                                    "import list incomplete")
+                    break
+                end = data.find(b"\0", name_off)
+                if end < 0:
+                    warnings.append("import DLL name not NUL-terminated "
+                                    "within file; import list incomplete")
+                    break
+                names.append(data[name_off:end].decode("ascii", "replace"))
+                desc += 20
+                if len(names) > 512:
+                    warnings.append("import count exceeds cap 512")
+                    break
+        return {"is_64": is64, "imports": names,
+                "parse_warnings": warnings}
+
+    @classmethod
+    def _audit_dependencies_linux(cls, binary_path, custom_imports=None, app_dir=None):
+        if custom_imports is None and not os.path.isfile(binary_path):
+            return {"status": "error", "platform": sys.platform,
+                    "error": f"File not found: {binary_path}"}
+        elf = cls._parse_elf_dynamic(binary_path) if os.path.isfile(binary_path) else None
+        if custom_imports is None and elf is None:
+            pe = cls._parse_pe_imports(binary_path) if os.path.isfile(binary_path) else None
+            if pe is None:
+                return {"status": "error", "platform": sys.platform,
+                        "error": "Target file is not a valid ELF or PE binary."}
+            origin = os.path.dirname(os.path.abspath(binary_path))
+            resolved, missing = [], []
+            for name in pe["imports"]:
+                local = os.path.join(origin, name)
+                if os.path.isfile(local):
+                    resolved.append({"imported_name": name, "located_path": local,
+                                     "resolved_via": "application_directory"})
+                else:
+                    missing.append({"imported_name": name,
+                                    "note": "Windows system DLL; not resolvable on Linux, presence not claimed"})
+            pe_warnings = pe.get("parse_warnings") or []
+            return {
+                "status": "partial_success" if pe_warnings else "success",
+                "platform": sys.platform,
+                "parse_warnings": pe_warnings,
+                "audit_method": "LINUX_PE_IMPORT_TABLE",
+                "audit_scope": "STATIC_HEURISTIC_AUDIT",
+                "binary_path": binary_path,
+                "binary_architecture": "PE32+ (64-bit)" if pe["is_64"] else "PE32 (32-bit)",
+                "loader_mode": "PE import directory read on Linux; only application-directory DLLs resolved",
+                "verdict": ("DEPENDENCIES_DECLARED_UNRESOLVED_ON_LINUX" if missing
+                            else "DEPENDENCY_TABLE_UNREADABLE" if pe_warnings
+                            else "HEALTHY"),
+                "total_imported_dlls": len(pe["imports"]),
+                "resolved_dlls_count": len(resolved),
+                "missing_dlls_count": len(missing),
+                "resolved_dlls": resolved, "missing_dlls": missing,
+            }
+        elf = elf or {"is_64": True, "machine": "unknown", "needed": [],
+                      "rpath": None, "runpath": None, "soname": None,
+                      "has_dynamic": False, "parse_warnings": []}
+        elf_warnings = elf.get("parse_warnings") or []
+        needed = list(custom_imports.keys()) if custom_imports is not None else elf["needed"]
+        origin = os.path.dirname(os.path.abspath(binary_path)) if binary_path else ""
+
+        def expand(dirs_value):
+            out = []
+            for d in (dirs_value or "").split(":"):
+                d = d.replace("${ORIGIN}", origin).replace("$ORIGIN", origin)
+                d = d.replace("${LIB}", "lib").replace("$LIB", "lib")
+                if d:
+                    out.append(d)
+            return out
+
+        # glibc order: DT_RPATH (only when no DT_RUNPATH), LD_LIBRARY_PATH,
+        # DT_RUNPATH, ld.so cache, default trusted dirs.
+        search_dirs: List[str] = []
+        if elf["rpath"] and not elf["runpath"]:
+            search_dirs += expand(elf["rpath"])
+        search_dirs += expand(os.environ.get("LD_LIBRARY_PATH", ""))
+        if elf["runpath"]:
+            search_dirs += expand(elf["runpath"])
+        if app_dir:
+            search_dirs.insert(0, app_dir)
+        cache = cls._ld_cache_map()
+        default_dirs = ["/lib", "/usr/lib", "/lib64", "/usr/lib64",
+                        "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu",
+                        "/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu"]
+
+        resolved, missing, arch_mismatch = [], [], []
+        for soname in needed:
+            located, via = None, None
+            if "/" in soname:
+                if os.path.isfile(soname):
+                    located, via = soname, "direct_path"
+            else:
+                for d in search_dirs:
+                    cand = os.path.join(d, soname)
+                    if os.path.isfile(cand):
+                        located, via = cand, "search_path"
+                        break
+                if not located and soname in cache and os.path.isfile(cache[soname]):
+                    located, via = cache[soname], "ld_so_cache"
+                if not located:
+                    for d in default_dirs:
+                        cand = os.path.join(d, soname)
+                        if os.path.isfile(cand):
+                            located, via = cand, "default_dir"
+                            break
+            if not located:
+                missing.append({"imported_name": soname, "resolved_as": soname,
+                                "is_api_set": False, "is_known_dll": False,
+                                "is_sxs_assembly": False, "is_delay_load": False,
+                                "functions_count": 0, "functions_preview": []})
+                continue
+            dep_elf = cls._parse_elf_dynamic(located)
+            # Same ELF class is not enough: an AArch64 libc beside an
+            # x86-64 binary is ELF64 on both sides yet unloadable
+            # (PR #4 Codex finding). Compare machine type too.
+            if dep_elf and (dep_elf["is_64"] != elf["is_64"]
+                            or dep_elf.get("machine") != elf.get("machine")):
+                arch_mismatch.append({"dll_name": soname, "located_path": located,
+                                      "is_delay_load": False,
+                                      "binary_arch": f"{'ELF64' if elf['is_64'] else 'ELF32'} ({elf.get('machine')})",
+                                      "dll_arch": f"{'ELF64' if dep_elf['is_64'] else 'ELF32'} ({dep_elf.get('machine')})"})
+            resolved.append({"imported_name": soname, "is_api_set": False,
+                             "is_known_dll": False, "is_sxs_assembly": False,
+                             "is_delay_load": False, "located_path": located,
+                             "resolved_via": via, "imported_functions_count": 0})
+
+        if missing or arch_mismatch:
+            verdict = "DEPENDENCY_INTEGRITY_FAILURE"
+        elif elf_warnings and custom_imports is None:
+            verdict = "DEPENDENCY_TABLE_UNREADABLE"
+        else:
+            verdict = "HEALTHY"
+        return {
+            "status": ("partial_success" if elf_warnings
+                       and custom_imports is None else "success"),
+            "parse_warnings": elf_warnings,
+            "platform": sys.platform,
+            "audit_method": "LINUX_ELF_DT_NEEDED",
+            "audit_scope": "STATIC_HEURISTIC_AUDIT",
+            "binary_path": binary_path,
+            "binary_architecture": f"{'ELF64' if elf['is_64'] else 'ELF32'} ({elf['machine']})",
+            "loader_mode": "glibc dynamic loader search order (RPATH/LD_LIBRARY_PATH/RUNPATH/cache/defaults)",
+            "known_dlls_enforced": 0,
+            "verdict": verdict,
+            "delay_dependency_health": "NO_DELAY_IMPORTS",
+            "total_imported_dlls": len(needed),
+            "resolved_dlls_count": len(resolved),
+            "missing_dlls_count": len(missing),
+            "architecture_mismatches_count": len(arch_mismatch),
+            "missing_exports_count": 0,
+            "missing_exports_note": "Symbol-level export checking is not performed on the Linux path.",
+            "sxs_assemblies_count": 0,
+            "delay_imported_dlls_count": 0,
+            "resolved_delay_dlls_count": 0,
+            "missing_delay_dlls_count": 0,
+            "resolved_dlls": resolved,
+            "missing_dlls": missing,
+            "architecture_mismatches": arch_mismatch,
+            "missing_exports": [],
+            "resolved_delay_dlls": [],
+            "missing_delay_dlls": [],
+            "delay_architecture_mismatches": [],
+            "delay_missing_exports": [],
+            "dt_rpath": elf["rpath"],
+            "dt_runpath": elf["runpath"],
+            "dt_soname": elf["soname"],
+            "search_directories": search_dirs[:8],
         }

@@ -8,6 +8,7 @@ Strictly non-intrusive and read-only; governed by ExecutionGuard and Capability.
 """
 
 import os
+import sys
 import time
 import ctypes
 import threading
@@ -92,15 +93,89 @@ class EtwLiveCaptureSession:
     Buffers events in an in-memory ring buffer for timeline correlation.
     """
 
+
+    @staticmethod
+    def probe_linux_tracing_backends() -> Dict[str, Any]:
+        """
+        Read-only capability probe for Linux event/syscall tracing alternatives to ETW.
+        Does NOT start any trace session and never fabricates events.
+        """
+        import shutil
+
+        if not sys.platform.startswith("linux"):
+            return {
+                "status": "not_applicable",
+                "platform": sys.platform,
+                "reason": "Linux tracing probe only applies on Linux hosts.",
+                "backends": {},
+            }
+
+        def _readable(path: str) -> bool:
+            return os.path.exists(path) and os.access(path, os.R_OK)
+
+        perf_path = shutil.which("perf")
+        strace_path = shutil.which("strace")
+        bpftrace_path = shutil.which("bpftrace")
+        tracefs_path = "/sys/kernel/tracing" if os.path.isdir("/sys/kernel/tracing") else (
+            "/sys/kernel/debug/tracing" if os.path.isdir("/sys/kernel/debug/tracing") else None
+        )
+        perf_paranoid = None
+        if _readable("/proc/sys/kernel/perf_event_paranoid"):
+            try:
+                with open("/proc/sys/kernel/perf_event_paranoid", "r", encoding="utf-8") as fh:
+                    raw = fh.read().strip()
+                    perf_paranoid = int(raw) if raw.lstrip("-").isdigit() else None
+            except OSError:
+                pass
+
+        tracefs_sentinel = os.path.join(tracefs_path, "available_events") if tracefs_path else None
+        tracefs_mounted = bool(tracefs_sentinel and os.path.isfile(tracefs_sentinel))
+        tracefs_readable = bool(tracefs_mounted and os.access(tracefs_sentinel, os.R_OK))
+        backends = {
+            "tracefs": {
+                "available": tracefs_mounted,
+                "mounted": tracefs_mounted,
+                "path": tracefs_path,
+                "readable": tracefs_readable,
+            },
+            "perf": {
+                "available": perf_path is not None,
+                "path": perf_path,
+                "perf_event_paranoid": perf_paranoid,
+            },
+            "strace": {
+                "available": strace_path is not None,
+                "path": strace_path,
+            },
+            "bpftrace": {
+                "available": bpftrace_path is not None,
+                "path": bpftrace_path,
+            },
+        }
+        any_available = any(b["available"] for b in backends.values())
+        return {
+            "status": "available" if any_available else "unsupported",
+            "platform": sys.platform,
+            "audit_method": "LINUX_TRACING_CAPABILITY_PROBE",
+            "backends": backends,
+            "note": "ETW itself remains unsupported on Linux; use these backends for native Linux tracing.",
+        }
+
     def __init__(
         self,
         session_name: str = "Bintra_Diagnostic_Trace",
         target_pid: Optional[int] = None,
-        max_buffer_events: int = 2000
+        max_buffer_events: int = 2000,
+        allow_simulated: bool = False
     ):
         self.session_name = session_name
         self.target_pid = target_pid
         self.max_buffer_events = max_buffer_events
+        # Simulated capture is explicit opt-in only (tests / manual-event
+        # plumbing). By default a non-Windows host gets an honest
+        # "unsupported" result, matching host_supported=false in the
+        # capability catalog; no success status, no fabricated events.
+        self.allow_simulated = allow_simulated
         self.events_buffer: deque = deque(maxlen=max_buffer_events)
         self.is_running = False
         self.trace_handle: Optional[int] = None
@@ -206,17 +281,37 @@ class EtwLiveCaptureSession:
         self._stop_event.clear()
 
         if os.name != "nt":
-            self.is_running = True
-            self.status_description = "SIMULATED_CROSS_PLATFORM"
+            if self.allow_simulated:
+                self.is_running = True
+                self.status_description = "SIMULATED_CROSS_PLATFORM_OPT_IN"
+                return {
+                    "status": "simulated",
+                    "session_name": self.session_name,
+                    "mode": "SIMULATED",
+                    "is_simulated": True,
+                    "simulated_opt_in": True,
+                    "host_supported": False,
+                    "platform": sys.platform,
+                    "source": "synthetic",
+                    "etw_native_consumer_active": False,
+                    "telemetry_backend": "NONE_SIMULATED_NON_NT",
+                    "message": "ETW capture in explicitly opted-in simulated mode (allow_simulated=True); no live kernel events are captured on non-Windows hosts."
+                }
+            self.is_running = False
+            self.status_description = "UNSUPPORTED_NON_WINDOWS"
             return {
-                "status": "success",
+                "status": "unsupported",
                 "session_name": self.session_name,
-                "mode": "SIMULATED",
-                "is_simulated": True,
-                "source": "synthetic",
+                "mode": "UNSUPPORTED",
+                "is_simulated": False,
+                "simulated_opt_in": False,
+                "host_supported": False,
+                "platform": sys.platform,
+                "source": "none",
                 "etw_native_consumer_active": False,
-                "telemetry_backend": "NONE_SIMULATED_NON_NT",
-                "message": "ETW capture running in cross-platform simulated mode (no live kernel events captured on non-Windows hosts)."
+                "telemetry_backend": "NONE",
+                "reason": "ETW capture requires Windows NT (StartTraceW/OpenTraceW); this host has no ETW equivalent and no events were captured.",
+                "message": "ETW capture is unsupported on non-Windows hosts. Pass allow_simulated=True only for explicit synthetic/test plumbing."
             }
 
         try:
@@ -737,6 +832,21 @@ class EtwLiveCaptureSession:
 
     def stop_session(self) -> Dict[str, Any]:
         """Stops the real-time ETW trace session and releases kernel and consumer handles."""
+        if self.status_description == "UNSUPPORTED_NON_WINDOWS" and not self.is_running:
+            # No session ever started on this host; do not report a
+            # stopped capture that never existed.
+            self._stop_event.set()
+            return {
+                "status": "not_started",
+                "session_name": self.session_name,
+                "host_supported": False,
+                "platform": sys.platform,
+                "duration_seconds": 0.0,
+                "captured_events_buffered": len(self.events_buffer),
+                "consumer_errors_count": len(self._consumer_errors),
+                "consumer_errors": list(self._consumer_errors),
+                "reason": "ETW capture is unsupported on non-Windows hosts; no session was started."
+            }
         self.is_running = False
         self._stop_event.set()
         duration = round(time.time() - (self.start_time or time.time()), 3)

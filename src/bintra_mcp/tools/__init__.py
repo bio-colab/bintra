@@ -60,5 +60,6 @@ TOOL_HANDLERS = {
     "bintra_triage_binary": "_tool_triage_binary",
     "bintra_profile_process": "_tool_profile_process",
     "bintra_inspect_slack_space": "_tool_inspect_slack_space",
+    "bintra_task_memory": "_tool_task_memory",
     "bintra_list_capabilities": "_tool_list_capabilities",
 }

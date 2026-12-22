@@ -38,7 +38,15 @@ def _parse_pe_layout(data: bytes) -> Dict[str, Any]:
         raise ValueError("Not a valid PE file (missing PE signature).")
 
     coff_off = e_lfanew + 4
-    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    machine, num_sections, _, sym_ptr, num_sym, opt_size, _ = struct.unpack_from("<HHIIIHH", data, coff_off)
+    # COFF string table for "/<offset>" long section names (cycle 7).
+    coff_strings = b""
+    if sym_ptr and num_sym:
+        _st = sym_ptr + num_sym * 18
+        if 0 < _st + 4 <= len(data):
+            _sz = struct.unpack_from("<I", data, _st)[0]
+            if 4 <= _sz <= len(data) - _st:
+                coff_strings = data[_st:_st + min(_sz, 16 * 1024 * 1024)]
     opt_off = coff_off + 20
     if opt_off + opt_size > len(data) or opt_size < 24:
         raise ValueError("Truncated PE optional header.")
@@ -77,6 +85,12 @@ def _parse_pe_layout(data: bytes) -> Dict[str, Any]:
             break
         raw_name = data[entry_off:entry_off + 8]
         name = raw_name.rstrip(b"\x00").replace(b"\x00", b"").decode("ascii", errors="replace")
+        if name.startswith("/") and name[1:].isdigit() and coff_strings:
+            _off = int(name[1:])
+            if 4 <= _off < len(coff_strings):
+                _end = coff_strings.find(b"\x00", _off)
+                if _end > _off:
+                    name = coff_strings[_off:_end].decode("ascii", errors="replace")
         if not name:
             name = f"sec_{i}"
         vsize, va, rsize, roff, _, _, _, _, chars = struct.unpack_from("<IIIIIIHHI", data, entry_off + 8)
@@ -602,7 +616,7 @@ class PeDeepForensicsInspector:
     def inspect(self, file_path: str, pdb_path: Optional[str] = None, limit: int = 500) -> Dict[str, Any]:
         """Full read-only deep PE forensics pass (.pdata + MSVC RTTI + Local PDB)."""
         if file_path.lower().endswith((".py", ".pyw", ".pyi")):
-            from binary_neural_engine import BinaryFormatInspector
+            from binary_inspector import BinaryFormatInspector
             py_info = BinaryFormatInspector.inspect(file_path)
             return {
                 "status": "ok",
@@ -643,6 +657,23 @@ class PeDeepForensicsInspector:
 # ---------------------------------------------------------------------------
 # 2. Semantic Binary Differ (Exports, .pdata Functions, or Ghidra Functions)
 # ---------------------------------------------------------------------------
+
+def _is_valid_pe(data: bytes) -> bool:
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return False
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    return e_lfanew + 4 <= len(data) and data[e_lfanew:e_lfanew + 4] == b"PE\x00\x00"
+
+
+def _format_label(data: bytes) -> str:
+    if data[:4] == b"\x7fELF":
+        return "ELF"
+    if _is_valid_pe(data):
+        return "PE"
+    if data[:2] == b"MZ":
+        return "MZ (invalid PE)"
+    return "non-PE/non-ELF"
+
 
 class SemanticBinaryDiffer:
     """
@@ -700,6 +731,76 @@ class SemanticBinaryDiffer:
                 "added_imports": sorted(targ_imps - base_imps),
                 "removed_imports": sorted(base_imps - targ_imps),
             }
+
+        # Byte-identical inputs have no differences whatever their format.
+        # Previously diffing an ELF against itself raised "missing MZ header"
+        # instead of reporting the deterministic identical result. Non-PE
+        # inputs that differ still get the honest PE-only error below.
+        base_bytes = SafeFileAccess.read_bytes(baseline_path)
+        targ_bytes = SafeFileAccess.read_bytes(target_path)
+        if base_bytes == targ_bytes and not _is_valid_pe(base_bytes):
+            digest = hashlib.sha256(base_bytes).hexdigest()
+            fmt = _format_label(base_bytes)
+            return {
+                "status": "ok",
+                "diff_mode": "IDENTICAL_BYTES",
+                "format": fmt,
+                "baseline_file": os.path.abspath(baseline_path),
+                "target_file": os.path.abspath(target_path),
+                "identical_sha256": True,
+                "baseline_sha256": digest,
+                "target_sha256": digest,
+                "pe_semantic_similarity": 1.0,
+                "sections_diff": {
+                    "sections_added": [],
+                    "sections_removed": [],
+                    "sections_shared_count": 0,
+                    "geometry_deltas": [],
+                    "section_structural_similarity": 1.0,
+                },
+                "imports_diff": {
+                    "jaccard_similarity": 1.0,
+                    "apis_added": [],
+                    "apis_removed": [],
+                    "baseline_apis_count": 0,
+                    "target_apis_count": 0,
+                },
+                "exports_diff": {
+                    "jaccard_similarity": 1.0,
+                    "exports_added": [],
+                    "exports_removed": [],
+                    "baseline_exports_count": 0,
+                    "target_exports_count": 0,
+                },
+                "functions_diff": {
+                    "analysis_mode": "identical_bytes",
+                    "identical_functions_count": 0,
+                    "modified_functions_count": 0,
+                    "added_functions_count": 0,
+                    "removed_functions_count": 0,
+                    "mean_cosine_similarity": 1.0,
+                },
+                "pdata_function_delta": 0,
+                "baseline_pdata_count": 0,
+                "target_pdata_count": 0,
+                "rtti_classes_added": [],
+                "rtti_classes_removed": [],
+                "rtti_classes_shared_count": 0,
+                "epistemic_classification": "DETERMINISTIC_IDENTICAL_BYTES",
+                "note": (
+                    f"Inputs are byte-identical ({fmt}); no differences. "
+                    "Structural diffing of non-PE formats is not supported."
+                ),
+            }
+        if base_bytes[:4] == b"\x7fELF" and targ_bytes[:4] == b"\x7fELF":
+            return self._diff_elf_binaries(baseline_path, target_path, base_bytes, targ_bytes)
+        if not _is_valid_pe(base_bytes) or not _is_valid_pe(targ_bytes):
+            raise ValueError(
+                "binary diff structural mode supports PE-vs-PE, ELF-vs-ELF "
+                "(and .py / Ghidra exports); got "
+                f"baseline={_format_label(base_bytes)}, target={_format_label(targ_bytes)}. "
+                "Cross-format structural diff is unsupported, not approximated."
+            )
 
         inspector = PeDeepForensicsInspector(component_name=self.component_name)
         base_res = inspector.inspect(baseline_path, limit=5000)
@@ -986,6 +1087,80 @@ class SemanticBinaryDiffer:
             "rtti_classes_removed": sorted(base_rtti_types - targ_rtti_types)[:100],
             "rtti_classes_shared_count": len(base_rtti_types & targ_rtti_types),
             "epistemic_classification": "DETERMINISTIC_PE_DIFF",
+        }
+
+    def _diff_elf_binaries(self, baseline_path: str, target_path: str,
+                           base_bytes: bytes, targ_bytes: bytes) -> Dict[str, Any]:
+        """Structural ELF-vs-ELF diff (cycle 4): sections, needed libraries,
+        symbol counts, entry point, size. Similarity is the section-name
+        Jaccard index only, declared as such; no function-level semantic
+        claim is made for ELF (that remains PE/Ghidra territory)."""
+        from binary_inspector import BinaryFormatInspector
+        base = BinaryFormatInspector.inspect(baseline_path)
+        targ = BinaryFormatInspector.inspect(target_path)
+
+        def _index(secs):
+            indexed, seen = {}, {}
+            for sec in secs or []:
+                name = sec.get("name", "")
+                occ = seen.get(name, 0) + 1
+                seen[name] = occ
+                indexed[name if occ == 1 else f"{name}#{occ}"] = sec
+            return indexed
+
+        base_secs, targ_secs = _index(base.get("sections")), _index(targ.get("sections"))
+        added = sorted(set(targ_secs) - set(base_secs))
+        removed = sorted(set(base_secs) - set(targ_secs))
+        shared = sorted(set(base_secs) & set(targ_secs))
+        geometry = [{
+            "section": name,
+            "size_baseline": base_secs[name].get("size", 0),
+            "size_target": targ_secs[name].get("size", 0),
+            "size_delta": targ_secs[name].get("size", 0) - base_secs[name].get("size", 0),
+            "entropy_baseline": base_secs[name].get("shannon_entropy", 0.0),
+            "entropy_target": targ_secs[name].get("shannon_entropy", 0.0),
+            "executable_changed": base_secs[name].get("is_executable") != targ_secs[name].get("is_executable"),
+        } for name in shared]
+        union = set(base_secs) | set(targ_secs)
+        sec_sim = round(len(shared) / len(union), 4) if union else 1.0
+        base_libs = set(base.get("needed_libraries") or [])
+        targ_libs = set(targ.get("needed_libraries") or [])
+        lib_union = base_libs | targ_libs
+        return {
+            "status": "ok",
+            "diff_mode": "ELF_STRUCTURAL",
+            "format": "ELF",
+            "baseline_file": os.path.abspath(baseline_path),
+            "target_file": os.path.abspath(target_path),
+            "identical_sha256": hashlib.sha256(base_bytes).hexdigest() == hashlib.sha256(targ_bytes).hexdigest(),
+            "baseline_sha256": hashlib.sha256(base_bytes).hexdigest(),
+            "target_sha256": hashlib.sha256(targ_bytes).hexdigest(),
+            "size_baseline": len(base_bytes),
+            "size_target": len(targ_bytes),
+            "size_delta": len(targ_bytes) - len(base_bytes),
+            "entry_point_baseline": base.get("entry_point"),
+            "entry_point_target": targ.get("entry_point"),
+            "is_stripped_baseline": base.get("is_stripped"),
+            "is_stripped_target": targ.get("is_stripped"),
+            "dynsym_count_baseline": base.get("dynsym_count"),
+            "dynsym_count_target": targ.get("dynsym_count"),
+            "symtab_count_baseline": base.get("symtab_count"),
+            "symtab_count_target": targ.get("symtab_count"),
+            "sections_diff": {
+                "sections_added": added,
+                "sections_removed": removed,
+                "sections_shared_count": len(shared),
+                "geometry_deltas": geometry,
+                "section_structural_similarity": sec_sim,
+            },
+            "needed_libraries_diff": {
+                "jaccard_similarity": round(len(base_libs & targ_libs) / len(lib_union), 4) if lib_union else 1.0,
+                "added": sorted(targ_libs - base_libs),
+                "removed": sorted(base_libs - targ_libs),
+            },
+            "elf_structural_similarity": sec_sim,
+            "similarity_semantics": "Section-name Jaccard index only; not a function-level semantic similarity.",
+            "epistemic_classification": "DETERMINISTIC_ELF_STRUCTURAL_DIFF",
         }
 
     def diff_function_exports(

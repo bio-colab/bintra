@@ -22,7 +22,7 @@ Bintra explicitly declares the active event backend in `EtwLiveCaptureSession.st
 | **Windows (Elevated Admin)** | `"NATIVE_REALTIME_ETW"` | `true` | `"ADVAPI32_OPENTRACE_PROCESSTRACE+WEVTAPI"` |
 | **Windows (Elevated, consumer open failed)** | `"WIN32_SESSION_EVENTLOG_POLLING"` | `false` | `"WEVTAPI_EVENT_LOG_POLLING"` |
 | **Windows (Non-Elevated User)** | `"USER_MODE_TELEMETRY"` | `false` | `"WEVTAPI_EVENT_LOG_POLLING"` *(+ Toolhelp32 module delta when PID set)* |
-| **Non-Windows (Linux / macOS)** | `"SIMULATED"` | `false` | `telemetry_backend: "NONE_SIMULATED_NON_NT"` (`is_simulated: true`) |
+| **Non-Windows (Linux / macOS)** | `"UNSUPPORTED"` (`status: "unsupported"`, `host_supported: false`) | `false` | `telemetry_backend: "NONE"` (`is_simulated: false`); simulated mode exists only as explicit `allow_simulated=True` opt-in for synthetic/test plumbing (`status: "simulated"`) |
 
 Every captured `EtwEventRecord` carries an explicit `"source"` provenance tag:
 - `"etw_native"`: Delivered asynchronously through `Advapi32` `OpenTraceW` / `ProcessTrace` (`EVENT_RECORD` callback).

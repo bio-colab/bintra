@@ -88,6 +88,8 @@ class BinarySlackInspector:
         stripped = head_no_bom.lstrip()
         if head.startswith(b"MZ"):
             return cls.inspect_pe_file(file_path)
+        elif head.startswith(b"\x7fELF"):
+            return cls.inspect_elf_file(file_path)
         elif head_no_bom.startswith(b"{\\rtf") or head_no_bom.startswith(b"{ \\rtf"):
             return cls.inspect_rtf_file(file_path)
         elif stripped.startswith(b"<?xml") or (stripped.startswith(b"<") and b">" in stripped):
@@ -116,6 +118,12 @@ class BinarySlackInspector:
             return {"status": "error", "error": "Not a valid PE NT signature."}
 
         machine, num_sections = struct.unpack_from("<HH", hdr_bytes, pe_offset + 4)
+        # COFF symbol table (MinGW/unstripped PE): PointerToSymbolTable and
+        # NumberOfSymbols live in the COFF header; the table (18 bytes per
+        # symbol) is followed by a string table whose first DWORD is its
+        # total size including itself. This is a declared, known region
+        # beyond the sections, not unmapped overlay data.
+        coff_sym_ptr, coff_num_symbols = struct.unpack_from("<II", hdr_bytes, pe_offset + 12)
         size_of_opt_header = struct.unpack_from("<H", hdr_bytes, pe_offset + 20)[0]
         opt_magic = struct.unpack_from("<H", hdr_bytes, pe_offset + 24)[0] if pe_offset + 26 <= len(hdr_bytes) else 0
         is_64bit = (opt_magic == 0x20B)
@@ -140,8 +148,27 @@ class BinarySlackInspector:
             if sec_hdr + 40 > len(hdr_bytes):
                 break
             sec_name = hdr_bytes[sec_hdr:sec_hdr+8].rstrip(b"\x00").decode("latin1", errors="replace")
+            if sec_name.startswith("/") and sec_name[1:].isdigit() and coff_sym_ptr and coff_num_symbols:
+                # Long name in COFF string table beyond the 64KB header
+                # read (cycle 7); bounded targeted read.
+                _st = coff_sym_ptr + coff_num_symbols * 18
+                _off = int(sec_name[1:])
+                if 0 < _st + 4 <= file_size and _off >= 4:
+                    with open(file_path, "rb") as _f:
+                        _f.seek(_st)
+                        _raw = _f.read(4)
+                        if len(_raw) == 4:
+                            _sz = struct.unpack("<I", _raw)[0]
+                            if _off < _sz <= file_size - _st:
+                                _f.seek(_st + _off)
+                                _name = _f.read(min(256, _sz - _off)).split(b"\x00")[0]
+                                if _name:
+                                    sec_name = _name.decode("latin1", errors="replace")
             vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", hdr_bytes, sec_hdr + 8)
-            sec_end = (raw_ptr + raw_size) if raw_size > 0 else 0
+            # PointerToRawData==0 means the section has no data in the file
+            # (e.g. .bss); counting raw_size from offset 0 would invent a
+            # section end inside the headers (cycle-4 ground truth).
+            sec_end = (raw_ptr + raw_size) if (raw_size > 0 and raw_ptr > 0) else 0
             if sec_end > max_section_end:
                 max_section_end = sec_end
             sections_info.append({
@@ -204,8 +231,14 @@ class BinarySlackInspector:
                 "sections": sections_info
             }
 
-        has_overlay = (file_size > max_section_end and max_section_end > 0)
-        overlay_size = file_size - max_section_end if has_overlay else 0
+        # Structural end includes the headers themselves: a PE with zero
+        # sections previously reported CLEAN_EXACT_EOF for any file size
+        # because max_section_end stayed 0 (cycle-4 ground truth).
+        headers_end = sections_offset + num_sections * 40
+        structural_end = max(max_section_end, headers_end)
+        has_overlay = file_size > structural_end
+        overlay_size = file_size - structural_end if has_overlay else 0
+        max_section_end = structural_end
         overlay_bytes = b""
         if has_overlay:
             with open(file_path, "rb") as f:
@@ -218,7 +251,53 @@ class BinarySlackInspector:
         diagnostic_note = "File ends precisely at last section boundary."
         extra_pe_fields: Dict[str, Any] = {}
 
-        if has_overlay:
+        # Resolve the declared COFF symbol/string table region, if any, so
+        # it is never reported as unmapped overlay (cycle-2 ground truth:
+        # bench/target.exe overlay of 40236 bytes is exactly this table).
+        coff_region = None
+        if coff_sym_ptr > 0 and coff_num_symbols > 0:
+            sym_end = coff_sym_ptr + coff_num_symbols * 18
+            if sym_end + 4 <= file_size:
+                with open(file_path, "rb") as f:
+                    f.seek(sym_end)
+                    str_size = struct.unpack("<I", f.read(4))[0]
+                # String table size includes its own 4-byte size field and
+                # must stay inside the file; otherwise the header claim is
+                # not trusted as a known region.
+                if 4 <= str_size and sym_end + str_size <= file_size:
+                    coff_region = {
+                        "offset": coff_sym_ptr,
+                        "symbol_count": coff_num_symbols,
+                        "symbol_table_bytes": coff_num_symbols * 18,
+                        "string_table_bytes": str_size,
+                        "total_bytes": (sym_end + str_size) - coff_sym_ptr,
+                        "end_offset": sym_end + str_size,
+                    }
+                    extra_pe_fields["coff_symbol_table"] = coff_region
+
+        coff_classified = False
+        if has_overlay and coff_region and coff_region["offset"] == max_section_end:
+            known = coff_region["total_bytes"]
+            unknown = overlay_size - known
+            if unknown >= 0:
+                coff_classified = True
+                extra_pe_fields["known_overlay_bytes"] = known
+                extra_pe_fields["unknown_overlay_bytes"] = unknown
+                if unknown == 0:
+                    slack_type = "PE_COFF_SYMBOL_TABLE_REGION"
+                    diagnostic_note = (
+                        f"Data beyond sections is the declared COFF symbol table "
+                        f"({coff_region['symbol_count']} symbols, {known} bytes including "
+                        f"string table), not unmapped overlay."
+                    )
+                else:
+                    slack_type = "PE_COFF_SYMBOL_TABLE_WITH_TRAILING_SLACK"
+                    diagnostic_note = (
+                        f"Declared COFF symbol table ({known} bytes) is followed by "
+                        f"{unknown} bytes of unmapped trailing data."
+                    )
+
+        if has_overlay and not coff_classified:
             # Check if overlay matches Security Directory region (Certificate Table)
             if sec_dir_size > 0 and sec_dir_rva == max_section_end and sec_dir_size <= overlay_size:
                 if sec_dir_size == overlay_size:
@@ -290,7 +369,185 @@ class BinarySlackInspector:
             "sections": sections_info
         }
         res.update(extra_pe_fields)
+        # Unmapped gaps between covered regions (headers, section raw data,
+        # certificate table, COFF symbol table). Alignment padding is
+        # normally zero; nonzero gap bytes are hidden slack even when the
+        # file ends exactly at the last section (cycle-4 ground truth: a
+        # marker planted between headers and .text was invisible).
+        covered = [(0, min(headers_end, file_size))]
+        for sec in sections_info:
+            if sec["raw_offset"] > 0 and sec["raw_size"] > 0:
+                covered.append((sec["raw_offset"], min(sec["raw_end"], file_size)))
+        if sec_dir_size > 0 and sec_dir_rva > 0:
+            covered.append((sec_dir_rva, min(sec_dir_rva + sec_dir_size, file_size)))
+        if coff_region:
+            covered.append((coff_region["offset"], min(coff_region["end_offset"], file_size)))
+        covered.sort()
+        gaps = []
+        cursor = 0
+        for gap_start, gap_end in covered:
+            if gap_start > cursor:
+                gaps.append((cursor, gap_start))
+            cursor = max(cursor, gap_end)
+        gap_reports = []
+        nonzero_gap_bytes = 0
+        for gap_start, gap_end in gaps:
+            sample_len = min(gap_end - gap_start, cls.MAX_OVERLAY_SAMPLE)
+            with open(file_path, "rb") as f:
+                f.seek(gap_start)
+                sample = f.read(sample_len)
+            nonzero = sum(1 for b in sample if b)
+            nonzero_gap_bytes += nonzero
+            gap_reports.append({
+                "offset": gap_start,
+                "size": gap_end - gap_start,
+                "nonzero_bytes_sampled": nonzero,
+                "sample_truncated": sample_len < gap_end - gap_start,
+            })
+        res["unmapped_gaps"] = gap_reports
+        res["unmapped_gap_bytes"] = sum(g["size"] for g in gap_reports)
+        res["nonzero_gap_bytes_sampled"] = nonzero_gap_bytes
+        if nonzero_gap_bytes > 0 and not has_overlay:
+            res["has_trailing_slack"] = True
+            res["slack_type"] = "PE_UNMAPPED_GAP_SLACK"
+            res["diagnostic_note"] = (
+                f"File ends at the last section, but {nonzero_gap_bytes} nonzero byte(s) "
+                f"sit in {len(gap_reports)} unmapped gap(s) between headers/sections."
+            )
         return res
+
+    @classmethod
+    def inspect_elf_file(cls, file_path: str) -> Dict[str, Any]:
+        """
+        ELF overlay/truncation audit. Structural end is the maximum of the
+        ELF header, program/section header tables, non-NOBITS section file
+        ranges, and segment file ranges. Bytes beyond it are overlay;
+        declared ranges beyond EOF are truncation. Handles ELF32/64 in
+        either endianness; extended section numbering (e_shnum==0 with the
+        real count in section[0].sh_size) is honoured.
+        """
+        cls._authorize_read(file_path)
+        file_size = os.path.getsize(file_path)
+        with open(file_path, "rb") as f:
+            head = f.read(64)
+        if len(head) < 16 or not head.startswith(b"\x7fELF"):
+            return {"status": "error", "error": "Not a valid ELF header."}
+        ei_class, ei_data = head[4], head[5]
+        if ei_class not in (1, 2) or ei_data not in (1, 2):
+            return {"status": "error", "error": f"Invalid ELF class/data encoding ({ei_class}/{ei_data})."}
+        is_64 = ei_class == 2
+        en = "<" if ei_data == 1 else ">"
+        ehsize = 64 if is_64 else 52
+        if file_size < ehsize:
+            return {
+                "status": "anomaly", "format": "ELF64" if is_64 else "ELF32",
+                "file_size": file_size, "is_truncated": True,
+                "missing_bytes_count": ehsize - file_size,
+                "has_trailing_slack": False, "slack_bytes_count": 0,
+                "slack_offset": None, "slack_entropy": 0.0,
+                "slack_type": "TRUNCATED_ELF_HEADER",
+                "diagnostic_note": f"ELF header needs {ehsize} bytes, file has {file_size}.",
+            }
+        if is_64:
+            e_phoff, e_shoff = struct.unpack_from(en + "QQ", head, 0x20)
+            e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHHH", head, 0x34)
+        else:
+            e_phoff, e_shoff = struct.unpack_from(en + "II", head, 0x1C)
+            e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(en + "HHHHH", head, 0x28)
+
+        def read_at(offset: int, size: int) -> bytes:
+            with open(file_path, "rb") as f:
+                f.seek(offset)
+                return f.read(size)
+
+        # Extended numbering: real counts live in section header 0.
+        if e_shoff and e_shentsize and (e_shnum == 0 or e_phnum == 0xFFFF):
+            sh0 = read_at(e_shoff, e_shentsize)
+            if len(sh0) >= (40 if is_64 else 36):
+                if is_64:
+                    sh_size = struct.unpack_from(en + "Q", sh0, 32)[0]
+                    sh_link = struct.unpack_from(en + "I", sh0, 40)[0] if len(sh0) >= 44 else 0
+                else:
+                    sh_size = struct.unpack_from(en + "I", sh0, 20)[0]
+                    sh_link = struct.unpack_from(en + "I", sh0, 24)[0]
+                if e_shnum == 0:
+                    e_shnum = sh_size
+                if e_phnum == 0xFFFF:
+                    e_phnum = sh_link
+
+        structural_end = max(ehsize, e_ehsize or 0)
+        declared_end = structural_end
+        sections_parsed = 0
+        if e_phoff and e_phentsize and e_phnum:
+            declared_end = max(declared_end, e_phoff + e_phentsize * e_phnum)
+            table = read_at(e_phoff, min(e_phentsize * e_phnum, 8 * 1024 * 1024))
+            for i in range(min(e_phnum, len(table) // e_phentsize)):
+                ph = table[i * e_phentsize:(i + 1) * e_phentsize]
+                if is_64 and len(ph) >= 40:
+                    p_offset, p_filesz = struct.unpack_from(en + "QQ", ph, 8)[0], struct.unpack_from(en + "Q", ph, 32)[0]
+                elif not is_64 and len(ph) >= 20:
+                    p_offset, p_filesz = struct.unpack_from(en + "II", ph, 4)[0], struct.unpack_from(en + "I", ph, 16)[0]
+                else:
+                    continue
+                if p_filesz:
+                    declared_end = max(declared_end, p_offset + p_filesz)
+        if e_shoff and e_shentsize and e_shnum:
+            declared_end = max(declared_end, e_shoff + e_shentsize * e_shnum)
+            table = read_at(e_shoff, min(e_shentsize * e_shnum, 16 * 1024 * 1024))
+            for i in range(min(e_shnum, len(table) // e_shentsize)):
+                sh = table[i * e_shentsize:(i + 1) * e_shentsize]
+                if is_64 and len(sh) >= 40:
+                    sh_type = struct.unpack_from(en + "I", sh, 4)[0]
+                    sh_offset, sh_size = struct.unpack_from(en + "QQ", sh, 24)
+                elif not is_64 and len(sh) >= 24:
+                    sh_type = struct.unpack_from(en + "I", sh, 4)[0]
+                    sh_offset, sh_size = struct.unpack_from(en + "II", sh, 16)
+                else:
+                    continue
+                sections_parsed += 1
+                if sh_type != 8 and sh_size:  # SHT_NOBITS occupies no file bytes
+                    declared_end = max(declared_end, sh_offset + sh_size)
+        structural_end = declared_end
+
+        if structural_end > file_size:
+            return {
+                "status": "anomaly", "format": "ELF64" if is_64 else "ELF32",
+                "file_size": file_size, "sections_count": e_shnum,
+                "sections_parsed": sections_parsed,
+                "structural_end_offset": structural_end,
+                "has_trailing_slack": False, "is_truncated": True,
+                "missing_bytes_count": structural_end - file_size,
+                "slack_bytes_count": 0, "slack_offset": None, "slack_entropy": 0.0,
+                "slack_type": "TRUNCATED_ELF_STRUCTURE_OUT_OF_BOUNDS",
+                "diagnostic_note": (
+                    f"Declared ELF structures end at {structural_end}, beyond the "
+                    f"physical file size of {file_size} bytes."
+                ),
+            }
+        overlay_size = file_size - structural_end
+        overlay_bytes = read_at(structural_end, min(overlay_size, cls.MAX_OVERLAY_SAMPLE)) if overlay_size else b""
+        entropy = cls.calculate_entropy(overlay_bytes)
+        if overlay_size == 0:
+            slack_type, note = "CLEAN_EXACT_EOF", "File ends precisely at the last ELF structural boundary."
+        elif not overlay_bytes.strip(b"\x00") and overlay_size <= len(overlay_bytes):
+            slack_type, note = "ELF_ZERO_PADDING_SLACK", f"Overlay contains {overlay_size} zero-padding bytes."
+        elif entropy > 7.0:
+            slack_type, note = "SUSPICIOUS_HIGH_ENTROPY_OVERLAY", f"High-entropy unmapped payload beyond ELF structures ({overlay_size} bytes, entropy={entropy})."
+        else:
+            slack_type, note = "UNMAPPED_ELF_OVERLAY", f"Unmapped data beyond ELF structures ({overlay_size} bytes, entropy={entropy})."
+        return {
+            "status": "ok", "format": "ELF64" if is_64 else "ELF32",
+            "file_size": file_size, "sections_count": e_shnum,
+            "sections_parsed": sections_parsed, "segments_count": e_phnum,
+            "structural_end_offset": structural_end,
+            "max_section_end_offset": structural_end,
+            "has_trailing_slack": overlay_size > 0, "is_truncated": False,
+            "overlay_sample_truncated": overlay_size > len(overlay_bytes),
+            "slack_bytes_count": overlay_size,
+            "slack_offset": structural_end if overlay_size else None,
+            "slack_entropy": entropy, "slack_type": slack_type,
+            "diagnostic_note": note,
+        }
 
     @classmethod
     def find_rtf_root_close_brace(cls, data: bytes) -> Optional[int]:
@@ -636,10 +893,15 @@ class BinarySlackInspector:
             "has_trailing_slack": False,
             "slack_bytes_count": 0,
             "slack_entropy": entropy,
-            "slack_type": "SCAN_INCOMPLETE_TRUNCATED_SAMPLE" if sample_truncated else "CLEAN_EXACT_EOF",
+            # No known structure => no structural EOF boundary exists, so a
+            # clean-EOF verdict would be fabricated (cycle-4: an ELF with a
+            # 37-byte overlay reported CLEAN_EXACT_EOF through this path).
+            "slack_determinable": False,
+            "slack_type": "SCAN_INCOMPLETE_TRUNCATED_SAMPLE" if sample_truncated else "UNKNOWN_STRUCTURE_NO_EOF_BOUNDARY",
             "diagnostic_note": (
                 f"Generic binary stream sample truncated at {len(data)} of {file_size} bytes (entropy={entropy})."
                 if sample_truncated
-                else f"Generic binary stream analyzed ({file_size} bytes, entropy={entropy})."
+                else f"Generic binary stream analyzed ({file_size} bytes, entropy={entropy}); "
+                     "format has no known structural boundary, so trailing slack cannot be determined."
             ),
         }

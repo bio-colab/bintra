@@ -124,6 +124,15 @@ Agent-Native MCP (Model Context Protocol):
 
 Maintenance & Update Commands:
   update            Check and automatically update Bintra to latest commit from GitHub (or 'self-update')
+
+File arguments: canonical --file on every command with a primary file target;
+legacy aliases (--binary/--input/--model/--source/--dmp/--target/positional)
+are kept. Declared exceptions: peer-file diffs (--baseline/--patched,
+--baseline/--target), sig-audit --dir (directory), pointer-scan --target
+(address), hex-input matchers, synthesize-weights (output only).
+Summary views: --summary on inspect, service-audit, driver-audit, dev-list,
+proc-list, hw-audit, net-conns, win-audit, capabilities, triage; omissions
+are declared in the output. Global --compact minifies any JSON output.
 """)
 
 
@@ -221,11 +230,17 @@ def main():
         workspace_arg = None
         if cmd_lower != "ghidra-analyze":
             for flag in ("--file", "-f", "--binary", "-b", "--source", "--input", "--model", "--target", "--dmp"):
-                if flag in sys.argv:
-                    idx = sys.argv.index(flag)
-                    if idx + 1 < len(sys.argv):
-                        target_arg = sys.argv[idx + 1]
+                for arg in sys.argv:
+                    if arg == flag:
+                        idx = sys.argv.index(arg)
+                        if idx + 1 < len(sys.argv):
+                            target_arg = sys.argv[idx + 1]
                         break
+                    if arg.startswith(flag + "="):
+                        target_arg = arg[len(flag) + 1:]
+                        break
+                if target_arg:
+                    break
             if not target_arg and len(sys.argv) >= 3 and not sys.argv[2].startswith("-"):
                 if cmd_lower in ("slack-audit", "overlay-inspect", "inspect-slack", "inspect", "triage", "deobfuscate", "dump"):
                     target_arg = sys.argv[2]
@@ -350,8 +365,8 @@ def _dispatch_cli():
             cmd = "patch-weights"
         elif "-h" in sys.argv or "--help" in sys.argv or "help" in sys.argv:
             print("Bintra Patch Commands:")
-            print("  Binary patching:  bintra patch-binary --binary <path> --offset <offset> --patch-hex <hex>")
-            print("  Weight patching:  bintra patch-weights --model <path> --tensor <name> --operation <op>")
+            print("  Binary patching:  bintra patch-binary --file <path> --offset <offset> --patch-hex <hex>  (--binary/--source kept)")
+            print("  Weight patching:  bintra patch-weights --file <path> --tensor <name> --operation <op>  (--model kept)")
             sys.exit(0)
         else:
             print("Ambiguous command 'patch'. Please specify 'patch-binary' for PE files or 'patch-weights' for model tensors.")
@@ -359,8 +374,11 @@ def _dispatch_cli():
 
     handler = registry.resolve(cmd)
     if handler is None:
-        print(f"Unknown command '{cmd}'. Run 'cli.py help' for usage.")
-        sys.exit(1)
+        import difflib
+        close = difflib.get_close_matches(cmd, registry.COMMANDS, n=3, cutoff=0.6)
+        hint = f" Did you mean: {', '.join(close)}?" if close else ""
+        print(f"Unknown command '{cmd}'.{hint} Run 'bintra help' for usage.", file=sys.stderr)
+        sys.exit(2)
     handler(cmd)
 
 

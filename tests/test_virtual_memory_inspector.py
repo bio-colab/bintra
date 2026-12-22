@@ -316,7 +316,11 @@ class TestVirtualMemoryInspector(unittest.TestCase):
                 self.ReadProcessMemory = MagicMock(side_effect=_rpm)
 
         fake_k32 = FakeKernel32()
+        # Linux now has its own /proc/<pid>/mem reader dispatched on
+        # sys.platform; pin platform so this synthetic ReadProcessMemory
+        # mock exercises the Windows path it was written for.
         with patch.object(VirtualMemoryInspector, "_is_windows", return_value=True), \
+             patch.object(sys, "platform", "win32"), \
              patch.object(ctypes, "windll", MagicMock(kernel32=fake_k32), create=True):
             checked = VirtualMemoryInspector.read_process_memory_checked(
                 pid=self.pid, address=0x500000, size=98304, allow_partial=True

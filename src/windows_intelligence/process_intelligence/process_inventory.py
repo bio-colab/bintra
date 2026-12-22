@@ -6,6 +6,7 @@ constructs parent-child process execution trees, and identifies running instance
 """
 
 import os
+import sys
 import ctypes
 from ctypes import wintypes
 from typing import Dict, Any, List, Optional
@@ -66,9 +67,46 @@ class ProcessInventory:
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         return k32
 
+    @staticmethod
+    def _is_linux() -> bool:
+        return sys.platform.startswith("linux")
+
+    @staticmethod
+    def _linux_stat(pid: int) -> Optional[Dict[str, Any]]:
+        """Parse /proc/<pid>/stat. comm may contain spaces and parentheses."""
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+        except OSError:
+            return None
+        lparen, rparen = raw.find("("), raw.rfind(")")
+        if lparen < 0 or rparen < 0:
+            return None
+        rest = raw[rparen + 2:].split()
+        # rest[0] is field 3 (state); field N is rest[N-3].
+        try:
+            return {
+                "comm": raw[lparen + 1:rparen],
+                "state": rest[0],
+                "parent_process_id": int(rest[1]),
+                "session_id": int(rest[3]),
+                "thread_count": int(rest[17]),
+                "start_time_ticks": int(rest[19]),
+                "virtual_size_bytes": int(rest[20]),
+                "rss_pages": int(rest[21]),
+            }
+        except (IndexError, ValueError):
+            return None
+
     @classmethod
     def get_process_image_path(cls, pid: int) -> Optional[str]:
         """Resolves the authoritative full image path on disk for a given PID via SafeProcessAccess."""
+        if cls._is_linux():
+            try:
+                path = os.readlink(f"/proc/{pid}/exe")
+            except OSError:
+                return None
+            return path[: -len(" (deleted)")] if path.endswith(" (deleted)") else path
         try:
             from security import SafeProcessAccess
             safe_path = SafeProcessAccess.query_process_image_path(pid)
@@ -95,8 +133,39 @@ class ProcessInventory:
             k32.CloseHandle(h_proc)
 
     @classmethod
+    def _enumerate_processes_linux(cls, resolve_paths: bool, max_processes: int) -> List[Dict[str, Any]]:
+        processes = []
+        try:
+            entries = sorted((e for e in os.listdir("/proc") if e.isdigit()), key=int)
+        except OSError:
+            return []
+        for entry in entries:
+            if len(processes) >= max_processes:
+                break
+            pid = int(entry)
+            stat = cls._linux_stat(pid)
+            if stat is None:
+                continue
+            image_path = cls.get_process_image_path(pid) if resolve_paths else None
+            exe_name = os.path.basename(image_path) if image_path else stat["comm"]
+            processes.append({
+                "process_id": pid,
+                "parent_process_id": stat["parent_process_id"],
+                "executable_name": exe_name,
+                "image_path": image_path,
+                "thread_count": stat["thread_count"],
+                "state": stat["state"],
+                "session_id": stat["session_id"],
+                "platform": "linux",
+                "audit_method": "LINUX_PROC_STAT",
+            })
+        return processes
+
+    @classmethod
     def enumerate_processes(cls, resolve_paths: bool = True, max_processes: int = 512) -> List[Dict[str, Any]]:
         """Enumerates active processes with PIDs, Parent PIDs, thread counts, and image paths."""
+        if cls._is_linux():
+            return cls._enumerate_processes_linux(resolve_paths, max_processes)
         k32 = cls._get_kernel32()
         if not k32:
             return []

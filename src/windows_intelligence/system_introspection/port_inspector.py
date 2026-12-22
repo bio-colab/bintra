@@ -55,6 +55,178 @@ class PortInspector:
         2: "TWOSTOPBITS (2.0)"
     }
 
+
+    _LINUX_SERIAL_PREFIXES = ("ttyS", "ttyUSB", "ttyACM", "ttyAMA", "ttyO", "ttyXRUSB", "rfcomm")
+
+    @classmethod
+    def _audit_serial_ports_linux(cls, include_modem_status=False, target_port=None):
+        """Serial devices from /dev and /sys/class/tty. A tty with no backing
+        device link (console, ptmx, virtual terminals) is not a serial port."""
+        ports = []
+        inaccessible = 0
+        try:
+            tty_entries = sorted(os.listdir("/sys/class/tty"))
+        except OSError:
+            tty_entries = []
+            inaccessible += 1
+        for entry in tty_entries:
+            if not entry.startswith(cls._LINUX_SERIAL_PREFIXES):
+                continue
+            dev_path = f"/dev/{entry}"
+            if target_port and target_port not in (entry, dev_path):
+                continue
+            sysfs = f"/sys/class/tty/{entry}"
+            driver = None
+            try:
+                driver = os.path.basename(os.readlink(os.path.join(sysfs, "device", "driver")))
+            except OSError:
+                pass
+            # ttyS sysfs entries are pre-registered placeholders: the kernel
+            # creates ttyS0..ttyS31 whether or not a UART exists. The sysfs
+            # "type" attribute is the detected UART type; 0 (PORT_UNKNOWN)
+            # means no hardware was detected (cycle-2 ground truth on this
+            # VM: 31 of 32 ttyS entries have type=0, 28 also port=0x0/irq=0,
+            # and none has a /dev node). Such entries must not be counted
+            # or classified as physical UARTs.
+            uart_type = None
+            if entry.startswith("ttyS"):
+                try:
+                    with open(os.path.join(sysfs, "type")) as _tf:
+                        uart_type = int(_tf.read().strip())
+                except (OSError, ValueError):
+                    uart_type = None
+            is_placeholder = entry.startswith("ttyS") and uart_type == 0
+            if entry.startswith("ttyUSB"):
+                ptype = "USB_SERIAL_PORT"
+            elif entry.startswith("ttyACM"):
+                ptype = "USB_CDC_ACM_PORT"
+            elif entry.startswith("rfcomm"):
+                ptype = "BLUETOOTH_SERIAL_PORT"
+            elif is_placeholder:
+                ptype = "UNDETECTED_UART_PLACEHOLDER"
+            elif entry.startswith("ttyS"):
+                ptype = "STANDARD_PHYSICAL_UART"
+            else:
+                ptype = "SOC_UART_PORT"
+            info = {
+                "port_name": dev_path,
+                "device_map_path": sysfs,
+                "port_type": ptype,
+                "is_virtual_or_usb": entry.startswith(("ttyUSB", "ttyACM", "rfcomm")),
+                "driver": driver,
+                "device_node_exists": os.path.exists(dev_path),
+                "uart_type_code": uart_type,
+                "is_undetected_placeholder": is_placeholder,
+            }
+            if include_modem_status:
+                info["comm_state"] = cls.inspect_comm_status(dev_path)
+            ports.append(info)
+            if len(ports) >= 256:
+                break
+        placeholders = sum(1 for p in ports if p.get("is_undetected_placeholder"))
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_SYSFS_TTY_AND_DEV",
+            # total_ports counts detected ports only; undetected ttyS
+            # placeholders are listed for transparency but counted apart.
+            "total_ports": len(ports) - placeholders,
+            "detected_ports_count": len(ports) - placeholders,
+            "undetected_placeholder_count": placeholders,
+            "ports": ports,
+            "inaccessible_count": inaccessible,
+            "epistemic_classification": "LINUX_SYSFS_TTY",
+        }
+
+    @classmethod
+    def _audit_parallel_ports_linux(cls):
+        ports = []
+        for root, prefixes in (("/dev", ("lp",)), ("/sys/class/parport", ("parport",))):
+            try:
+                entries = sorted(os.listdir(root))
+            except OSError:
+                continue
+            for entry in entries:
+                if any(entry.startswith(p) and entry[len(p):].isdigit() for p in prefixes):
+                    ports.append({
+                        "port_name": os.path.join(root, entry),
+                        "device_map_path": os.path.join(root, entry),
+                    })
+        # /dev/lp0 and /sys/class/parport/parport0 describe the same port
+        seen = set()
+        unique = []
+        for port in ports:
+            num = "".join(ch for ch in os.path.basename(port["port_name"]) if ch.isdigit())
+            if num in seen:
+                continue
+            seen.add(num)
+            unique.append(port)
+        return {
+            "status": "success",
+            "platform": sys.platform,
+            "audit_method": "LINUX_DEV_AND_SYSFS_PARPORT",
+            "total_ports": len(unique),
+            "ports": unique,
+        }
+
+    @classmethod
+    def _inspect_comm_status_linux(cls, port_name: str) -> Dict[str, Any]:
+        """termios line config + TIOCMGET modem pins, opened non-blocking
+        with O_NOCTTY so the port is never claimed or reset."""
+        import fcntl
+        import struct
+        import termios
+        path = port_name if port_name.startswith("/dev/") else f"/dev/{port_name}"
+        if not os.path.exists(path):
+            return {"accessible": False, "is_busy_or_locked": False,
+                    "message": f"Port device does not exist: {path}",
+                    "audit_method": "LINUX_TERMIOS"}
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        except OSError as exc:
+            return {"accessible": False,
+                    "is_busy_or_locked": exc.errno in (13, 16),
+                    "errno": exc.errno,
+                    "message": f"open failed: {exc.strerror}",
+                    "audit_method": "LINUX_TERMIOS"}
+        try:
+            res: Dict[str, Any] = {"accessible": True, "is_busy_or_locked": False,
+                                   "audit_method": "LINUX_TERMIOS"}
+            try:
+                attrs = termios.tcgetattr(fd)
+                ispeed, ospeed = attrs[4], attrs[5]
+                baud = termios.B38400 and ospeed
+                res["line_config"] = {
+                    "baud_rate": baud,
+                    "input_speed_code": ispeed,
+                    "output_speed_code": ospeed,
+                    "data_bits": {termios.CS5: 5, termios.CS6: 6,
+                                  termios.CS7: 7, termios.CS8: 8}.get(
+                                      attrs[2] & termios.CSIZE),
+                    "parity": ("EVENPARITY" if attrs[2] & termios.PARENB
+                               and not attrs[2] & termios.PARODD else
+                               "ODDPARITY" if attrs[2] & termios.PARENB else "NOPARITY"),
+                    "stop_bits": "TWOSTOPBITS (2.0)" if attrs[2] & termios.CSTOPB
+                                 else "ONESTOPBIT (1.0)",
+                }
+            except Exception as exc:
+                res["line_config_error"] = str(exc)
+            try:
+                raw = fcntl.ioctl(fd, termios.TIOCMGET, struct.pack("I", 0))
+                val = struct.unpack("I", raw)[0]
+                res["modem_status_pins"] = {
+                    "clear_to_send_cts": bool(val & termios.TIOCM_CTS),
+                    "data_set_ready_dsr": bool(val & termios.TIOCM_DSR),
+                    "ring_indicator_ri": bool(val & termios.TIOCM_RI),
+                    "carrier_detect_dcd": bool(val & termios.TIOCM_CD),
+                    "raw_modem_status": hex(val),
+                }
+            except Exception as exc:
+                res["modem_status_error"] = str(exc)
+            return res
+        finally:
+            os.close(fd)
+
     @classmethod
     def audit_serial_ports(
         cls,
@@ -65,6 +237,9 @@ class PortInspector:
         Enumerates all active COM ports registered in the Windows kernel device map.
         Correlates each port with its PnP device instance and USB bridge controller identity.
         """
+        if sys.platform.startswith("linux"):
+            return cls._audit_serial_ports_linux(
+                include_modem_status=include_modem_status, target_port=target_port)
         if os.name != "nt":
             return {
                 "status": "not_applicable",
@@ -142,6 +317,8 @@ class PortInspector:
         """
         Enumerates legacy IEEE 1284 parallel printer ports (LPT1, LPT2) registered on the host.
         """
+        if sys.platform.startswith("linux"):
+            return cls._audit_parallel_ports_linux()
         if os.name != "nt":
             return {
                 "status": "not_applicable",
@@ -194,6 +371,8 @@ class PortInspector:
         modem status pin voltages (CTS, DSR, RING, DCD) for a specific COM port.
         Uses GENERIC_READ and OPEN_EXISTING without altering hardware state.
         """
+        if sys.platform.startswith("linux"):
+            return cls._inspect_comm_status_linux(port_name)
         if os.name != "nt":
             return {"status": "not_applicable"}
 
@@ -301,11 +480,12 @@ class PortInspector:
             k32.CloseHandle(handle)
 
     @classmethod
-    def audit_all_ports(cls, include_modem_status: bool = False) -> Dict[str, Any]:
+    def audit_all_ports(cls, include_modem_status: bool = False,
+                        target_port: Optional[str] = None) -> Dict[str, Any]:
         """
         Unified audit combining serial COM ports, parallel ports, and detected hardware controllers.
         """
-        if os.name != "nt":
+        if os.name != "nt" and not sys.platform.startswith("linux"):
             return {
                 "status": "not_applicable",
                 "host_os": sys.platform,
@@ -317,8 +497,16 @@ class PortInspector:
                 "parallel_ports": [],
             }
 
-        ser = cls.audit_serial_ports(include_modem_status=include_modem_status)
+        # Cycle-5 ground truth: --port/--port_name was silently ignored in
+        # the default "all" mode (CLI and MCP), returning every port.
+        ser = cls.audit_serial_ports(include_modem_status=include_modem_status,
+                                     target_port=target_port)
         par = cls.audit_parallel_ports()
+        par_ports = par.get("ports", [])
+        if target_port:
+            par_ports = [p for p in par_ports
+                         if target_port in (p.get("port_name"),
+                                            p.get("port_name", "").rsplit("/", 1)[-1])]
 
         issues = [{"source": name, "status": data["status"],
                    "detail": data.get("message") or data.get("pnp_enrichment_error")}
@@ -328,10 +516,14 @@ class PortInspector:
             "status": "partial" if issues else "success",
             "issues": issues,
             "host_os": sys.platform,
+            **({"audit_method": "LINUX_SYSFS_TTY_AND_DEV"}
+               if sys.platform.startswith("linux") else {}),
             "serial_ports_count": ser.get("total_ports", 0),
+            "undetected_placeholder_count": ser.get("undetected_placeholder_count", 0),
             "serial_ports": ser.get("ports", []),
-            "parallel_ports_count": par.get("total_ports", 0),
-            "parallel_ports": par.get("ports", []),
+            "target_port": target_port,
+            "parallel_ports_count": len(par_ports),
+            "parallel_ports": par_ports,
         }
 
     # --- Private Helpers ---

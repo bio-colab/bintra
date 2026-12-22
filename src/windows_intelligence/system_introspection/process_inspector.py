@@ -76,6 +76,8 @@ class ProcessMitigationInspector:
         Defaults to inspecting the current process if both process_handle and pid are omitted.
         """
         if os.name != "nt":
+            if sys.platform.startswith("linux"):
+                return cls._inspect_process_linux(pid or os.getpid())
             return {
                 "status": "not_applicable",
                 "platform": sys.platform,
@@ -169,6 +171,111 @@ class ProcessMitigationInspector:
                 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
                 kernel32.CloseHandle.restype = wintypes.BOOL
                 kernel32.CloseHandle(handle)
+
+    @classmethod
+    def _inspect_process_linux(cls, target_pid: int) -> Dict[str, Any]:
+        """Linux equivalents, named honestly: NX/W^X from maps, ASLR from
+        randomize_va_space, no CFG equivalent. Token fields become uid/gid,
+        capabilities, NoNewPrivs and seccomp from /proc/<pid>/status."""
+        status: Dict[str, str] = {}
+        try:
+            with open(f"/proc/{target_pid}/status", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        status[k.strip()] = v.strip()
+        except FileNotFoundError:
+            return {"status": "error", "pid": target_pid,
+                    "error": f"Process PID {target_pid} is not running (no /proc/{target_pid}/status)."}
+        except PermissionError as exc:
+            return {"status": "error", "pid": target_pid,
+                    "error": f"ACCESS_DENIED reading /proc/{target_pid}/status: {exc}"}
+
+        wx_regions = 0
+        stack_executable = False
+        maps_readable = True
+        try:
+            with open(f"/proc/{target_pid}/maps", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split(None, 5)
+                    if len(parts) < 2:
+                        continue
+                    perms = parts[1]
+                    pathname = parts[5].strip() if len(parts) > 5 else ""
+                    if "w" in perms and "x" in perms:
+                        wx_regions += 1
+                    if pathname.startswith("[stack") and "x" in perms:
+                        stack_executable = True
+        except OSError:
+            maps_readable = False
+
+        aslr_level = None
+        try:
+            with open("/proc/sys/kernel/randomize_va_space", encoding="utf-8") as fh:
+                aslr_level = int(fh.read().strip())
+        except (OSError, ValueError):
+            pass
+
+        def _kb(field: str) -> int:
+            try:
+                return int(status.get(field, "0").split()[0]) * 1024
+            except (IndexError, ValueError):
+                return 0
+
+        uid = status.get("Uid", "").split()
+        gid = status.get("Gid", "").split()
+        mitigations = {
+            "dep": {
+                "enabled": maps_readable and wx_regions == 0 and not stack_executable,
+                "linux_equivalent": "NX / W^X observed in /proc maps",
+                "wx_regions_count": wx_regions if maps_readable else None,
+                "stack_executable": stack_executable if maps_readable else None,
+                "maps_readable": maps_readable,
+            },
+            "aslr": {
+                "enabled": bool(aslr_level),
+                "linux_equivalent": "kernel.randomize_va_space",
+                "randomize_va_space": aslr_level,
+                "full_randomization": aslr_level == 2,
+            },
+            "cfg": {
+                "enabled": False,
+                "linux_equivalent": None,
+                "note": "No Control Flow Guard equivalent is reported on Linux; "
+                        "CFI depends on per-binary instrumentation not visible in /proc.",
+            },
+        }
+        security = {
+            "uid_real": int(uid[0]) if uid else None,
+            "uid_effective": int(uid[1]) if len(uid) > 1 else None,
+            "gid_real": int(gid[0]) if gid else None,
+            "gid_effective": int(gid[1]) if len(gid) > 1 else None,
+            "is_elevated_admin": bool(uid and len(uid) > 1 and uid[1] == "0"),
+            "capabilities_effective": status.get("CapEff"),
+            "no_new_privs": status.get("NoNewPrivs") == "1",
+            "seccomp_mode": status.get("Seccomp"),
+            "integrity_level": "Linux uid/gid + capabilities (no Windows integrity level)",
+        }
+        rss = _kb("VmRSS")
+        memory = {
+            "working_set_bytes": rss,
+            "working_set_mb": round(rss / (1024 * 1024), 2),
+            "peak_working_set_mb": round(_kb("VmHWM") / (1024 * 1024), 2),
+            "pagefile_usage_mb": round(_kb("VmSwap") / (1024 * 1024), 2),
+            "virtual_size_mb": round(_kb("VmSize") / (1024 * 1024), 2),
+            "rss_anon_mb": round(_kb("RssAnon") / (1024 * 1024), 2),
+            "rss_file_mb": round(_kb("RssFile") / (1024 * 1024), 2),
+        }
+        return {
+            "status": "success",
+            "platform": "linux",
+            "audit_method": "LINUX_PROC_STATUS_AND_MAPS",
+            "pid": target_pid,
+            "is_current_process": target_pid == os.getpid(),
+            "mitigations": mitigations,
+            "security_token": security,
+            "memory": memory,
+        }
 
     @classmethod
     def _get_token_integrity(cls, process_handle: int) -> Dict[str, Any]:

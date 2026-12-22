@@ -387,7 +387,7 @@ class TestOrchestrationCapabilities(unittest.TestCase):
             {"name": "bintra_list_capabilities", "arguments": {"include_runtime_probe": True}}
         )
         caps = json.loads(caps_resp["content"][0]["text"])
-        self.assertEqual(caps["total_tools"], 51)
+        self.assertEqual(caps["total_tools"], 52)
         self.assertIn("runtime_probe", caps)
         self.assertIn("policy_fingerprint", caps)
         self.assertIn("domains", caps["runtime_probe"])

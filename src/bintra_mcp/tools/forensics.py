@@ -3,7 +3,7 @@ import os
 from typing import Any, Dict
 
 
-from bintra_mcp.config import GHIDRA_REQUIRED_TOOLS, WINDOWS_NATIVE_TOOLS, WORKFLOW_PLAYBOOKS
+from bintra_mcp.config import GHIDRA_REQUIRED_TOOLS, LINUX_SUPPORTED_TOOLS, WINDOWS_NATIVE_TOOLS, WORKFLOW_PLAYBOOKS
 from bintra_mcp.tool_schemas import TOOLS_REGISTRY
 from bintra_mcp.tools._common import parse_int_arg
 
@@ -194,30 +194,60 @@ class ForensicsToolsMixin:
         from windows_intelligence.evidence_engine.binary_slack_inspector import BinarySlackInspector
         return BinarySlackInspector.inspect_file(args["file_path"])
 
+    def _tool_task_memory(self, name: str, args: Dict[str, Any]) -> Any:
+        """bintra_task_memory: recall or record per-target task context."""
+        import task_memory as tm
+        key = tm.target_key(args["file_path"])
+        if args.get("action") == "record":
+            entry = tm.record(key, args["kind"], args["text"], "mcp")
+            return {"status": "ok", "recorded": entry}
+        return {"status": "ok", **tm.recall(key)}
+
     def _tool_list_capabilities(self, name: str, args: Dict[str, Any]) -> Any:
-        """bintra_list_capabilities"""
+        """bintra_list_capabilities
+
+        Summary negotiation (roadmap item 4): a client that only needs
+        the tool inventory passes summary=true and gets
+        name/environment/access_mode/host_supported per tool with
+        summary/descriptions_omitted declared, mirroring CLI
+        `capabilities --summary` (19,064B -> ~6.1KB measured). Default
+        (no summary) is byte-for-byte the historical full manifest.
+        """
         import platform as _plat
         p_filter = args.get("platform_filter", "all")
+        summary = bool(args.get("summary"))
         entries = []
         for t in TOOLS_REGISTRY:
             t_name = t["name"]
             sec = self.TOOL_SECURITY_METADATA.get(t_name, ("unknown", "READ", None))
+            on_linux = _plat.system() == "Linux"
             env = (
-                "windows_native"
+                "cross_platform"
+                if on_linux and t_name in LINUX_SUPPORTED_TOOLS
+                else "windows_native"
                 if t_name in WINDOWS_NATIVE_TOOLS
                 else ("ghidra_required" if t_name in GHIDRA_REQUIRED_TOOLS else "cross_platform")
             )
             if p_filter != "all" and env != p_filter:
                 continue
             compact_caps = bool(args.get("compact")) or (os.environ.get("BINTRA_COMPACT_OUTPUT") == "1")
-            entry = {
-                "name": t_name,
-                "environment": env,
-                "capability": sec[0],
-                "access_mode": sec[1],
-            }
-            if not compact_caps:
-                entry["description"] = t.get("description", "")
+            if summary:
+                entry = {
+                    "name": t_name,
+                    "environment": env,
+                    "access_mode": sec[1],
+                    "host_supported": env != "windows_native" or not on_linux,
+                }
+            else:
+                entry = {
+                    "name": t_name,
+                    "environment": env,
+                    "capability": sec[0],
+                    "access_mode": sec[1],
+                    "host_supported": env != "windows_native" or not on_linux,
+                }
+                if not compact_caps:
+                    entry["description"] = t.get("description", "")
             entries.append(entry)
         res: Dict[str, Any] = {
             "status": "ok",
@@ -231,6 +261,9 @@ class ForensicsToolsMixin:
                 "version_diff": ["bintra_binary_diff"]
             }
         }
+        if summary:
+            res["summary"] = True
+            res["descriptions_omitted"] = True
         if bool(args.get("include_runtime_probe", False)):
             from orchestration import RuntimeCapabilityProbe, compute_policy_fingerprint
             from security import ExecutionGuard

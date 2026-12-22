@@ -8,6 +8,7 @@ Strictly read-only; governed by ExecutionGuard and Capability.PROCESS_QUERY.
 """
 
 import os
+import sys
 import math
 import time
 import uuid
@@ -204,6 +205,8 @@ class ProcessMemoryMapSnapshot:
         self.architecture = architecture
         self.timestamp = time.time()
         self.is_simulated = is_simulated
+        self.platform: Optional[str] = None
+        self.audit_method: Optional[str] = None
         self.regions: List[ProcessMemoryRegion] = []
         self.modules: List[Dict[str, Any]] = []
 
@@ -290,7 +293,7 @@ class ProcessMemoryMapSnapshot:
                 "status": "FAULT_KERNEL_BOUNDARY",
                 "category": "KERNEL_SPACE",
                 "is_accessible": False,
-                "description": "Address resides in Windows Kernel virtual memory space; user-mode access strictly prohibited by hardware ring protection."
+                "description": "Address resides above the user-mode boundary in kernel virtual memory space; user-mode access is prohibited."
             }
 
         # 3. Locate containing memory region
@@ -336,6 +339,10 @@ class ProcessMemoryMapSnapshot:
             "summary": self.compute_summary(),
             "module_count": len(self.modules),
         }
+        if self.platform:
+            res["platform"] = self.platform
+        if self.audit_method:
+            res["audit_method"] = self.audit_method
         if self.is_simulated:
             res["notice"] = "Non-Windows NT or unprivileged host environment; memory layout is synthetic/simulated."
         if include_regions:
@@ -368,7 +375,9 @@ class VirtualMemoryInspector:
         )
 
         if not cls._is_windows():
-            # Graceful cross-platform synthetic fallback for CI/Linux
+            if sys.platform.startswith("linux"):
+                return cls._inspect_process_linux(pid, include_free=include_free)
+            # Graceful cross-platform synthetic fallback for CI/other platforms
             snapshot = ProcessMemoryMapSnapshot(
                 pid=pid,
                 process_name=f"simulated_{pid}.exe",
@@ -488,6 +497,147 @@ class VirtualMemoryInspector:
         finally:
             k32.CloseHandle(h_proc)
 
+        return snapshot
+
+    @staticmethod
+    def _linux_protect(perms: str) -> int:
+        r, w, x = "r" in perms, "w" in perms, "x" in perms
+        if x and w:
+            return PAGE_EXECUTE_READWRITE
+        if x and r:
+            return PAGE_EXECUTE_READ
+        if x:
+            return PAGE_EXECUTE
+        if w:
+            return PAGE_READWRITE
+        if r:
+            return PAGE_READONLY
+        return PAGE_NOACCESS
+
+    @classmethod
+    def _linux_maps(cls, pid: int) -> List[Dict[str, Any]]:
+        records = []
+        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split(None, 5)
+                if len(parts) < 5:
+                    continue
+                try:
+                    start_s, end_s = parts[0].split("-", 1)
+                    start, end = int(start_s, 16), int(end_s, 16)
+                    offset = int(parts[2], 16)
+                except ValueError:
+                    continue
+                records.append({
+                    "start": start, "end": end, "perms": parts[1],
+                    "offset": offset,
+                    "pathname": parts[5].strip() if len(parts) > 5 else "",
+                })
+        return records
+
+    @classmethod
+    def _inspect_process_linux(cls, pid: int, include_free: bool = False) -> ProcessMemoryMapSnapshot:
+        """Real Linux VAD equivalent from /proc/<pid>/maps. No simulation.
+
+        Permission failures raise PermissionError; a dead pid raises
+        ProcessLookupError. Categories mirror the Windows vocabulary where
+        the meaning carries over, with Linux specials named as themselves.
+        """
+        try:
+            maps = cls._linux_maps(pid)
+        except FileNotFoundError:
+            raise ProcessLookupError(f"Process PID {pid} is not running (no /proc/{pid}/maps).")
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Failed to read /proc/{pid}/maps (ACCESS_DENIED). "
+                f"Linux ptrace scope (yama) limits inspection to descendants "
+                f"of the tracer unless CAP_SYS_PTRACE is held; same-user is "
+                f"not sufficient: {exc}")
+
+        proc_name = f"pid_{pid}"
+        try:
+            with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as fh:
+                proc_name = fh.read().strip() or proc_name
+        except OSError:
+            pass
+        exe_path = None
+        try:
+            exe_path = os.readlink(f"/proc/{pid}/exe")
+            if exe_path.endswith(" (deleted)"):
+                exe_path = exe_path[: -len(" (deleted)")]
+        except OSError:
+            pass
+
+        import platform as _platform
+        arch = "x86-64" if _platform.machine() in ("x86_64", "AMD64") else _platform.machine()
+        snapshot = ProcessMemoryMapSnapshot(pid=pid, process_name=proc_name, architecture=arch)
+        snapshot.platform = "linux"
+        snapshot.audit_method = "LINUX_PROC_MAPS"
+        snapshot.modules = cls._enumerate_modules(pid)
+
+        # Allocation base per file: lowest mapping start of that pathname.
+        file_bases: Dict[str, int] = {}
+        for m in maps:
+            if m["pathname"].startswith("/"):
+                cur = file_bases.get(m["pathname"])
+                file_bases[m["pathname"]] = m["start"] if cur is None else min(cur, m["start"])
+
+        for m in maps:
+            start, end, perms, pathname = m["start"], m["end"], m["perms"], m["pathname"]
+            protect = cls._linux_protect(perms)
+            shared = "s" in perms
+            if pathname.startswith("/"):
+                mem_type = MEM_IMAGE if pathname == exe_path or ".so" in os.path.basename(pathname) else MEM_MAPPED
+                alloc_base = file_bases.get(pathname, start)
+                mod_name = os.path.basename(pathname)
+                if mem_type == MEM_IMAGE:
+                    if m["offset"] == 0 and "x" not in perms and "w" not in perms:
+                        category, section = "IMAGE_HEADER", "HEADERS"
+                    elif "x" in perms:
+                        category, section = "IMAGE_TEXT", ".text"
+                    elif "w" in perms:
+                        category, section = "IMAGE_DATA", ".data"
+                    else:
+                        category, section = "IMAGE_RDATA", ".rdata"
+                else:
+                    category, section = "MAPPED_FILE", None
+                rva = start - alloc_base
+            elif pathname == "[heap]":
+                mem_type, alloc_base, mod_name = MEM_PRIVATE, start, None
+                category, section, rva = "HEAP", None, None
+            elif pathname.startswith("[stack"):
+                mem_type, alloc_base, mod_name = MEM_PRIVATE, start, None
+                category, section, rva = "STACK", None, None
+            elif pathname in ("[vdso]", "[vvar]", "[vsyscall]"):
+                mem_type, alloc_base, mod_name = MEM_MAPPED, start, None
+                category, section, rva = pathname.strip("[]").upper(), None, None
+            elif pathname.startswith("["):
+                mem_type, alloc_base, mod_name = MEM_PRIVATE, start, None
+                category, section, rva = pathname.strip("[]").upper().replace(":", "_"), None, None
+            else:
+                mem_type = MEM_MAPPED if shared else MEM_PRIVATE
+                alloc_base, mod_name, section, rva = start, None, None, None
+                if "x" in perms and "w" in perms:
+                    category = "JIT_OR_DYNAMIC_CODE"
+                elif mem_type == MEM_MAPPED:
+                    category = "MAPPED_FILE"
+                else:
+                    category = "HEAP"
+
+            snapshot.add_region(ProcessMemoryRegion(
+                base_address=start,
+                allocation_base=alloc_base,
+                region_size=end - start,
+                state=MEM_COMMIT,
+                protect=protect,
+                alloc_protect=protect,
+                mem_type=mem_type,
+                category=category,
+                module_name=mod_name,
+                module_path=pathname if pathname.startswith("/") else None,
+                section_name=section,
+                rva=rva,
+            ))
         return snapshot
 
     _MODULE_SECTIONS_CACHE: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
@@ -612,6 +762,29 @@ class VirtualMemoryInspector:
     @classmethod
     def _enumerate_modules(cls, pid: int) -> List[Dict[str, Any]]:
         """Collects loaded module address bounds via Toolhelp32 snapshot."""
+        if sys.platform.startswith("linux"):
+            try:
+                maps = cls._linux_maps(pid)
+            except OSError:
+                return []
+            by_path: Dict[str, Dict[str, Any]] = {}
+            for m in maps:
+                path = m["pathname"]
+                if not path.startswith("/"):
+                    continue
+                if path.endswith(" (deleted)"):
+                    path = path[: -len(" (deleted)")]
+                entry = by_path.get(path)
+                if entry is None:
+                    by_path[path] = {"name": os.path.basename(path), "path": path,
+                                     "base_address": m["start"], "end": m["end"]}
+                else:
+                    entry["base_address"] = min(entry["base_address"], m["start"])
+                    entry["end"] = max(entry["end"], m["end"])
+            return [{"name": e["name"], "path": e["path"],
+                     "base_address": e["base_address"],
+                     "size": e["end"] - e["base_address"]}
+                    for e in sorted(by_path.values(), key=lambda e: e["base_address"])]
         if not cls._is_windows():
             return []
 
@@ -720,7 +893,19 @@ class VirtualMemoryInspector:
 
     @classmethod
     def _get_process_start_time(cls, pid: int) -> Optional[int]:
-        """Returns Win32 FILETIME process creation timestamp as a 64-bit integer to guard against PID reuse."""
+        """Returns Win32 FILETIME process creation timestamp as a 64-bit integer to guard against PID reuse.
+
+        On Linux returns /proc/<pid>/stat starttime (clock ticks since boot),
+        which serves the same PID-reuse identity purpose within a boot.
+        """
+        if sys.platform.startswith("linux"):
+            try:
+                with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read()
+                rest = raw[raw.rfind(")") + 2:].split()
+                return int(rest[19])
+            except (OSError, IndexError, ValueError):
+                return None
         if not cls._is_windows():
             return None
         try:
@@ -759,6 +944,69 @@ class VirtualMemoryInspector:
         return None
 
     @classmethod
+    def _read_process_memory_linux(
+        cls, pid: int, address: int, size: int, allow_partial: bool = True
+    ) -> Dict[str, Any]:
+        """Chunked read-only /proc/<pid>/mem reader with the same result
+        contract as the Windows path. Permission failures raise
+        PermissionError; unreadable spans stop the read and are reported,
+        never padded with fabricated zeros."""
+        try:
+            fd = os.open(f"/proc/{pid}/mem", os.O_RDONLY)
+        except FileNotFoundError:
+            raise ProcessLookupError(f"Process PID {pid} is not running (no /proc/{pid}/mem).")
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Failed to open /proc/{pid}/mem (ACCESS_DENIED). Linux ptrace "
+                f"scope (yama) limits memory reads to descendants of the "
+                f"tracer unless CAP_SYS_PTRACE is held; same-user is not "
+                f"sufficient: {exc}")
+        CHUNK_SIZE = 64 * 1024
+        out_buf = bytearray()
+        failed_addr: Optional[int] = None
+        try:
+            cur_addr, bytes_left = address, size
+            while bytes_left > 0:
+                to_read = min(bytes_left, CHUNK_SIZE)
+                try:
+                    chunk = os.pread(fd, to_read, cur_addr)
+                except (OSError, OverflowError):
+                    # OverflowError: address above the signed off_t range
+                    # (e.g. the [vsyscall] page at 0xffffffffff600000);
+                    # an unreadable span, reported like any failed read.
+                    failed_addr = cur_addr
+                    break
+                if not chunk:
+                    failed_addr = cur_addr
+                    break
+                out_buf.extend(chunk)
+                if len(chunk) < to_read:
+                    failed_addr = cur_addr + len(chunk)
+                    break
+                cur_addr += to_read
+                bytes_left -= to_read
+        finally:
+            os.close(fd)
+
+        total_read = len(out_buf)
+        base = {"bytes_requested": size, "bytes_read": total_read,
+                "platform": "linux", "audit_method": "LINUX_PROC_MEM"}
+        if total_read == 0:
+            return {"status": "error", "data": None, "is_partial": False,
+                    "first_failed_address": f"0x{(failed_addr if failed_addr is not None else address):X}",
+                    **base}
+        if total_read < size:
+            if not allow_partial:
+                return {"status": "partial_aborted", "data": None, "is_partial": True,
+                        "first_failed_address": f"0x{(failed_addr if failed_addr is not None else address + total_read):X}",
+                        **base}
+            return {"status": "partial", "data": bytes(out_buf), "is_partial": True,
+                    "first_failed_address": f"0x{(failed_addr if failed_addr is not None else address + total_read):X}",
+                    **base}
+        return {"status": "success", "data": bytes(out_buf), "is_partial": False,
+                "first_failed_address": None, **base}
+
+    @classmethod
     def _read_process_memory_raw(
         cls,
         pid: int,
@@ -780,6 +1028,8 @@ class VirtualMemoryInspector:
                 "is_partial": False,
                 "first_failed_address": None,
             }
+        if sys.platform.startswith("linux"):
+            return cls._read_process_memory_linux(pid, address, size, allow_partial)
         if not cls._is_windows():
             return {
                 "status": "not_applicable",
@@ -1125,7 +1375,8 @@ class ProcessMemoryScanner:
         candidates: List[Dict[str, Any]] = []
         target_regions = [
             r for r in snap.regions
-            if r.state == MEM_COMMIT and (not writable_only or r.is_writable()) and not r.is_guard_page()
+            if r.state == MEM_COMMIT and r.is_readable()
+            and (not writable_only or r.is_writable()) and not r.is_guard_page()
         ]
 
         SCAN_WINDOW = 4 * 1024 * 1024  # 4 MB bounded streaming window
@@ -1207,7 +1458,11 @@ class ProcessMemoryScanner:
                             (val,) = struct.unpack_from(fmt, raw, off)
                             match = False
                             if scan_type == "EXACT_VALUE":
-                                match = math.isfinite(val) and abs(val - float(value)) < 1e-4
+                                # Exact means exact at the stored precision:
+                                # 1234.5678 matches its float32 rounding,
+                                # but 1.00005 does not match a scan for 1.0.
+                                target = struct.unpack(fmt, struct.pack(fmt, float(value)))[0]
+                                match = math.isfinite(val) and val == target
                             elif scan_type == "VALUE_BETWEEN":
                                 match = math.isfinite(val) if isinstance(val, float) else True
                                 if match:
@@ -1220,7 +1475,7 @@ class ProcessMemoryScanner:
                                 candidates.append({
                                     "address": f"0x{addr:016X}",
                                     "address_int": addr,
-                                    "value": round(val, 4) if isinstance(val, float) and math.isfinite(val) else val,
+                                    "value": val,
                                     "category": reg.category,
                                 })
                                 if len(candidates) >= max_candidates:
@@ -1374,7 +1629,7 @@ class ProcessMemoryScanner:
             access_mode="READ",
         )
 
-        if sess is not None and sess_start_time is not None and VirtualMemoryInspector._is_windows():
+        if sess is not None and sess_start_time is not None:
             cur_start = VirtualMemoryInspector._get_process_start_time(target_pid)
             if cur_start is not None and cur_start != sess_start_time:
                 with cls._SESSION_LOCK:
@@ -1459,15 +1714,13 @@ class ProcessMemoryScanner:
                 if raw is None or len(raw) < step:
                     continue
                 (new_val,) = struct.unpack(fmt, raw)
-                if isinstance(new_val, float):
-                    if not math.isfinite(new_val):
-                        continue
-                    new_val = round(new_val, 4)
+                if isinstance(new_val, float) and not math.isfinite(new_val):
+                    continue
 
                 match = False
                 if scan_type == "EXACT_VALUE":
                     match = (
-                        abs(new_val - float(value)) < 1e-4
+                        new_val == struct.unpack(fmt, struct.pack(fmt, float(value)))[0]
                         if dtype in ("float", "double")
                         else (new_val == int(value))
                     )
@@ -1502,6 +1755,7 @@ class ProcessMemoryScanner:
             "previous_count": len(prev_candidates),
             "surviving_count": len(surviving),
             "candidates_sample": surviving[:50],
+            "surviving_sample": surviving[:50],
         }
 
 
@@ -1595,14 +1849,32 @@ class PointerScanner:
         # Prioritize regions nearest/containing target_address and keep bounded byte budget
         heap_regions.sort(key=lambda r: abs((r.base_address + r.region_size // 2) - target_address))
 
+        # Coverage is declared, never silently truncated: every region or
+        # candidate cap that cuts the search lands in truncation_reasons.
+        coverage: Dict[str, Any] = {
+            "static_regions_total": len(static_regions),
+            "static_regions_scanned": 0,
+            "static_regions_skipped_oversize": 0,
+            "heap_regions_total": len(heap_regions),
+            "heap_regions_scanned": 0,
+            "heap_regions_skipped": 0,
+            "heap_bytes_scanned": 0,
+            "heap_l1_candidates": 0,
+            "truncation_reasons": [],
+        }
         static_blobs: List[Tuple[ProcessMemoryRegion, bytes]] = []
         for reg in static_regions:
             if reg.region_size > 16 * 1024 * 1024:
+                coverage["static_regions_skipped_oversize"] += 1
                 continue
             read_res = VirtualMemoryInspector._read_memory_internal(pid, reg.base_address, reg.region_size, allow_partial=True)
             raw = read_res.get("data")
             if raw and len(raw) >= ptr_size:
                 static_blobs.append((reg, raw))
+                coverage["static_regions_scanned"] += 1
+        if coverage["static_regions_skipped_oversize"]:
+            coverage["truncation_reasons"].append(
+                f"{coverage['static_regions_skipped_oversize']} static region(s) over 16 MiB not scanned")
 
         paths_found: List[Dict[str, Any]] = []
 
@@ -1640,26 +1912,66 @@ class PointerScanner:
         if max_depth >= 2 and len(paths_found) < max_results:
             total_heap_bytes = 0
             HEAVY_BUDGET = 64 * 1024 * 1024
+            if len(heap_regions) > 64:
+                coverage["heap_regions_skipped"] += len(heap_regions) - 64
+                coverage["truncation_reasons"].append(
+                    f"only the 64 heap regions nearest the target are scanned "
+                    f"({len(heap_regions)} total)")
             for reg in heap_regions[:64]:
                 if total_heap_bytes >= HEAVY_BUDGET:
-                    break
-                if reg.region_size > 16 * 1024 * 1024:
+                    coverage["heap_regions_skipped"] += 1
                     continue
-                read_res = VirtualMemoryInspector._read_memory_internal(pid, reg.base_address, reg.region_size, allow_partial=True)
-                raw = read_res.get("data")
-                if raw and len(raw) >= ptr_size:
-                    total_heap_bytes += len(raw)
-                    heap_blobs.append((reg, raw))
+                # Large regions are scanned in chunks for level-1 slots
+                # instead of being skipped whole; only the depth-3 blob
+                # retention is capped, and that cap is declared.
+                scan_len = min(reg.region_size, HEAVY_BUDGET - total_heap_bytes)
+                if scan_len < reg.region_size:
+                    coverage["truncation_reasons"].append(
+                        f"heap region at 0x{reg.base_address:X} partially scanned "
+                        f"({scan_len} of {reg.region_size} bytes, 64 MiB budget)")
+                blob_parts: List[bytes] = []
+                retain_blob = reg.region_size <= 16 * 1024 * 1024
+                if not retain_blob and max_depth >= 3:
+                    coverage["truncation_reasons"].append(
+                        f"heap region at 0x{reg.base_address:X} over 16 MiB: "
+                        f"level-1 slots scanned, depth-3 intermediates not retained")
+                pos = 0
+                region_bytes = 0
+                while pos < scan_len:
+                    win_len = min(4 * 1024 * 1024, scan_len - pos)
+                    read_res = VirtualMemoryInspector._read_memory_internal(
+                        pid, reg.base_address + pos, win_len, allow_partial=True)
+                    raw = read_res.get("data")
+                    if not raw or len(raw) < ptr_size:
+                        break
+                    if retain_blob:
+                        # Later windows re-read ptr_size-stride overlap
+                        # bytes; trim them so the retained blob stays a
+                        # faithful contiguous image for depth-3 offsets.
+                        blob_parts.append(raw if not blob_parts else raw[ptr_size - scan_stride:])
+                    last = pos + len(raw) >= scan_len or len(raw) < win_len
                     for off in range(0, len(raw) - ptr_size + 1, scan_stride):
                         (ptr_val,) = struct.unpack_from(fmt, raw, off)
                         delta = target_address - ptr_val
                         if 0 <= delta <= max_offset:
-                            h1_addr = reg.base_address + off
-                            heap_l1_map[h1_addr] = delta
+                            heap_l1_map[reg.base_address + pos + off] = delta
                             if len(heap_l1_map) >= 400:
                                 break
+                    region_bytes += len(raw)
+                    if len(heap_l1_map) >= 400 or last:
+                        break
+                    pos += len(raw) - ptr_size + scan_stride
+                if region_bytes:
+                    coverage["heap_regions_scanned"] += 1
+                    coverage["heap_bytes_scanned"] += region_bytes
+                    total_heap_bytes += region_bytes
+                    if retain_blob and blob_parts:
+                        heap_blobs.append((reg, b"".join(blob_parts)))
                 if len(heap_l1_map) >= 400:
+                    coverage["truncation_reasons"].append(
+                        "level-1 heap candidate cap (400) reached")
                     break
+            coverage["heap_l1_candidates"] = len(heap_l1_map)
 
             sorted_h1 = sorted(heap_l1_map.keys())
 
@@ -1766,6 +2078,9 @@ class PointerScanner:
             "notice": "Pointer chains are heuristic candidates verified immediately via read-only dereferencing; ASLR or heap freeing may invalidate paths later.",
             "paths_count": len(paths_found),
             "paths": paths_found,
+            "scan_coverage": coverage,
+            "scan_truncated": bool(coverage["truncation_reasons"])
+                or len(paths_found) >= max_results,
         }
 
 

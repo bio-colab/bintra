@@ -6,6 +6,8 @@ import json
 import os
 import sys
 
+from bintra_cli.commands._common import add_summary_argument, summarize_report
+
 
 from windows_intelligence import (
     WindowsOSProfiler, WindowsDependencyResolver, WindowsDeviceInspector,
@@ -18,8 +20,10 @@ def cmd_win_audit(cmd: str) -> None:
     """bintra win-audit"""
     parser = argparse.ArgumentParser(description="Profile host Windows OS, devices, and security context")
     parser.add_argument("command")
-    parser.add_argument("--binary", "--file", dest="binary", default=None, help="Optional executable to inspect for compatibility shims")
+    parser.add_argument("--file", "--binary", "--input", dest="binary", default=None,
+                        help="Optional executable to inspect for compatibility shims (canonical: --file)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
+    add_summary_argument(parser)
     args = parser.parse_args()
 
     report = {
@@ -27,7 +31,7 @@ def cmd_win_audit(cmd: str) -> None:
         "devices": WindowsDeviceInspector.audit(),
         "security": WindowsSecurityInspector.audit(args.binary)
     }
-    if args.format == "md":
+    if args.format == "md" and not args.summary:
         print_intro(cmd, report)
         os_rep = report.get("os", {})
         sec_rep = report.get("security", {})
@@ -51,7 +55,11 @@ def cmd_win_audit(cmd: str) -> None:
             ]
         print("\n".join(lines))
     else:
-        print(render(cmd, report, indent=2, ensure_ascii=False))
+        if args.summary:
+            print(render(cmd, report, shown=summarize_report(report),
+                         separators=(",", ":"), ensure_ascii=False, default=str))
+        else:
+            print(render(cmd, report, indent=2, ensure_ascii=False))
     return
 
 
@@ -249,7 +257,7 @@ def cmd_reg_import(cmd: str) -> None:
     """bintra reg-import"""
     parser = argparse.ArgumentParser(prog="bintra reg-import", description="Parse and audit .reg files with live registry drift detection")
     parser.add_argument("file", nargs="?", default="", help="Path to .reg file")
-    parser.add_argument("--file", dest="named_file", default=None, help="Path to .reg file flag")
+    parser.add_argument("--file", "--input", dest="named_file", default=None, help="Path to .reg file (canonical: --file)")
     parser.add_argument("--diff", action="store_true", help="Audit live drift against Windows registry")
     parser.add_argument("--view", choices=["64", "32"], default="64", help="Architecture view for live diff")
     parser.add_argument("--format", choices=["json", "md"], default="md", help="Output format")
@@ -328,7 +336,8 @@ def cmd_resolve_deps(cmd: str) -> None:
     parser = argparse.ArgumentParser(prog="bintra resolve-deps", description="Audit Windows dynamic link library dependencies")
     parser.add_argument("command")
     parser.add_argument("pos_binary", nargs="?", default=None, help="Target PE binary")
-    parser.add_argument("--binary", "--file", "-b", "-f", "--target", "-t", dest="flag_binary", default=None, help="Target PE binary")
+    parser.add_argument("--file", "--binary", "-b", "-f", "--target", "-t", "--input", dest="flag_binary", default=None,
+                        help="Target PE binary (canonical: --file)")
     parser.add_argument("--app-dir", default=None, help="Host application directory to search first for DLL dependencies")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args(sys.argv[1:])
@@ -369,7 +378,8 @@ def cmd_wer_inspect(cmd: str) -> None:
     """bintra wer-inspect"""
     parser = argparse.ArgumentParser(description="Scan Windows Error Reporting and Event Log for application crash dossiers")
     parser.add_argument("command")
-    parser.add_argument("--binary", "--file", dest="binary", default=None, help="Optional executable name filter")
+    parser.add_argument("--file", "--binary", "--input", dest="binary", default=None,
+                        help="Optional executable name filter (canonical: --file)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args()
 
@@ -405,7 +415,8 @@ def cmd_diagnose(cmd: str) -> None:
     """bintra diagnose"""
     parser = argparse.ArgumentParser(description="Correlate Windows OS environment, crash records, and PE structure into Failure Evidence Dossier")
     parser.add_argument("command")
-    parser.add_argument("--binary", "--file", dest="binary", required=True, help="Target executable")
+    parser.add_argument("--file", "--binary", "--input", "--target", dest="binary", required=True,
+                        help="Target executable (canonical: --file)")
     parser.add_argument("--crash-json", default=None, help="Optional path to custom crash record JSON")
     parser.add_argument("--ghidra-json", default=None, help="Optional path to exported Ghidra High P-Code JSON")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format (json or md)")
@@ -479,7 +490,8 @@ def cmd_reg_audit(cmd: str) -> None:
     parser = argparse.ArgumentParser(description="Dual-view (32/64-bit) 11-domain Windows Registry intelligence audit")
     parser.add_argument("command")
     parser.add_argument("--domain", default=None, help="Specific domain to audit (e.g. OPERATING_SYSTEM, SECURITY_POLICIES)")
-    parser.add_argument("--binary", default=None, help="Optional binary path to check for AppCompatFlags shims")
+    parser.add_argument("--file", "--binary", "--input", dest="binary", default=None,
+                        help="Optional binary path to check for AppCompatFlags shims (canonical: --file)")
     parser.add_argument("--format", choices=["json", "md"], default="json", help="Output format")
     args = parser.parse_args()
 

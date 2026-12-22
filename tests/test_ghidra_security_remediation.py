@@ -92,6 +92,21 @@ class TestGhidraSecurityRemediation(unittest.TestCase):
         self.assertTrue(self.scope.is_inside_workspace(def_dir))
         self.assertTrue(def_dir.endswith("ghidra_projects"))
 
+
+    def test_dot_prefixed_project_dir_rejected_with_reason(self):
+        # Ghidra ProjectLocator rejects dot components; guard must say so
+        # early instead of an obscure analyzeHeadless failure.
+        dot_dir = os.path.join(self.ws_dir, ".hidden", "ghidra_projects")
+        with self.assertRaises(SecurityViolationError) as ctx:
+            GhidraProjectGuard.resolve_project_dir(dot_dir)
+        self.assertIn("dot-prefixed", str(ctx.exception))
+
+    def test_default_workspace_has_no_dot_components(self):
+        from security.config import default_ghidra_projects_dir, default_workspace_dir
+        for path in (default_workspace_dir(), default_ghidra_projects_dir()):
+            parts = path.replace("\\", "/").split("/")
+            self.assertFalse([x for x in parts if x.startswith(".") and x not in (".", "..")], path)
+
     # 3. Session Provenance & Truthful Cleanup
     def test_session_provenance_and_clean_verification(self):
         """Verifies session provenance tracking and truthful filesystem cleanup."""

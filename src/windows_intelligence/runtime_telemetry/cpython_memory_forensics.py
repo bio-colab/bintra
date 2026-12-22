@@ -7,7 +7,8 @@ PyDictObject, PyDictKeysObject) in live processes or raw memory dumps.
 """
 
 import struct
-from typing import Any, Dict, List, Optional
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class CPythonMemoryForensics:
@@ -49,8 +50,19 @@ class CPythonMemoryForensics:
             errors.append(f"ob_type_ptr {hex(ob_type)} is null-page or unaligned")
         return errors
 
+    @staticmethod
+    def _pyascii_header_size(python_version: Optional[Tuple[int, int]] = None) -> int:
+        """Returns 64-bit PyASCIIObject header size for CPython 3.11 (48B with wstr) vs 3.12+ (40B)."""
+        ver = python_version if python_version is not None else tuple(sys.version_info[:2])
+        return 48 if ver < (3, 12) else 40
+
     @classmethod
-    def inspect_pyascii_buffer(cls, raw: bytes, base_address: int = 0) -> Dict[str, Any]:
+    def inspect_pyascii_buffer(
+        cls,
+        raw: bytes,
+        base_address: int = 0,
+        python_version: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         """
         Parses 64-bit CPython PyASCIIObject:
           +0x00: ob_refcnt (8B)
@@ -59,10 +71,15 @@ class CPythonMemoryForensics:
           +0x18: hash      (8B)
           +0x20: state     (4B bitfield: interned:2, kind:3, compact:1, ascii:1, ...)
           +0x24: padding   (4B)
-          +0x28: inline UTF-8/ASCII payload (for compact ASCII strings)
+          +0x28: wstr      (8B, CPython <=3.11 only; removed in 3.12+)
+          payload: +0x30 on <=3.11, +0x28 on 3.12+
         """
-        if len(raw) < 40:
-            return {"status": "error", "error": "Buffer shorter than 40 bytes for PyASCIIObject."}
+        header_size = cls._pyascii_header_size(python_version)
+        if len(raw) < header_size:
+            return {
+                "status": "error",
+                "error": f"Buffer shorter than {header_size} bytes for PyASCIIObject.",
+            }
         hdr = cls.parse_pyobject_header(raw, base_address)
         length, str_hash, state = struct.unpack("<qqI", raw[16:36])
         kind = (state >> 2) & 0x7
@@ -76,15 +93,15 @@ class CPythonMemoryForensics:
             # kind==0 appears in legacy synthetic buffers; declare, don't bless.
             errors.append(f"char_kind {kind} not in (1, 2, 4)")
         preview = None
-        if compact and is_ascii and 0 <= length <= 256 and len(raw) >= 40 + length:
-            preview = raw[40:40 + length].decode("ascii", errors="replace")
+        if compact and is_ascii and 0 <= length <= 256 and len(raw) >= header_size + length:
+            preview = raw[header_size:header_size + length].decode("ascii", errors="replace")
 
         return {
             **hdr,
             "status": "invalid" if errors else "ok",
             **({"validation_errors": errors} if errors else {}),
             "object_kind": "PyASCIIObject",
-
+            "header_size_bytes": header_size,
             "length": length,
             "hash": hex(str_hash & 0xFFFFFFFFFFFFFFFF),
             "char_kind": kind,
@@ -94,25 +111,42 @@ class CPythonMemoryForensics:
         }
 
     @classmethod
-    def inspect_pylong_buffer(cls, raw: bytes, base_address: int = 0) -> Dict[str, Any]:
+    def inspect_pylong_buffer(
+        cls,
+        raw: bytes,
+        base_address: int = 0,
+        python_version: Optional[Tuple[int, int]] = None,
+    ) -> Dict[str, Any]:
         """
-        Parses 64-bit CPython 3.12+ PyLongObject (compact lv_tag layout):
+        Parses 64-bit CPython PyLongObject:
           +0x00: ob_refcnt (8B)
           +0x08: ob_type   (8B)
-          +0x10: lv_tag    (8B: sign = tag & 3 [0=pos, 1=zero, 2=neg], ndigits = tag >> 3)
+          +0x10: ob_size   (CPython <=3.11 signed int64) OR lv_tag (CPython 3.12+)
           +0x18: ob_digit[0..] (uint32_t 30-bit limbs)
         """
-        if len(raw) < 28:
-            return {"status": "error", "error": "Buffer shorter than 28 bytes for PyLongObject."}
+        if len(raw) < 24:
+            return {"status": "error", "error": "Buffer shorter than 24 bytes for PyLongObject."}
+        ver = python_version if python_version is not None else tuple(sys.version_info[:2])
         hdr = cls.parse_pyobject_header(raw, base_address)
-        (lv_tag,) = struct.unpack("<Q", raw[16:24])
-        sign_bits = lv_tag & 0x3
-        ndigits = lv_tag >> 3
         errors = list(hdr.get("validation_errors", []))
-        if sign_bits == 3:
-            errors.append("lv_tag sign bits 3 are invalid (0=pos, 1=zero, 2=neg)")
-        if sign_bits == 1 and ndigits != 0:
-            errors.append("zero PyLong must have ndigits == 0")
+        if ver < (3, 12):
+            (ob_size,) = struct.unpack("<q", raw[16:24])
+            if ob_size == 0:
+                sign_bits, ndigits = 1, 0
+            elif ob_size > 0:
+                sign_bits, ndigits = 0, ob_size
+            else:
+                sign_bits, ndigits = 2, -ob_size
+            layout = "ob_size"
+        else:
+            (lv_tag,) = struct.unpack("<Q", raw[16:24])
+            sign_bits = lv_tag & 0x3
+            ndigits = lv_tag >> 3
+            layout = "lv_tag"
+            if sign_bits == 3:
+                errors.append("lv_tag sign bits 3 are invalid (0=pos, 1=zero, 2=neg)")
+            if sign_bits == 1 and ndigits != 0:
+                errors.append("zero PyLong must have ndigits == 0")
         truncated = sign_bits != 1 and ndigits > 0 and len(raw) < 24 + ndigits * 4
         if truncated:
             errors.append(
@@ -135,7 +169,7 @@ class CPythonMemoryForensics:
             "status": "invalid" if errors else "ok",
             **({"validation_errors": errors} if errors else {}),
             "object_kind": "PyLongObject",
-
+            "header_layout": layout,
             "ndigits": ndigits,
             "sign": {0: "positive", 1: "zero", 2: "negative"}.get(sign_bits, "invalid"),
             "decoded_value": val,
@@ -249,6 +283,15 @@ class CPythonMemoryForensics:
         """
         Live read-only CPython object inspection using VirtualMemoryInspector & StructureDissector.
         """
+        valid_types = ("pyobject", "pyascii", "pylong", "pydict")
+        if object_type not in valid_types:
+            return {
+                "status": "error",
+                "pid": pid,
+                "address": hex(address),
+                "error": f"Unsupported object_type {object_type!r}; expected one of {valid_types}.",
+            }
+
         from .virtual_memory_inspector import VirtualMemoryInspector, StructureDissector
 
         read_sz = 128 if object_type in ("pyascii", "pylong") else 64

@@ -51,13 +51,13 @@ class TestPythonBytecodeAndForensics(unittest.TestCase):
         # CPython string has, and the parser now rejects it)
         state = (1 << 6) | (1 << 5) | (1 << 2) | 1
         ascii_buf = struct.pack("<qQqqII", 1, 0x7FF600001000, 5, 0x1234, state, 0) + b"hello\x00\x00\x00"
-        s_res = CPythonMemoryForensics.inspect_pyascii_buffer(ascii_buf, base_address=0x2000)
+        s_res = CPythonMemoryForensics.inspect_pyascii_buffer(ascii_buf, base_address=0x2000, python_version=(3, 12))
         self.assertEqual(s_res["status"], "ok")
         self.assertEqual(s_res["value_preview"], "hello")
 
         # PyLongObject: refcnt=1, type=0x7ff600002000, lv_tag=(1<<3)|0 (1 positive limb), limb=42
         long_buf = struct.pack("<qQQI", 1, 0x7FF600002000, (1 << 3), 42)
-        l_res = CPythonMemoryForensics.inspect_pylong_buffer(long_buf, base_address=0x3000)
+        l_res = CPythonMemoryForensics.inspect_pylong_buffer(long_buf, base_address=0x3000, python_version=(3, 12))
         self.assertEqual(l_res["decoded_value"], 42)
 
         # PyDictObject + PyDictKeysObject

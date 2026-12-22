@@ -184,6 +184,73 @@ class NetworkHardwareInspector:
         return iphlpapi
 
 
+    @staticmethod
+    def _linux_getifaddrs() -> Dict[str, Dict[str, list]]:
+        """Native Linux IPv4/IPv6 interface address lookup via libc getifaddrs()."""
+        import ctypes.util
+
+        class _Sockaddr(ctypes.Structure):
+            _fields_ = [("sa_family", ctypes.c_ushort), ("sa_data", ctypes.c_ubyte * 14)]
+
+        class _Ifaddrs(ctypes.Structure):
+            pass
+
+        _Ifaddrs._fields_ = [
+            ("ifa_next", ctypes.POINTER(_Ifaddrs)),
+            ("ifa_name", ctypes.c_char_p),
+            ("ifa_flags", ctypes.c_uint),
+            ("ifa_addr", ctypes.POINTER(_Sockaddr)),
+            ("ifa_netmask", ctypes.POINTER(_Sockaddr)),
+            ("ifa_ifu", ctypes.c_void_p),
+            ("ifa_data", ctypes.c_void_p),
+        ]
+
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        try:
+            libc = ctypes.CDLL(libc_name)
+        except OSError:
+            return {}
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_Ifaddrs))]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(_Ifaddrs)]
+        libc.freeifaddrs.restype = None
+
+        ifap = ctypes.POINTER(_Ifaddrs)()
+        if libc.getifaddrs(ctypes.byref(ifap)) != 0:
+            return {}
+
+        def _prefix_len(mask_ptr, family, byte_len):
+            if not mask_ptr or mask_ptr.contents.sa_family != family:
+                return None
+            raw_addr = ctypes.string_at(ctypes.addressof(mask_ptr.contents) + (4 if family == socket.AF_INET else 8), byte_len)
+            return sum(bin(b).count("1") for b in raw_addr)
+
+        result: Dict[str, Dict[str, list]] = {}
+        try:
+            curr = ifap
+            while curr:
+                ifa = curr.contents
+                name = ifa.ifa_name.decode("utf-8", errors="replace") if ifa.ifa_name else None
+                if name and ifa.ifa_addr:
+                    fam = ifa.ifa_addr.contents.sa_family
+                    if fam == socket.AF_INET:
+                        ip_bytes = ctypes.string_at(ctypes.addressof(ifa.ifa_addr.contents) + 4, 4)
+                        ip_str = socket.inet_ntop(socket.AF_INET, ip_bytes)
+                        pfx = _prefix_len(ifa.ifa_netmask, fam, 4)
+                        entry = f"{ip_str}/{pfx}" if pfx is not None else ip_str
+                        result.setdefault(name, {"ipv4": [], "ipv6": []})["ipv4"].append(entry)
+                    elif fam == socket.AF_INET6:
+                        ip_bytes = ctypes.string_at(ctypes.addressof(ifa.ifa_addr.contents) + 8, 16)
+                        ip_str = socket.inet_ntop(socket.AF_INET6, ip_bytes)
+                        pfx = _prefix_len(ifa.ifa_netmask, fam, 16)
+                        entry = f"{ip_str}/{pfx}" if pfx is not None else ip_str
+                        result.setdefault(name, {"ipv4": [], "ipv6": []})["ipv6"].append(entry)
+                curr = ifa.ifa_next
+        finally:
+            if ifap:
+                libc.freeifaddrs(ifap)
+        return result
+
     @classmethod
     def _audit_network_adapters_linux(cls, include_virtual: bool = True) -> Dict[str, Any]:
         """Adapters from /sys/class/net plus addresses from `ip -j addr`
@@ -192,6 +259,7 @@ class NetworkHardwareInspector:
         import shutil
         import subprocess
         addr_by_iface: Dict[str, Dict[str, list]] = {}
+        address_source = "none"
         ip_bin = shutil.which("ip")
         if ip_bin:
             try:
@@ -203,8 +271,14 @@ class NetworkHardwareInspector:
                         entry = f"{info.get('local')}/{info.get('prefixlen')}"
                         (v4 if info.get("family") == "inet" else v6).append(entry)
                     addr_by_iface[iface.get("ifname")] = {"ipv4": v4, "ipv6": v6}
+                if addr_by_iface:
+                    address_source = "ip_json"
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 addr_by_iface = {}
+        if not addr_by_iface:
+            addr_by_iface = cls._linux_getifaddrs()
+            if addr_by_iface:
+                address_source = "getifaddrs"
         if not addr_by_iface:
             try:
                 with open("/proc/net/if_inet6", encoding="utf-8", errors="replace") as fh:
@@ -216,6 +290,8 @@ class NetworkHardwareInspector:
                             addr_by_iface.setdefault(parts[5], {"ipv4": [], "ipv6": []})
                             addr_by_iface[parts[5]]["ipv6"].append(
                                 f"{addr}/{int(parts[2], 16)}")
+                if addr_by_iface:
+                    address_source = "proc_if_inet6"
             except OSError:
                 pass
 
@@ -289,6 +365,7 @@ class NetworkHardwareInspector:
             "status": "success",
             "platform": sys.platform,
             "audit_method": "LINUX_SYSFS_NET_AND_IP_ADDR",
+            "address_source": address_source,
             "total_adapters": len(adapters),
             "hidden_virtual_adapters": hidden_virtual,
             "hidden_virtual_count": len(hidden_virtual),

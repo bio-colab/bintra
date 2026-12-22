@@ -21,6 +21,30 @@ class CommandExecutor:
     argument whitelisting, and structured output parsing.
     """
 
+    @staticmethod
+    def _format_proc_modules_as_lsmod(max_bytes: int = 5 * 1024 * 1024) -> Tuple[str, bool]:
+        """Read /proc/modules directly and format as lsmod-compatible text with truncation tracking."""
+        lines = ["Module                  Size  Used by"]
+        with open("/proc/modules", "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read(max_bytes + 1)
+        is_truncated = len(raw) > max_bytes
+        if is_truncated:
+            raw = raw[:max_bytes]
+            last_nl = raw.rfind("\n")
+            if last_nl != -1:
+                raw = raw[:last_nl]
+        for line in raw.splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mod_name, size, refcount = parts[0], parts[1], parts[2]
+            deps = parts[3].rstrip(",") if len(parts) >= 4 else ""
+            if deps == "-":
+                deps = ""
+            used_by = f"{refcount} {deps}".rstrip()
+            lines.append(f"{mod_name:<23} {size:>6}  {used_by}")
+        return "\n".join(lines) + "\n", is_truncated
+
     @classmethod
     def execute(
         cls,
@@ -115,9 +139,65 @@ class CommandExecutor:
                     }
                 validated_extra.append(flag)
 
-        # 3. Resolve System Binary Path
+        # 3. Resolve System Binary Path (with safe procfs fallback for Linux driver_list)
         binary_path = CommandCatalog.resolve_executable_path(spec.binary_name)
         if not binary_path:
+            if spec.platform == "linux" and command_id == "driver_list":
+                import os
+                if os.path.isfile("/proc/modules") and os.access("/proc/modules", os.R_OK):
+                    start_time = time.time()
+                    from security import ExecutionGuard, Capability, SecurityViolationError
+                    try:
+                        ExecutionGuard.request_access(
+                            component="cmd_executor",
+                            operation="execute_command",
+                            target=f"{command_id} (/proc/modules)",
+                            capability=Capability.SUBPROCESS_CATALOG_EXEC,
+                            access_mode="EXECUTE",
+                            metadata={"command_id": command_id, "shell": False, "is_catalog_command": True, "fallback": True},
+                        )
+                    except SecurityViolationError as sec_exc:
+                        return {
+                            "status": "error",
+                            "command_id": command_id,
+                            "error": f"Execution blocked by Safety Kernel: {str(sec_exc)}",
+                            "decision": "DENY",
+                        }
+                    try:
+                        lsmod_text, is_truncated = cls._format_proc_modules_as_lsmod()
+                        elapsed_ms = round((time.time() - start_time) * 1000, 2)
+                        parsed_data = OutputParsers.dispatch_parser(spec.parser_name, lsmod_text)
+                        return {
+                            "status": "success",
+                            "subprocess_status": "fallback",
+                            "platform": sys.platform,
+                            "audit_method": "LINUX_PROC_MODULES_FALLBACK",
+                            "command_id": command_id,
+                            "schema": spec.output_schema,
+                            "executable": "/proc/modules",
+                            "arguments": [],
+                            "exit_code": 0,
+                            "duration_ms": elapsed_ms,
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "is_truncated": is_truncated,
+                            "data": parsed_data,
+                        }
+                    except OSError as exc:
+                        return {
+                            "status": "unsupported",
+                            "platform": sys.platform,
+                            "command_id": command_id,
+                            "missing_binary": spec.binary_name,
+                            "error": f"System executable '{spec.binary_name}' not found and /proc/modules could not be read: {exc}",
+                        }
+            if spec.platform == "linux":
+                return {
+                    "status": "unsupported",
+                    "platform": sys.platform,
+                    "command_id": command_id,
+                    "missing_binary": spec.binary_name,
+                    "error": f"Command '{command_id}' requires '{spec.binary_name}', which is not installed in trusted system paths.",
+                }
             return {
                 "status": "error",
                 "command_id": command_id,

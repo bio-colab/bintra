@@ -267,10 +267,10 @@ class TestCPythonGroundTruth(unittest.TestCase):
     def test_garbage_buffers_invalid_not_ok(self):
         from windows_intelligence.runtime_telemetry.cpython_memory_forensics import CPythonMemoryForensics as C
         self.assertEqual(C.inspect_pyascii_buffer(bytes(range(64)))["status"], "invalid")
-        bad_sign = C.inspect_pylong_buffer(struct.pack("<qQQI", 1, 0x1000, (1 << 3) | 3, 42))
+        bad_sign = C.inspect_pylong_buffer(struct.pack("<qQQI", 1, 0x1000, (1 << 3) | 3, 42), python_version=(3, 12))
         self.assertEqual(bad_sign["status"], "invalid")
         self.assertIsNone(bad_sign["decoded_value"])
-        trunc = C.inspect_pylong_buffer(struct.pack("<qQQI", 1, 0x1000, 100 << 3, 42))
+        trunc = C.inspect_pylong_buffer(struct.pack("<qQQI", 1, 0x1000, 100 << 3, 42), python_version=(3, 12))
         self.assertEqual(trunc["status"], "invalid")
         self.assertIsNone(trunc["decoded_value"])  # was silently 0
         neg = C.inspect_pydict_buffer(struct.pack("<qQqQQQ", 1, 0x1000, -3, 0, 0x4000, 0))

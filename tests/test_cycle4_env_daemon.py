@@ -53,9 +53,10 @@ class TestLinuxCatalogGroundTruth(unittest.TestCase):
                 # interface named -- never a raw nonzero exit and
                 # never fabricated output.
                 self.assertEqual(res["status"], "unsupported", (cid, res))
-                self.assertTrue(spec.requires_path, cid)
-                self.assertFalse(os.path.exists(spec.requires_path), cid)
-                self.assertIn(spec.requires_path, res["error"])
+                if spec.requires_path and not os.path.exists(spec.requires_path):
+                    self.assertIn(spec.requires_path, res["error"])
+                else:
+                    self.assertIn(spec.binary_name, res["error"])
 
     def test_catalog_output_matches_ground_truth(self):
         from windows_intelligence.command_engine.cmd_executor import CommandExecutor

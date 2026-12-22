@@ -364,6 +364,7 @@ def cmd_capabilities(cmd: str) -> None:
     ap.add_argument("--platform", choices=["all", "cross_platform", "windows_native", "ghidra_required"], default="all")
     ap.add_argument("--summary", action="store_true",
                     help="names/environments/access only; descriptions omitted (declared)")
+    ap.add_argument("--format", choices=["json"], default="json", help="Output format (JSON only)")
     ns = ap.parse_args(sys.argv[2:])
     from mcp_server import BintraMcpServer
     srv = BintraMcpServer()

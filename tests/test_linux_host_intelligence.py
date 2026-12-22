@@ -146,14 +146,19 @@ class TestLinuxHostIntelligence(unittest.TestCase):
         finally:
             srv.close()
 
+        has_non_loopback = any(a["friendly_name"] != "lo" for a in r["adapters"])
         dossier = NetworkHardwareInspector.deep_dissect_network_device("ethernet")
-        self.assertEqual(dossier["status"], "PARTIAL")
-        self.assertEqual(
-            dossier["layers"]["layer_3_driver_registry"]["layer_status"],
-            "UNAVAILABLE")
-        self.assertEqual(
-            dossier["layers"]["layer_2_ip_telemetry"]["layer_status"],
-            "COMPLETE")
+        if has_non_loopback:
+            self.assertEqual(dossier["status"], "PARTIAL")
+            self.assertEqual(
+                dossier["layers"]["layer_3_driver_registry"]["layer_status"],
+                "UNAVAILABLE")
+            self.assertEqual(
+                dossier["layers"]["layer_2_ip_telemetry"]["layer_status"],
+                "COMPLETE")
+        else:
+            self.assertEqual(dossier["status"], "error")
+            self.assertEqual(dossier["dossier_completeness"], "TARGET_NOT_FOUND")
 
 
 if __name__ == "__main__":

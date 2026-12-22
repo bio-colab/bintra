@@ -93,6 +93,74 @@ class EtwLiveCaptureSession:
     Buffers events in an in-memory ring buffer for timeline correlation.
     """
 
+
+    @staticmethod
+    def probe_linux_tracing_backends() -> Dict[str, Any]:
+        """
+        Read-only capability probe for Linux event/syscall tracing alternatives to ETW.
+        Does NOT start any trace session and never fabricates events.
+        """
+        import shutil
+
+        if not sys.platform.startswith("linux"):
+            return {
+                "status": "not_applicable",
+                "platform": sys.platform,
+                "reason": "Linux tracing probe only applies on Linux hosts.",
+                "backends": {},
+            }
+
+        def _readable(path: str) -> bool:
+            return os.path.exists(path) and os.access(path, os.R_OK)
+
+        perf_path = shutil.which("perf")
+        strace_path = shutil.which("strace")
+        bpftrace_path = shutil.which("bpftrace")
+        tracefs_path = "/sys/kernel/tracing" if os.path.isdir("/sys/kernel/tracing") else (
+            "/sys/kernel/debug/tracing" if os.path.isdir("/sys/kernel/debug/tracing") else None
+        )
+        perf_paranoid = None
+        if _readable("/proc/sys/kernel/perf_event_paranoid"):
+            try:
+                with open("/proc/sys/kernel/perf_event_paranoid", "r", encoding="utf-8") as fh:
+                    raw = fh.read().strip()
+                    perf_paranoid = int(raw) if raw.lstrip("-").isdigit() else None
+            except OSError:
+                pass
+
+        tracefs_sentinel = os.path.join(tracefs_path, "available_events") if tracefs_path else None
+        tracefs_mounted = bool(tracefs_sentinel and os.path.isfile(tracefs_sentinel))
+        tracefs_readable = bool(tracefs_mounted and os.access(tracefs_sentinel, os.R_OK))
+        backends = {
+            "tracefs": {
+                "available": tracefs_mounted,
+                "mounted": tracefs_mounted,
+                "path": tracefs_path,
+                "readable": tracefs_readable,
+            },
+            "perf": {
+                "available": perf_path is not None,
+                "path": perf_path,
+                "perf_event_paranoid": perf_paranoid,
+            },
+            "strace": {
+                "available": strace_path is not None,
+                "path": strace_path,
+            },
+            "bpftrace": {
+                "available": bpftrace_path is not None,
+                "path": bpftrace_path,
+            },
+        }
+        any_available = any(b["available"] for b in backends.values())
+        return {
+            "status": "available" if any_available else "unsupported",
+            "platform": sys.platform,
+            "audit_method": "LINUX_TRACING_CAPABILITY_PROBE",
+            "backends": backends,
+            "note": "ETW itself remains unsupported on Linux; use these backends for native Linux tracing.",
+        }
+
     def __init__(
         self,
         session_name: str = "Bintra_Diagnostic_Trace",

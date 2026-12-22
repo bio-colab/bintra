@@ -254,7 +254,13 @@ class CommandCatalog:
         catalog = cls.LINUX_CATALOG if sys.platform.startswith("linux") else cls.CATALOG
         for cmd_id, spec in sorted(catalog.items()):
             if spec.platform == "linux":
-                is_supported = cls.resolve_executable_path(spec.binary_name) is not None
+                has_binary = cls.resolve_executable_path(spec.binary_name) is not None
+                has_fallback = (
+                    cmd_id == "driver_list"
+                    and os.path.isfile("/proc/modules")
+                    and os.access("/proc/modules", os.R_OK)
+                )
+                is_supported = has_binary or has_fallback
                 if is_supported and spec.requires_path:
                     is_supported = os.path.exists(spec.requires_path)
             else:

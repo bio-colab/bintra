@@ -14,7 +14,7 @@ exceptions, where ``--file`` would be ambiguous or wrong: peer-file diffs
 (``--dmp``, ``--ghidra``, ``--pcode-file``, ``--compare-with``, ``--output``).
 """
 import json
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 
 def rename_flag(argv: List[str], aliases: Sequence[str], canonical: str) -> None:

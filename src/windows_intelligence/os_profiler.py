@@ -494,6 +494,32 @@ class WindowsOSProfiler:
         out["installed_packages"] = dpkg_status.count("\nPackage:") + (
             1 if dpkg_status.startswith("Package:") else 0)
         out["timezone"] = _read("/etc/timezone")
+        # Privilege-escalation surface (read-only): SUID/SGID binaries,
+        # scheduled tasks, world-writable system dirs. Evidence only.
+        import glob as _glob
+        import stat as _stat
+        suid, sgid = [], []
+        for _d in ("/usr/bin", "/usr/sbin", "/bin", "/sbin"):
+            for _f in _glob.glob(_d + "/*"):
+                try:
+                    _m = os.stat(_f).st_mode
+                except OSError:
+                    continue
+                _rp = os.path.realpath(_f)
+                if _m & _stat.S_ISUID and _rp not in suid:
+                    suid.append(_rp)
+                if _m & _stat.S_ISGID and _rp not in sgid:
+                    sgid.append(_rp)
+        out["privilege_surface"] = {
+            "suid_binaries": sorted(suid)[:128], "suid_count": len(suid),
+            "sgid_binaries": sorted(sgid)[:128], "sgid_count": len(sgid),
+            "cron_dirs": [d for d in ("/etc/cron.d", "/etc/cron.daily",
+                                      "/var/spool/cron/crontabs")
+                          if os.path.isdir(d)],
+            "world_writable_system_dirs": [
+                d for d in ("/etc", "/usr/bin", "/usr/local/bin")
+                if os.path.isdir(d) and os.stat(d).st_mode & 0o002],
+        }
         out["unreachable_declared"] = [
             "host and sandbox service internals (other pid namespace)",
             "other-process memory (yama, no CAP_SYS_PTRACE)",

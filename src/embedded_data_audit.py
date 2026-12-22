@@ -376,6 +376,89 @@ def _map_patterns(m: List[List[int]]) -> Dict[str, Any]:
             "rows_monotonic_non_decreasing": mono_rows}
 
 
+
+# --- Strings and crypto constants (ransomware-analysis gap, 2026-12-22) ---
+_CRYPTO_CONSTANTS = {
+    "tea_delta_0x9e3779b9": bytes.fromhex("b979379e"),
+    "chacha_sigma": b"expand 32-byte k",
+    "sha256_initial_0x6a09e667": bytes.fromhex("67e6096a"),
+    "md5_initial_0x67452301": bytes.fromhex("01234567"),
+    "aes_rcon": bytes([1, 2, 4, 8, 16, 32, 64, 128, 27, 54]),
+}
+_INTERESTING = re.compile(
+    rb"(?i)(key|secret|password|token|ransom|bitcoin|wallet|decrypt|"
+    rb"encrypt|private|credential|\.onion|http[s]?://)")
+
+
+def extract_strings(data: bytes, min_len: int = 6, cap: int = 200) -> Dict[str, Any]:
+    """ASCII and UTF-16LE strings with offsets; interesting ones first.
+
+    Evidence, not verdict: a string's presence proves presence only.
+    """
+    found = []
+    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
+        found.append({"offset": m.start(), "encoding": "ascii",
+                      "text": m.group()[:200].decode("ascii", "replace")})
+    for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data):
+        found.append({"offset": m.start(), "encoding": "utf16le",
+                      "text": m.group()[:400].decode("utf-16-le", "replace")})
+    interesting = [f for f in found if _INTERESTING.search(f["text"].encode())]
+    rest = [f for f in found if f not in interesting]
+    ordered = interesting + rest
+    return {"count": len(found), "interesting_count": len(interesting),
+            "strings": ordered[:cap], "truncated": len(found) > cap}
+
+
+def crypto_constants(data: bytes) -> List[Dict[str, Any]]:
+    hits = []
+    for name, needle in _CRYPTO_CONSTANTS.items():
+        start = 0
+        while True:
+            i = data.find(needle, start)
+            if i < 0:
+                break
+            hits.append({"constant": name, "offset": i})
+            start = i + 1
+            if len(hits) >= 64:
+                return hits
+    return hits
+
+
+_SIGNATURES = {
+    "jpeg": (b"\xff\xd8\xff", b"\xff\xd9"),
+    "png": (b"\x89PNG\r\n\x1a\n", b"IEND\xaeB`\x82"),
+    "pdf": (b"%PDF-", b"%%EOF"),
+    "zip": (b"PK\x03\x04", b"PK\x05\x06"),
+    "elf": (b"\x7fELF", None),
+    "pe_mz": (b"MZ", None),
+    "gzip": (b"\x1f\x8b", None),
+    "sqlite": (b"SQLite format 3\x00", None),
+}
+
+
+def carve_signatures(data: bytes, cap: int = 128) -> list:
+    """Deleted-file carving evidence: signature hits with footer spans.
+
+    A hit proves the signature bytes exist at the offset, not that a
+    whole valid file survives; span is declared only when a footer
+    follows within the scanned buffer.
+    """
+    hits = []
+    for kind, (head, foot) in _SIGNATURES.items():
+        start = 0
+        while len(hits) < cap:
+            i = data.find(head, start)
+            if i < 0:
+                break
+            entry = {"kind": kind, "offset": i, "span_bytes": None}
+            if foot:
+                j = data.find(foot, i + len(head))
+                if j >= 0:
+                    entry["span_bytes"] = j + len(foot) - i
+            hits.append(entry)
+            start = i + 1
+    return sorted(hits, key=lambda h: h["offset"])
+
 def audit_embedded_data(data: bytes) -> Dict[str, Any]:
     """Run all embedded-data detectors over a bounded buffer."""
     scanned = data[:MAX_SCAN_BYTES]
@@ -386,6 +469,9 @@ def audit_embedded_data(data: bytes) -> Dict[str, Any]:
         "permutation_tables": permutation_tables(scanned),
         "xor_strings": xor_strings(scanned[:128 * 1024]),
         "xor_scanned_bytes": min(len(scanned), 128 * 1024),
+        "strings": extract_strings(scanned),
+        "crypto_constants": crypto_constants(scanned),
+        "carved_signatures": carve_signatures(scanned),
     }
     ecu = ecu_container(scanned)
     if ecu:

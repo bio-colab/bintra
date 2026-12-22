@@ -75,12 +75,21 @@ class TestElfInspectDeep(unittest.TestCase):
         return path
 
     def test_truncated_elf_errors_explicitly(self):
+        # Magic/ident without a header is corrupt, not ELF: mirrors
+        # CORRUPT_PE for an MZ-only file (fuzz round 2026-12-22 found
+        # magic-only classified ELF with triage stage ok).
         r = inspect(self._temp(b"\x7fELF\x02\x01\x01\x00"))
-        self.assertEqual(r["format"], "ELF")
+        self.assertEqual(r["format"], "CORRUPT_ELF")
+        self.assertIn("error", r)
+
+    def test_magic_only_is_corrupt_not_elf(self):
+        r = inspect(self._temp(b"\x7fELF"))
+        self.assertEqual(r["format"], "CORRUPT_ELF")
         self.assertIn("error", r)
 
     def test_invalid_class_errors_explicitly(self):
         r = inspect(self._temp(b"\x7fELF\x09\x01\x01\x00" + b"\x00" * 64))
+        self.assertEqual(r["format"], "CORRUPT_ELF")
         self.assertIn("error", r)
 
     def test_synthetic_big_endian_32bit_header(self):

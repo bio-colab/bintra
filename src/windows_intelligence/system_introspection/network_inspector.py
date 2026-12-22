@@ -240,7 +240,7 @@ class NetworkHardwareInspector:
                 inaccessible += 1
             type_code_raw = _read("type")
             type_code = int(type_code_raw) if (type_code_raw or "").isdigit() else None
-            has_device = os.path.exists(os.path.join(base, "device"))
+            _has_device = os.path.exists(os.path.join(base, "device"))
             # Ground truth: virtual interfaces resolve under
             # /sys/devices/virtual/net/ (e.g. this VM's host0, which no
             # name-prefix list catches); physical ones resolve under a

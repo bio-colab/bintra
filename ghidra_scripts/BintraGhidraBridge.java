@@ -142,6 +142,14 @@ public class BintraGhidraBridge extends GhidraScript {
             funcData.put("size", (int) func.getBody().getNumAddresses());
             funcData.put("parameter_count", func.getParameterCount());
             funcData.put("return_type", func.getReturnType().getName());
+            try {
+                String cCode = results.getDecompiledFunction().getC();
+                if (cCode != null) {
+                    funcData.put("decompiled_c", cCode.length() > 4000
+                        ? cCode.substring(0, 4000) : cCode);
+                    funcData.put("decompiled_c_truncated", cCode.length() > 4000);
+                }
+            } catch (Exception ignored) {}
 
             // 2a. Extract Full CFG (Basic Blocks, In/Out Edges, Branch Topology)
             List<Map<String, Object>> blocksList = new ArrayList<>();
@@ -285,7 +293,7 @@ public class BintraGhidraBridge extends GhidraScript {
         File tempExport = File.createTempFile("bintra_ghidra_export_", ".json", exportsDir);
         File tempExportProv = new File(tempExport.getAbsolutePath() + ".provenance.json");
         File tempPlan = File.createTempFile("bintra_ghidra_plan_", ".json", plansDir);
-        tempExport.deleteOnExit();
+        // Export persists for the runner to surface decompiled bodies.
         tempExportProv.deleteOnExit();
         tempPlan.deleteOnExit();
 

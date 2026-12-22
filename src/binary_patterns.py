@@ -231,8 +231,25 @@ def raw_diff(path_a, path_b):
                 examples.extend(offset+int(i) for i in np.flatnonzero(different)[:32-len(examples)])
                 examples.extend(range(offset+common, offset+min(max(len(a), len(b)), common+32-len(examples))))
             offset += max(len(a), len(b))
+    # Semantic delta: strings added/removed by name (feature-copy and
+    # version-diff evidence), bounded to the first MiB of each file.
+    semantic = {}
+    try:
+        from embedded_data_audit import extract_strings
+        def _strs(path):
+            with open_read(path) as fh:
+                return {x["text"] for x in
+                        extract_strings(fh.read(1024 * 1024), cap=100000)["strings"]}
+        a_strs, b_strs = _strs(path_a), _strs(path_b)
+        semantic = {"strings_added": sorted(b_strs - a_strs)[:128],
+                    "strings_removed": sorted(a_strs - b_strs)[:128],
+                    "strings_added_count": len(b_strs - a_strs),
+                    "strings_removed_count": len(a_strs - b_strs)}
+    except Exception as exc:  # declared, never silent
+        semantic = {"error": str(exc)}
     return dict(status="ok", diff_mode="RAW_POSITIONAL", identical_bytes=count == 0,
                 changed_bytes=count, offset_sample=examples, offsets_omitted=count-len(examples),
+                semantic_delta=semantic,
                 maps=maps, map_scan_bytes=map_window, map_scan_truncated=truncated or offset > MAP_BYTES)
 
 

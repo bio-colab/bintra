@@ -446,7 +446,7 @@ class TaskManagerInspector:
         from .module_inventory import ModuleInventory
         mod_rep = ModuleInventory.get_modules_for_process(target_pid)
         mitigations = ProcessMitigationInspector.inspect_process(pid=target_pid)
-        uid = status.get("Uid", "").split()
+        _uid = status.get("Uid", "").split()
 
         return {
             "status": "success",

@@ -115,9 +115,13 @@ class BinaryFormatInspector:
         # permutation S-boxes, sub-section entropy regions, calibration
         # container + checksum validation. Bounded and declared inside.
         try:
-            from embedded_data_audit import audit_embedded_data
+            from embedded_data_audit import MAX_SCAN_BYTES, audit_embedded_data
             with open(file_path, "rb") as fh:
-                contents["embedded_data"] = audit_embedded_data(fh.read())
+                # Bounded read: the audit scans at most MAX_SCAN_BYTES;
+                # +1 byte preserves its truncated flag without loading
+                # a multi-GB target into memory (PR #4 Codex finding).
+                contents["embedded_data"] = audit_embedded_data(
+                    fh.read(MAX_SCAN_BYTES + 1))
         except Exception as exc:
             contents["embedded_data"] = {"error": str(exc),
                                          "findings_count": 0}
@@ -1346,13 +1350,13 @@ class BinaryFormatInspector:
         with open(file_path, "rb") as f:
             ident = f.read(16)
             if len(ident) < 16 or ident[:4] != b"\x7fELF":
-                return {**base, "error": "Truncated or invalid ELF identification."}
+                return {**base, "format": "CORRUPT_ELF", "error": "Truncated or invalid ELF identification."}
             ei_class, ei_data, ei_version = ident[4], ident[5], ident[6]
             ei_osabi = ident[7]
             if ei_class not in (1, 2):
-                return {**base, "error": f"Invalid ELF class {ei_class}."}
+                return {**base, "format": "CORRUPT_ELF", "error": f"Invalid ELF class {ei_class}."}
             if ei_data not in (1, 2):
-                return {**base, "error": f"Invalid ELF data encoding {ei_data}."}
+                return {**base, "format": "CORRUPT_ELF", "error": f"Invalid ELF data encoding {ei_data}."}
             is_64 = ei_class == 2
             endian = "<" if ei_data == 1 else ">"
             base["is_64_bit"] = is_64
@@ -1365,7 +1369,7 @@ class BinaryFormatInspector:
             hdr_size = struct.calcsize(hdr_fmt)
             hdr = bounded_read(f, 16, hdr_size)
             if len(hdr) < hdr_size:
-                return {**base, "error": "Truncated ELF header."}
+                return {**base, "format": "CORRUPT_ELF", "error": "Truncated ELF header."}
             (e_type, e_machine, _e_version, e_entry, e_phoff, e_shoff,
              e_flags, _e_ehsize, e_phentsize, e_phnum, e_shentsize,
              e_shnum, e_shstrndx) = struct.unpack(hdr_fmt, hdr)
@@ -1547,8 +1551,8 @@ class BinaryFormatInspector:
             # --- Dynamic entries ---
             needed_offsets, soname_off = [], None
             rpath_off = runpath_off = None
-            dt_strtab = dt_strsz = dt_symtab = dt_syment = None
-            dt_hash = dt_gnu_hash = None
+            dt_strtab = dt_strsz = None
+            dt_hash = None
             bind_now = False
             if dynamic_seg:
                 dyn_fmt = endian + ("qQ" if is_64 else "iI")
@@ -1572,13 +1576,13 @@ class BinaryFormatInspector:
                     elif tag == 10:
                         dt_strsz = val
                     elif tag == 6:
-                        dt_symtab = val
+                        pass  # DT_SYMTAB: address not needed, symbols via DT_HASH/GNU_HASH counts
                     elif tag == 11:
-                        dt_syment = val
+                        pass  # DT_SYMENT: entry size not needed
                     elif tag == 4:
                         dt_hash = val
                     elif tag == 0x6FFFFEF5:
-                        dt_gnu_hash = val
+                        pass  # DT_GNU_HASH presence only
                     elif tag == 24:
                         bind_now = True
                     elif tag == 30 and val & 0x8:        # DF_BIND_NOW
@@ -1605,18 +1609,19 @@ class BinaryFormatInspector:
             # --- Symbol counts and canary/fortify evidence ---
             def symbol_names(sec_name: str, cap: int = 8192):
                 if sec_name not in section_by_name:
-                    return None, []
+                    return None, [], [], []
                 sh = section_by_name[sec_name][0]
                 entsize = sh[9] or (24 if is_64 else 16)
                 if entsize <= 0:
-                    return None, []
+                    return None, [], [], []
                 count = sh[5] // entsize
                 str_sh = raw_sections[sh[6]] if 0 <= sh[6] < len(raw_sections) else None
                 strtab = bounded_read(f, str_sh[4], min(str_sh[5], 1 << 20)) \
                     if str_sh else b""
-                names = []
+                names, defined, undefined = [], [], []
                 blob = bounded_read(f, sh[4],
                                     min(sh[5], cap * entsize))
+                shndx_off = 6 if is_64 else 14
                 for i in range(min(count, cap)):
                     raw = blob[i * entsize:(i + 1) * entsize]
                     if len(raw) < 4:
@@ -1625,10 +1630,13 @@ class BinaryFormatInspector:
                     nm = cstr(strtab, st_name)
                     if nm:
                         names.append(nm)
-                return count, names
+                        shndx = (struct.unpack_from(endian + "H", raw, shndx_off)[0]
+                                 if len(raw) >= shndx_off + 2 else 0)
+                        (defined if shndx != 0 else undefined).append(nm)
+                return count, names, defined, undefined
 
-            dynsym_count, dynsym_names = symbol_names(".dynsym")
-            symtab_count, _symtab_names = symbol_names(".symtab")
+            dynsym_count, dynsym_names, dyn_defined, dyn_undefined = symbol_names(".dynsym")
+            symtab_count, _symtab_names, _sd, _su = symbol_names(".symtab")
             if dynsym_count is None and dt_hash is not None:
                 off = vaddr_to_offset(dt_hash)
                 if off is not None:
@@ -1674,6 +1682,22 @@ class BinaryFormatInspector:
                 "build_id": build_id,
                 "is_stripped": stripped,
                 "dynsym_count": dynsym_count,
+                "exports": dyn_defined[:256],
+                "exports_truncated": len(dyn_defined) > 256,
+                "imports": dyn_undefined[:256],
+                "imports_truncated": len(dyn_undefined) > 256,
+                # LD_PRELOAD interposition evidence: a shared object
+                # defining libc entry points while importing dlsym is
+                # the classic userland-rootkit hook shape. Declared as
+                # evidence, not a verdict: legitimate shims exist.
+                "libc_interposition_candidates": sorted(
+                    set(dyn_defined) & {
+                        "open", "open64", "openat", "read", "write", "close",
+                        "readdir", "opendir", "stat", "lstat", "fstat",
+                        "access", "unlink", "rename", "execve", "system",
+                        "getenv", "malloc", "free", "connect", "send",
+                        "recv", "getaddrinfo", "ptrace", "kill"}),
+                "imports_dlsym": any(n.startswith("dlsym") for n in dyn_undefined),
                 "symtab_count": symtab_count,
                 "elf_security_mitigations": mitigations,
                 "relro_level": relro_level,

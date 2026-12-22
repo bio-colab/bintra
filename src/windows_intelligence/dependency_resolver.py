@@ -976,11 +976,15 @@ class WindowsDependencyResolver:
                                 "functions_count": 0, "functions_preview": []})
                 continue
             dep_elf = cls._parse_elf_dynamic(located)
-            if dep_elf and dep_elf["is_64"] != elf["is_64"]:
+            # Same ELF class is not enough: an AArch64 libc beside an
+            # x86-64 binary is ELF64 on both sides yet unloadable
+            # (PR #4 Codex finding). Compare machine type too.
+            if dep_elf and (dep_elf["is_64"] != elf["is_64"]
+                            or dep_elf.get("machine") != elf.get("machine")):
                 arch_mismatch.append({"dll_name": soname, "located_path": located,
                                       "is_delay_load": False,
-                                      "binary_arch": "ELF64" if elf["is_64"] else "ELF32",
-                                      "dll_arch": "ELF64" if dep_elf["is_64"] else "ELF32"})
+                                      "binary_arch": f"{'ELF64' if elf['is_64'] else 'ELF32'} ({elf.get('machine')})",
+                                      "dll_arch": f"{'ELF64' if dep_elf['is_64'] else 'ELF32'} ({dep_elf.get('machine')})"})
             resolved.append({"imported_name": soname, "is_api_set": False,
                              "is_known_dll": False, "is_sxs_assembly": False,
                              "is_delay_load": False, "located_path": located,

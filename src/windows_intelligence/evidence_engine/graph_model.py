@@ -448,7 +448,7 @@ def evaluate_data_flow_crash_causality(
     has_connected_slice = backward_slice_connects or source_connects
 
     fn_name = str(ghidra_data_flow.get("function") or "").lower()
-    fault_mod = str(crash_rca.get("fault_module") or "").lower()
+    _fault_mod = str(crash_rca.get("fault_module") or "").lower()
     fault_fn = str(crash_rca.get("fault_function") or "").lower()
     fn_entry = _parse_addr(ghidra_data_flow.get("entry_point"))
     has_function_match = False

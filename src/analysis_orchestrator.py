@@ -287,6 +287,11 @@ class BinaryTriageOrchestrator:
                         pe_inspect_res["exports_truncated"] = True
                 st_inspect = pe_inspect_res.get("status", "ok") if isinstance(pe_inspect_res, dict) else "ok"
                 stage = {"status": st_inspect}
+                if isinstance(pe_inspect_res, dict) and pe_inspect_res.get("error"):
+                    # A declared parse error (e.g. ELF magic with no header)
+                    # is not a clean inspection; triage must not read ok.
+                    stage = {"status": "error", "error": pe_inspect_res["error"],
+                             "format": pe_inspect_res.get("format")}
                 if isinstance(pe_inspect_res, dict) and st_inspect == "ok":
                     # Truncated/malformed headers parse "successfully" with
                     # warnings; that is a partial inspection, not a clean ok
@@ -310,7 +315,7 @@ class BinaryTriageOrchestrator:
                     from binary_inspector import BinaryFormatInspector
                     elf_res = BinaryFormatInspector._parse_elf(can_path)
                     st = "error" if elf_res.get("error") else "ok"
-                    return {"stage": {"status": st, "format": "ELF"},
+                    return {"stage": {"status": st, "format": elf_res.get("format", "ELF")},
                             "artifact": elf_res}
                 if _magic[:2] != b"MZ" and not can_path.lower().endswith((".py", ".pyw", ".pyi")):
                     # Neither PE, ELF, nor Python source (e.g. the bash

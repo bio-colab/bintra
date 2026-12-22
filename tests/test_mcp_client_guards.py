@@ -14,7 +14,6 @@
   before reaching the daemon/server.
 """
 import importlib.util
-import json
 import os
 import subprocess
 import sys

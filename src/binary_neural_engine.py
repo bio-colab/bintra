@@ -2662,7 +2662,7 @@ class SensoryCortex:
         # the sense's telemetry was actually derived from this input;
         # active_touch is a static capability list, never a measurement.
         real_sample = code_sample_source not in ("synthetic_default",) and bool(code_sample)
-        vision_t = senses_output["analytical_vision"]["telemetry"]
+        _vision_t = senses_output["analytical_vision"]["telemetry"]
         taste_t = senses_output["discriminative_taste"]["telemetry"]
         spatial_t = senses_output["spatial_sense"]["telemetry"]
         vestibular_t = senses_output["vestibular_balance"]["telemetry"]

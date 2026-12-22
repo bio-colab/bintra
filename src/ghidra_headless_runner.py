@@ -527,6 +527,24 @@ class GhidraHeadlessRunner:
             has_script_error = True
         effective_exit = returncode if returncode != 0 else (1 if has_script_error else 0)
         metrics, total, diagnostics = cls._bridge_summary(stdout)
+        # Surface decompiled C bodies from the bridge export (bounded).
+        decompiled_sample = []
+        m = re.search(r"Exported P-Code & CFG JSON to: (\S+)", stdout or "")
+        if m:
+            try:
+                import json as _json
+                with open(m.group(1), encoding="utf-8") as _fh:
+                    _payload = _json.load(_fh)
+                for _fn in _payload.get("functions", []):
+                    if _fn.get("decompiled_c"):
+                        decompiled_sample.append({
+                            "name": _fn.get("name"),
+                            "entry_point": _fn.get("entry_point"),
+                            "decompiled_c": _fn["decompiled_c"][:2000]})
+                    if len(decompiled_sample) >= 8:
+                        break
+            except Exception:
+                decompiled_sample = []
         incomplete = bundled and (total is None or total == 0 or metrics["analyzed_functions_count"] < total)
 
         return {
@@ -538,6 +556,7 @@ class GhidraHeadlessRunner:
                 or metrics.get("extraction_partial")
                 or "Analysis timed out" in combined) else "ok",
             "enumerated_functions_count": total,
+            "decompiled_sample": decompiled_sample,
             "ghidra_diagnostics": diagnostics,
             "analysis_warnings": warnings,
             "analysis_warnings_count": warnings_total,

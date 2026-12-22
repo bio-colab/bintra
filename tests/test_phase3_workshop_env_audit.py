@@ -8,7 +8,6 @@ wake only on the down-streak crossing (alive -> 12 consecutive
 hourly unreachable) or D: free below 5 GB, never on off/on cycling.
 """
 import importlib.util
-import json
 import os
 import stat
 import tempfile

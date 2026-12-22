@@ -212,11 +212,9 @@ class GhidraExportStore:
             if scope and getattr(scope, "workspace_dir", None):
                 cache_dir = os.path.join(scope.workspace_dir, "exports_cache")
             else:
-                user_home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
                 from security.config import default_workspace_dir
                 cache_dir = os.path.join(default_workspace_dir(), "exports_cache")
         except Exception:
-            user_home = os.environ.get("USERPROFILE") or os.environ.get("HOME") or tempfile.gettempdir()
             from security.config import default_workspace_dir
             cache_dir = os.path.join(default_workspace_dir(), "exports_cache")
 
@@ -873,7 +871,7 @@ class GhidraExportStore:
             entry = str(fn.get("entry_point", fn.get("address", "0x0")))
             sig = str(fn.get("signature", ""))
             decomp_c = str(fn.get("decompiled_c", ""))
-            callees = _as_list(fn.get("callees", []))
+            _callees = _as_list(fn.get("callees", []))
             pcode = _as_list(fn.get("pcode_ops", []))
             blocks = _as_list(fn.get("basic_blocks", []))
             reasons = []

@@ -74,7 +74,7 @@ class TestLinuxCatalogGroundTruth(unittest.TestCase):
         with open("/proc/meminfo", encoding="utf-8") as fh:
             mem_mb = int(next(l for l in fh
                               if l.startswith("MemTotal:")).split()[1]) // 1024
-        self.assertIn(f"Mem:", raw("mem_info"))
+        self.assertIn("Mem:", raw("mem_info"))
         self.assertIn(str(mem_mb), raw("mem_info"))
 
 

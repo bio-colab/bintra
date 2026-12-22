@@ -32,7 +32,15 @@ jobs:
 
     - name: Run Test Suite
       run: |
-        python -m pytest tests -q -rs
+        python -m pytest tests -q -rs --junitxml=pytest-results.xml
+
+    - name: Upload pytest results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pytest-windows-${{ matrix.python-version }}
+        path: pytest-results.xml
+        if-no-files-found: warn
 
     - name: Foundations differential checks
       if: matrix.python-version == '3.12'
@@ -116,7 +124,15 @@ jobs:
 
     - name: Run Cross-Platform & Degradation Test Suite
       run: |
-        python -m pytest tests -q -rs
+        python -m pytest tests -q -rs --junitxml=pytest-results.xml
+
+    - name: Upload pytest results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pytest-linux-3.12
+        path: pytest-results.xml
+        if-no-files-found: warn
 
     - name: Build Wheel & Verify Installed Entrypoints
       shell: python

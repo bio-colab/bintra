@@ -79,6 +79,8 @@ COMMANDS: Dict[str, Tuple[str, str]] = {
     "registry-read": ("host", "cmd_registry_read"),
     "resolve-deps": ("host", "cmd_resolve_deps"),
     "scan-hybrid": ("binary", "cmd_binary_engine"),
+    "memory-recall": ("maintenance", "cmd_memory"),
+    "memory-record": ("maintenance", "cmd_memory"),
     "self-update": ("maintenance", "cmd_update"),
     "sense": ("binary", "cmd_sense"),
     "sensory-audit": ("binary", "cmd_sense"),

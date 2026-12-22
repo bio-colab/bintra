@@ -160,3 +160,22 @@ def _handle_update() -> None:
             print(f"[-] Pip update failed: {e}")
             sys.exit(1)
 
+
+
+def cmd_memory(cmd: str) -> None:
+    """bintra memory-recall <file> | memory-record <file> <kind> <text>"""
+    import json as _json
+    import task_memory as tm
+    args = [a for a in sys.argv[2:] if not a.startswith("--")]
+    if not args:
+        print(_json.dumps({"status": "error", "message": "usage: memory-recall <file> | memory-record <file> <finding|hypothesis|question> <text>"}))
+        sys.exit(2)
+    key = tm.target_key(args[0])
+    if cmd == "memory-record":
+        if len(args) < 3:
+            print(_json.dumps({"status": "error", "message": "kind and text required"}))
+            sys.exit(2)
+        entry = tm.record(key, args[1], " ".join(args[2:]), "cli")
+        print(_json.dumps({"status": "ok", "recorded": entry}, ensure_ascii=False))
+    else:
+        print(_json.dumps({"status": "ok", **tm.recall(key)}, ensure_ascii=False))

@@ -68,6 +68,7 @@ class TestCommitteeSecurityAndCorrectness(unittest.TestCase):
         proc = subprocess.run(
             [sys.executable, "-m", "cli", "capabilities", "--format", "json", "--summary"],
             capture_output=True, text=True, timeout=15, check=False,
+            env={**os.environ, "PYTHONPATH": os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)
